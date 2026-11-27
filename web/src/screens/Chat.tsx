@@ -3,11 +3,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings } from '@/api';
+import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
 import { Options, PickerRow, SlashPicker, slashQuery, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
+import { TasksChip, TasksSheet, useTasks, taskLine, taskState } from '@/components/tasks';
 import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
@@ -114,6 +115,19 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
 
   useEffect(() => { openSession(base, id); return closeSession; }, [base, id]);
 
+  // Task lifecycle events refresh the task list (debounced); they never render as rows.
+  const tasks = useTasks(base, id);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const openTask = (tid: string) => { buzz(10); setTaskId(tid); setTasksOpen(true); };
+  const nTaskEvents = useMemo(() => events.filter((e) => e.type === 'system' && String(e.data?.subtype).startsWith('task_')).length, [events]);
+  useEffect(() => {
+    if (!mine) return;
+    const t = setTimeout(() => qc.invalidateQueries({ queryKey: [base, 'tasks', id] }), 300);
+    return () => clearTimeout(t);
+  }, [nTaskEvents, connects, mine]);
+  const byToolUse = useMemo(() => new Map(tasks.filter((t) => t.toolUseId).map((t) => [t.toolUseId!, t])), [tasks]);
+
   // Pending = no result yet and the server still holds it (or it arrived after our last look at `waiting`).
   const waiting = Array.isArray(session?.waiting) ? session.waiting : [];
   const isPending = (aid: string) => !session || waiting.includes(aid) || (arrived.get(aid) ?? 0) > dataUpdatedAt;
@@ -169,6 +183,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           </span>
         </motion.button>
         </div>
+        <AnimatePresence>{tasks.length > 0 && <TasksChip key="tasks" tasks={tasks} onClick={() => { setTaskId(null); setTasksOpen(true); }} />}</AnimatePresence>
       </header>
 
       <div ref={scroller} onScroll={onScroll} className="no-scrollbar flex-1 overflow-y-auto overscroll-y-contain px-4 pt-4 pb-6">
@@ -180,7 +195,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className="absolute inset-x-0 top-0 flex flex-col" style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending }} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -222,6 +237,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       <Composer base={base} id={id} cwd={session?.cwd} home={home} running={running}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
+      <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} />}
     </div>
   );
@@ -277,7 +293,7 @@ function Streaming({ chunks }: { chunks: string[] }) {
 
 type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean };
 
-function ItemView({ it, fresh, mid, approval: ac }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx }) {
+function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
@@ -290,24 +306,37 @@ function ItemView({ it, fresh, mid, approval: ac }: { it: Item; fresh: boolean; 
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
   if (it.k === 'note') return <motion.div {...enter} className={cn('text-center text-[12.5px]', it.bad ? 'text-bad' : 'text-muted')}>{it.text}</motion.div>;
-  return <motion.div {...enter}><ToolCard t={it} /></motion.div>;
+  return <motion.div {...enter}><ToolCard t={it} task={tasks.get(it.id)} openTask={openTask} /></motion.div>;
 }
 
-function ToolCard({ t }: { t: Tool }) {
+function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: string) => void }) {
   const [open, setOpen] = useState(false);
-  const state = !t.result ? 'running' : t.result.error ? 'error' : 'done';
+  // A background Bash or Agent/Task call: the card mirrors its task and opens the task's detail.
+  const shell = t.name === 'Bash';
+  const linked = task && (shell ? !!t.input?.run_in_background : /^(Task|Agent)$/.test(t.name)) ? task : undefined;
+  const state = linked ? taskState(linked) : !t.result ? 'running' : t.result.error ? 'error' : 'done';
   const isEdit = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(t.name);
   return (
     <div className="overflow-hidden rounded-[14px] border border-line bg-white">
-      <motion.button whileTap={{ scale: 0.985 }} onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
-        <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : <Icon.Terminal />}</span>
-        <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input)}</span>
+      <motion.button whileTap={{ scale: 0.985 }} onClick={() => (linked ? openTask(linked.id) : setOpen(!open))} aria-expanded={linked ? undefined : open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
+        <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : linked && !shell ? <Icon.Spark size={15} /> : <Icon.Terminal />}</span>
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="flex min-w-0 items-baseline gap-2.5">
+            <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input)}</span>
+          </span>
+          {linked && (
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.span key={taskLine(linked, shell)} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }}
+                className={cn('truncate text-[12px]', state === 'error' ? 'text-bad' : 'text-muted')}>{taskLine(linked, shell)}</motion.span>
+            </AnimatePresence>
+          )}
+        </span>
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.span key={state} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }}
             className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium',
               state === 'running' ? 'bg-[#FBEAE1] text-rust' : state === 'error' ? 'bg-[#F8E1DA] text-bad' : 'bg-[#E3EFE6] text-ok')}>
-            {state === 'running' ? <motion.span animate={{ opacity: [1, 0.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }}>running</motion.span> : state}
+            {state === 'running' ? <motion.span animate={{ opacity: [1, 0.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }}>running</motion.span> : linked?.status === 'killed' ? 'stopped' : state}
           </motion.span>
         </AnimatePresence>
         <motion.span animate={{ rotate: open ? 90 : 0 }} className="text-muted"><Icon.Chevron /></motion.span>

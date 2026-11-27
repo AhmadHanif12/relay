@@ -11,6 +11,13 @@ export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effo
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
 export type Model = { value: string; displayName: string; description: string; efforts: string[] };
 export type Context = { totalTokens: number; maxTokens: number; percentage: number; model: string; categories: { name: string; tokens: number; kind: 'used' | 'free' | 'buffer' | 'deferred' }[] };
+export type Task = {
+  id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
+  status: 'running' | 'completed' | 'failed' | 'killed' | 'pending' | 'paused';
+  summary?: string; error?: string; lastTool?: string; tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
+};
+export type TaskOutput = { size: number; truncated: boolean } & (
+  { kind: 'text'; text: string } | { kind: 'transcript'; entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] });
 export type Dir = { path: string; parent: string | null; dirs: string[] };
 
 async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
@@ -38,6 +45,9 @@ export const relay = (base: string) => {
     prompt: (id: string, text: string) => r(`/api/sessions/${id}/prompt`, { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
+    tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
+    taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
+    stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
   };
 };
