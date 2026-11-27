@@ -8,7 +8,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, type Answer } from './runner.js';
+import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, type Answer } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList } from './commands.js';
 
@@ -174,6 +174,13 @@ app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   const unsub = subscribe(id, (e) => socket.send(JSON.stringify(e)));
   for (const e of events.after(id, after)) socket.send(JSON.stringify(e));
   socket.send(JSON.stringify({ type: 'relay_caught_up' }));
+  const ping = setInterval(() => socket.ping(), 25_000);
+  socket.on('close', () => { unsub(); clearInterval(ping); });
+});
+
+// Machine-wide notification stream for the phone's background service (approvals, finished turns).
+app.get('/ws/notices', { websocket: true }, (socket) => {
+  const unsub = subscribeNotices((n) => socket.send(JSON.stringify(n)));
   const ping = setInterval(() => socket.ping(), 25_000);
   socket.on('close', () => { unsub(); clearInterval(ping); });
 });

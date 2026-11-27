@@ -27,6 +27,32 @@ function emit(sessionId: string, type: string, data: unknown) {
   listeners.get(sessionId)?.forEach((fn) => fn(e));
 }
 
+// ---------------------------------------------------------------- notifications
+// One machine-wide stream for the phone's background service: only what's worth a notification.
+export type Notice =
+  | { kind: 'approval'; sessionId: string; title: string; approvalId: string; tool: string; summary: string; canAlways: boolean; simple: boolean }
+  | { kind: 'approval_done'; sessionId: string; approvalId: string }
+  | { kind: 'done'; sessionId: string; title: string; preview: string; error: boolean };
+const noticeListeners = new Set<(n: Notice) => void>();
+
+export function subscribeNotices(fn: (n: Notice) => void) {
+  noticeListeners.add(fn);
+  // Catch the subscriber up on approvals still waiting (phone was offline / service restarted).
+  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, !!p.suggestions?.length));
+  return () => noticeListeners.delete(fn);
+}
+const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
+
+function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean): Notice {
+  const title = sessions.get(sessionId)?.title ?? 'Session';
+  const q = input.questions?.[0]?.question;
+  const arg = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0] ?? '';
+  const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
+  return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
+    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
+    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' }; // simple = Allow/Deny right from the notification
+}
+
 /** Push-based async iterable feeding prompts into a long-lived streaming query. */
 function inbox() {
   const items: SDKUserMessage[] = [];
@@ -98,7 +124,9 @@ async function pump(sessionId: string, r: Runner) {
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
         setStatus(sessionId, 'idle');
-        reportToParent(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
+        const failed = m.subtype !== 'success' || !!m.is_error;
+        reportToParent(sessionId, r.lastText, failed);
+        notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (r.lastText ?? '').slice(0, 300), error: failed });
         r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
       }
     }
@@ -232,7 +260,7 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
 
 // ---------------------------------------------------------------- approvals
 // Anything the permission mode doesn't auto-allow lands here and waits for the phone.
-type Pending = { sessionId: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void };
+type Pending = { sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void };
 const pending = new Map<string, Pending>();
 
 export const waitingOn = (sessionId: string) => [...pending].filter(([, p]) => p.sessionId === sessionId).map(([id]) => id);
@@ -240,7 +268,8 @@ export const waitingOn = (sessionId: string) => [...pending].filter(([, p]) => p
 function askPhone(sessionId: string): CanUseTool {
   return (tool, input, opts) => new Promise<PermissionResult>((resolve) => {
     const id = randomUUID();
-    pending.set(id, { sessionId, input, suggestions: opts.suggestions, resolve });
+    pending.set(id, { sessionId, tool, input, suggestions: opts.suggestions, resolve });
+    notice(approvalNotice(sessionId, id, tool, input, !!opts.suggestions?.length));
     emit(sessionId, 'relay_approval', {
       id, tool, input, toolUseId: opts.toolUseID, blockedPath: opts.blockedPath, reason: opts.decisionReason,
       canAlways: !!opts.suggestions?.length, mcpServer: opts.mcpServer,
@@ -253,6 +282,7 @@ function settle(id: string, decision: string, r: PermissionResult, extra: Record
   const p = pending.get(id);
   if (!p) return false;
   pending.delete(id);
+  notice({ kind: 'approval_done', sessionId: p.sessionId, approvalId: id });
   emit(p.sessionId, 'relay_approval_result', { id, decision, ...extra });
   p.resolve(r);
   return true;
