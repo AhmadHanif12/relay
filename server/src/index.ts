@@ -77,6 +77,12 @@ app.post('/api/sessions/:id/interrupt', async (req) => {
   return { ok: true };
 });
 
+app.post('/api/sessions/:id/archive', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  await interrupt(id);
+  return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
+});
+
 // Replay events after ?after=seq, then stream live. better-sqlite3 is synchronous, so subscribing
 // and reading the backlog in one tick leaves no gap; the client dedupes by seq anyway.
 app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {

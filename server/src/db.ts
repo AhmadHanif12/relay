@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 `);
 
+if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'archived'))
+  db.exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+
 // Server just started: nothing can still be running.
 db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run();
 
@@ -43,7 +46,8 @@ const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, status, created_at, updated_at)
     VALUES (@id, NULL, NULL, @cwd, @title, @model, @permission_mode, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
-  list: db.prepare(`SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100`),
+  list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
+  archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
   recentCwds: db.prepare(`SELECT cwd FROM sessions GROUP BY cwd ORDER BY MAX(updated_at) DESC LIMIT 6`),
   maxSeq: db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events WHERE session_id = ?`),
   addEvent: db.prepare(`INSERT INTO events (session_id, seq, type, json) VALUES (?, ?, ?, ?)`),
@@ -56,6 +60,7 @@ export const sessions = {
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   list: () => q.list.all() as Session[],
+  archive: (id: string) => q.archive.run(id).changes > 0,
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
   update(id: string, patch: Partial<Pick<Session, 'sdk_session_id' | 'status' | 'model' | 'permission_mode'>>) {
     const keys = Object.keys(patch);
