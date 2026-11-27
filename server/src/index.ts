@@ -8,7 +8,8 @@ import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, type Answer } from './runner.js';
+import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, type Answer } from './runner.js';
+import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList } from './commands.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -92,6 +93,22 @@ app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
   if (a.answers !== undefined && (typeof a.answers !== 'object' || Object.values(a.answers).some((v) => typeof v !== 'string')))
     return reply.code(400).send({ error: 'answers must map question to string' });
   return answerApproval(id, aid, a) ? { ok: true } : reply.code(410).send({ error: 'no longer waiting (answered, cancelled or server restarted)' });
+});
+
+app.get('/api/sessions/:id/tasks', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  return sessions.get(id) ? tasksOf(id) : reply.code(404).send({ error: 'not found' });
+});
+
+app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {
+  const { id, tid } = req.params as { id: string; tid: string };
+  const out = sessions.get(id) && taskOutput(id, tid);
+  return out || reply.code(404).send({ error: 'no output (yet)' });
+});
+
+app.post('/api/sessions/:id/tasks/:tid/stop', async (req, reply) => {
+  const { id, tid } = req.params as { id: string; tid: string };
+  return (await stopTask(id, tid)) ? { ok: true } : reply.code(409).send({ error: 'session not running' });
 });
 
 app.get('/api/sessions/:id/children', async (req) => sessions.children((req.params as { id: string }).id).map((s) => ({ ...s, live: isLive(s.id) })));

@@ -311,4 +311,11 @@ export async function contextUsage(sessionId: string) {
     categories: u.categories.map((c) => ({ name: c.name, tokens: c.tokens, kind: c.kind })) };
 }
 
+export async function stopTask(sessionId: string, taskId: string) {
+  const q = runners.get(sessionId)?.q;
+  if (!q) return false;
+  await q.stopTask(taskId);
+  return true;
+}
+
 export const isLive = (sessionId: string) => runners.has(sessionId);

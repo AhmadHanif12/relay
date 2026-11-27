@@ -1,0 +1,102 @@
+import { existsSync, readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { events, sessions } from './db.js';
+
+// Subagents and background commands ("tasks") as Claude Code reports them in the session's stream:
+// system task_started / task_progress / task_updated / task_notification, folded by task_id.
+export type Task = {
+  id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
+  status: string; summary?: string; error?: string; lastTool?: string;
+  tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
+};
+
+export function tasksOf(sessionId: string): Task[] {
+  const map = new Map<string, Task>();
+  for (const e of events.after(sessionId, 0)) {
+    if (e.type !== 'system') continue;
+    const m = e.data as any;
+    if (!m.task_id || !String(m.subtype).startsWith('task_')) continue;
+    let t = map.get(m.task_id);
+    if (m.subtype === 'task_started') {
+      t = { id: m.task_id, toolUseId: m.tool_use_id, description: m.description, type: m.task_type, subagentType: m.subagent_type,
+        backgrounded: !!m.is_backgrounded, status: 'running', startSeq: e.seq };
+      map.set(m.task_id, t);
+      continue;
+    }
+    if (!t) continue;
+    if (m.subtype === 'task_progress') {
+      Object.assign(t, { lastTool: m.last_tool_name ?? t.lastTool, summary: m.summary ?? t.summary,
+        tokens: m.usage?.total_tokens, toolUses: m.usage?.tool_uses, durationMs: m.usage?.duration_ms });
+      if (m.description) t.description = m.description;
+    } else if (m.subtype === 'task_updated') {
+      const p = m.patch ?? {};
+      if (p.status) t.status = p.status;
+      if (p.description) t.description = p.description;
+      if (p.error) t.error = p.error;
+      if (p.end_time) t.endTime = p.end_time;
+      if (p.is_backgrounded !== undefined) t.backgrounded = p.is_backgrounded;
+    } else if (m.subtype === 'task_notification') {
+      t.status = m.status === 'stopped' ? 'killed' : m.status;
+      if (m.summary) t.summary = m.summary;
+      if (m.usage) Object.assign(t, { tokens: m.usage.total_tokens, toolUses: m.usage.tool_uses, durationMs: m.usage.duration_ms });
+    }
+  }
+  return [...map.values()].reverse();
+}
+
+/** Claude Code writes each task's output to $TMPDIR/claude-<uid>/<escaped cwd>/<sdk session>/tasks/<task>.output. */
+function outputPath(sessionId: string, taskId: string): string | null {
+  const sdk = sessions.get(sessionId)?.sdk_session_id;
+  if (!sdk || !/^[a-z0-9]+$/i.test(taskId)) return null;
+  const root = join(tmpdir(), `claude-${process.getuid?.() ?? ''}`);
+  if (!existsSync(root)) return null;
+  for (const proj of readdirSync(root)) {
+    const p = join(root, proj, sdk, 'tasks', `${taskId}.output`);
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function tail(path: string, bytes: number): { text: string; size: number; truncated: boolean } {
+  const size = statSync(path).size;
+  const start = Math.max(0, size - bytes);
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    let text = buf.toString('utf8');
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1); // drop the partial first line
+    return { text, size, truncated: start > 0 };
+  } finally { closeSync(fd); }
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/** Subagent transcripts are JSONL; turn them into readable entries. Background commands are plain text. */
+export function taskOutput(sessionId: string, taskId: string, bytes = 200_000) {
+  const path = outputPath(sessionId, taskId);
+  if (!path) return null;
+  const { text, size, truncated } = tail(path, bytes);
+  const lines = text.split('\n').filter(Boolean);
+  const isJsonl = lines.length > 0 && lines.slice(0, 3).every((l) => l.startsWith('{'));
+  if (!isJsonl) return { kind: 'text' as const, text, size, truncated };
+  const entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] = [];
+  for (const l of lines) {
+    let m: any; try { m = JSON.parse(l); } catch { continue; }
+    const content = m.message?.content;
+    if (typeof content === 'string') { entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(content, 4000) }); continue; }
+    for (const b of Array.isArray(content) ? content : []) {
+      if (b.type === 'text' && b.text?.trim()) entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(b.text, 4000) });
+      else if (b.type === 'tool_use') {
+        const i = b.input ?? {};
+        const arg = i.command ?? i.file_path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? JSON.stringify(i);
+        entries.push({ role: 'tool', tool: b.name, text: clip(String(arg), 300) });
+      } else if (b.type === 'tool_result') {
+        const r = typeof b.content === 'string' ? b.content : (b.content ?? []).map((c: any) => c.text ?? '').join('\n');
+        entries.push({ role: 'result', text: clip(r, 600) });
+      }
+    }
+  }
+  return { kind: 'transcript' as const, entries, size, truncated };
+}
