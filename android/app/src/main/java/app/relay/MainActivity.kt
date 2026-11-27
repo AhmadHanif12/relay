@@ -1,6 +1,12 @@
 package app.relay
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import app.relay.notify.Notices
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -9,6 +15,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import androidx.navigation.compose.NavHost
@@ -26,14 +34,39 @@ import app.relay.ui.theme.Relay
 import app.relay.ui.theme.RelayTheme
 
 class MainActivity : ComponentActivity() {
+    private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { Notices.sync(this) }
+
+    override fun onStart() { super.onStart(); Notices.started++ }
+    override fun onStop() { Notices.started--; super.onStop() }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openFrom(intent) }
+    private fun openFrom(i: Intent?) {
+        val m = i?.getStringExtra(Notices.EXTRA_MACHINE) ?: return
+        Notices.open.value = m to (i.getStringExtra(Notices.EXTRA_SESSION) ?: return)
+        i.removeExtra(Notices.EXTRA_MACHINE)
+    }
+
     @OptIn(ExperimentalSharedTransitionApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Machines.init(applicationContext)
+        Notices.channels(this)
+        if (savedInstanceState == null) openFrom(intent)
+        val prefs = getSharedPreferences("relay", MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 && !Notices.permitted(this) && !prefs.getBoolean("asked_notify", false)) {
+            prefs.edit().putBoolean("asked_notify", true).apply()
+            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else Notices.sync(this)
         setContent {
             RelayTheme {
                 val nav = rememberNavController()
+                val open by Notices.open.collectAsState()
+                LaunchedEffect(open) {
+                    val (m, id) = open ?: return@LaunchedEffect
+                    Notices.open.value = null
+                    val cur = nav.currentBackStackEntry?.arguments
+                    if (cur?.getString("machine") != m || cur.getString("id") != id) nav.navigate("chat/$m/$id")
+                }
                 // Push slides in from the right over a parallaxed screen; pop reverses. Springs, not tweens.
                 val push = slideInHorizontally(Motion.snappy<IntOffset>()) { it } togetherWith slideOutHorizontally(Motion.snappy<IntOffset>()) { -it / 4 } + fadeOut(tween(220), 0.6f)
                 SharedTransitionLayout(Modifier.fillMaxSize().background(Relay.Ivory)) {

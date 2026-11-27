@@ -127,6 +127,13 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     // ponytail: remember, not ViewModel; a config change reconnects and replays, which the store handles.
     val store = remember(api, sessionId) { ChatStore(api, sessionId) }
     DisposableEffect(store) { store.start(); onDispose { store.stop() } }
+    val ctx = LocalContext.current
+    DisposableEffect(machineId, sessionId) {
+        val key = "$machineId/$sessionId"
+        app.relay.notify.Notices.viewing += key
+        app.relay.notify.Notices.nm(ctx).cancel(sessionId, app.relay.notify.Notices.ID_DONE)
+        onDispose { app.relay.notify.Notices.viewing -= key }
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.poke() }
     val state by store.state.collectAsState()
     var session by remember(sessionId) { mutableStateOf<Session?>(null) }
@@ -230,7 +237,6 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
     val waitingAt = state.items.indexOfFirst { it is ChatItem.Approval && it.result == null && !it.expired(state.waiting) }
     // Buzz for approvals that arrive live (not on replay).
-    val ctx = LocalContext.current
     val seenApprovals = remember { HashSet<String>() }
     LaunchedEffect(state.items.size, everCaught) {
         if (!everCaught) return@LaunchedEffect

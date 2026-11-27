@@ -21,6 +21,8 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
@@ -32,6 +34,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.draw.scale
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.compose.LifecycleEventEffect
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import app.relay.notify.Notices
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
@@ -132,6 +148,8 @@ fun MachinesScreen(onBack: () -> Unit) {
                 }
             }
 
+            NotificationSettings()
+
             SectionLabel("Add a machine", Modifier.padding(top = 16.dp))
             Field(input, { input = it; error = null }, "hostname or https://host.tailnet.ts.net", onDone = ::add)
             AnimatedVisibility(error != null, enter = fadeIn(Motion.snappy()) + expandVertically(Motion.snappy()), exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy())) {
@@ -199,4 +217,59 @@ private fun Field(value: TextFieldValue, onChange: (TextFieldValue) -> Unit, pla
         decorationBox = { inner ->
             Box { if (value.text.isEmpty()) Text(placeholder, style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f))); inner() }
         })
+}
+
+@Composable
+private fun NotificationSettings() {
+    val ctx = LocalContext.current
+    val power = remember { ctx.getSystemService(PowerManager::class.java) }
+    var permitted by remember { mutableStateOf(Notices.permitted(ctx)) }
+    var ignoring by remember { mutableStateOf(power.isIgnoringBatteryOptimizations(ctx.packageName)) }
+    var bg by remember { mutableStateOf(Notices.background(ctx)) }
+    var done by remember { mutableStateOf(Notices.finished(ctx)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        permitted = Notices.permitted(ctx); ignoring = power.isIgnoringBatteryOptimizations(ctx.packageName); Notices.sync(ctx)
+    }
+    // Denied for good (no dialog shown) -> the system settings page is the only way left.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        permitted = ok
+        if (ok) Notices.sync(ctx)
+        else ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+    }
+    SectionLabel("Notifications", Modifier.padding(top = 16.dp))
+    if (!permitted) Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Allow notifications to get approval requests and finished turns while Relay is in the background.", style = Type.small)
+        PrimaryButton("Allow notifications") { if (Build.VERSION.SDK_INT >= 33) ask.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    } else Column(Modifier.fillMaxWidth().card().animateContentSize(Motion.snappy())) {
+        SwitchRow("Background notifications", "Approvals and finished turns", bg) { bg = it; Notices.setBackground(ctx, it) }
+        HorizontalDivider(color = Relay.LineSoft)
+        SwitchRow("Finished turns", "When a turn ends while Relay is closed", done && bg, enabled = bg) { done = it; Notices.setFinished(ctx, it) }
+        if (!ignoring && bg) {
+            HorizontalDivider(color = Relay.LineSoft)
+            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).pressable {
+                @android.annotation.SuppressLint("BatteryLife")
+                val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
+                ctx.startActivity(i)
+            }.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Allow running in background", Modifier.weight(1f), style = Type.body.copy(fontWeight = FontWeight.Medium, color = Relay.Clay))
+                Glyph(G.CHEVRON, size = 16.dp)
+            }
+        }
+    }
+    Text("Keep Tailscale connected (Always-on VPN) for notifications to arrive.", Modifier.padding(horizontal = 4.dp), style = Type.small)
+}
+
+@Composable
+private fun SwitchRow(title: String, sub: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).toggleable(on, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = Type.rowTitle.copy(color = if (enabled) Relay.Ink else Relay.Muted))
+            Text(sub, style = Type.small)
+        }
+        Switch(on, onCheckedChange = null, enabled = enabled, modifier = Modifier.scale(0.8f), colors = SwitchDefaults.colors(
+            checkedTrackColor = Relay.Clay, checkedThumbColor = Color.White,
+            uncheckedTrackColor = Relay.Sand, uncheckedThumbColor = Relay.Muted, uncheckedBorderColor = Relay.Line,
+        ))
+    }
 }
