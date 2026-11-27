@@ -76,7 +76,9 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
   if (b.effort !== undefined) { if (!validEffort(b.effort)) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
   if (b.compact_window !== undefined) { if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' }); p.compact_window = b.compact_window; }
-  if (!Object.keys(p).length) return reply.code(400).send({ error: 'nothing to change' });
+  const cur = sessions.get(id)! as Record<string, unknown>;
+  for (const k of Object.keys(p) as (keyof typeof p)[]) if (cur[k] === p[k]) delete p[k];
+  if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id) }; // no-op: no note in the chat
   sessions.update(id, p);
   await applySettings(id, p);
   return { ...sessions.get(id), live: isLive(id) };

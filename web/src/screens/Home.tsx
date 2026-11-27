@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
-import { api, useHome, modelLabel, type Session } from '@/api';
+import { api, useHome, useModels, modelLabel, type Session } from '@/api';
 import { ago, tilde } from '@/lib/utils';
 import { PullToRefresh, Skeleton, press, spring, buzz } from '@/motion';
 import * as Icon from '@/icons';
@@ -87,6 +87,7 @@ const ACTIONS_W = 152;
 function Row({ s, i, stagger, home, onStop, onArchive }: {
   s: Session; i: number; stagger: boolean; home?: string; onStop: (s: Session) => void; onArchive: (s: Session) => void;
 }) {
+  const models = useModels();
   const run = s.status === 'running';
   const [scope, animate] = useAnimate();
   const [open, setOpen] = useState(false);
@@ -124,7 +125,7 @@ function Row({ s, i, stagger, home, onStop, onArchive }: {
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
-          <span className="rounded-full bg-paper px-2 py-0.5 text-[11.5px] font-medium text-body">{modelLabel(s.model)}</span>
+          <span className="rounded-full bg-paper px-2 py-0.5 text-[11.5px] font-medium text-body">{modelLabel(models, s.model)}</span>
           <span className="text-xs text-muted tabular-nums">{ago(s.updated_at)}</span>
         </div>
       </motion.a>

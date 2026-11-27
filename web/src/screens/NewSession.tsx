@@ -1,15 +1,18 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { api, useHome, MODELS, MODES } from '@/api';
+import { api, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
+import { Options, PickerRow, Radio, SlashPicker, slashQuery } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring } from '@/motion';
 import * as Icon from '@/icons';
 
-const MODEL_DESC: Record<string, string> = {
-  opus: 'Most capable, for hard multi-step work', sonnet: 'Fast and strong for everyday coding', haiku: 'Quickest, for small tasks',
+export const EFFORT_DESC: Record<string, string> = {
+  low: 'Fastest, light thinking', medium: 'Balanced speed and depth', high: 'Thinks harder on tricky work', xhigh: 'Extra depth for hard problems', max: 'Deepest thinking, slowest',
 };
+export const effortOptions = (efforts: string[]) =>
+  [{ key: '', label: 'Model default', desc: 'Let the model pick' }, ...efforts.map((e) => ({ key: e, label: effortLabel(e), desc: EFFORT_DESC[e] }))];
 
 export default function NewSession() {
   const home = useHome();
@@ -17,16 +20,29 @@ export default function NewSession() {
   const recentQ = useQuery({ queryKey: ['recent-folders'], queryFn: api.recentFolders });
   const recent = recentQ.data ?? [];
   const [cwd, setCwd] = useState<string | null>(null);
-  const [sheet, setSheet] = useState<'folder' | 'model' | 'mode' | null>(null);
+  const [sheet, setSheet] = useState<'folder' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
+  const models = useModels();
   const [model, setModel] = useState('opus');
   const [mode, setMode] = useState('acceptEdits');
+  const [effort, setEffort] = useState<string | null>(null);
+  const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
+  const first = useRef<HTMLTextAreaElement>(null);
+  const efforts = models.find((m) => m.value === model)?.efforts ?? [];
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
+  const commands = useCommands(folder);
+  const skills = commands.filter((c) => !c.builtin);
+  const q = slashQuery(prompt);
+  // Replace any leading /command so chips swap rather than stack.
+  const pickSkill = (name: string) => {
+    setPrompt((p) => `/${name} ${p.replace(/^\/\S*\s*/, '')}`); setSheet(null);
+    requestAnimationFrame(() => first.current?.focus());
+  };
 
   const start = useMutation({
-    mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt }),
+    mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt, effort, compact_window: win }),
     onSuccess: (s) => { qc.invalidateQueries({ queryKey: ['sessions'] }); location.hash = `#/s/${s.id}`; },
   });
 
@@ -65,15 +81,39 @@ export default function NewSession() {
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Setup</h2>
           <div className="overflow-hidden rounded-2xl border border-line bg-white">
-            <PickerRow label="Model" value={MODELS.find((m) => m.key === model)!.label} onClick={() => setSheet('model')} />
+            <PickerRow label="Model" value={modelLabel(models, model)} onClick={() => setSheet('model')} />
+            <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
             <PickerRow label="Permissions" value={MODES.find((m) => m.key === mode)!.label} hint={MODES.find((m) => m.key === mode)!.desc} onClick={() => setSheet('mode')} />
+            <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />
           </div>
         </section>
 
+        <AnimatePresence initial={false}>
+          {skills.length > 0 && (
+            <motion.section key="skills" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="flex flex-col gap-2">
+              <h2 className="section-label">Skills</h2>
+              <div className="flex flex-wrap gap-2">
+                {skills.slice(0, 8).map((c, i) => (
+                  <motion.button key={c.name} {...press} title={c.description} onClick={() => pickSkill(c.name)}
+                    initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1, transition: { ...spring, delay: i * 0.03 } }}
+                    className={cn('h-9 max-w-full truncate rounded-full border px-3 font-mono text-[12.5px]',
+                      prompt.startsWith(`/${c.name} `) ? 'border-rust bg-[#FBEAE1] text-rust' : 'border-line bg-white text-body')}>
+                    /{c.name.split(':').pop()}
+                  </motion.button>
+                ))}
+                {(skills.length > 8 || commands.length > skills.length) && (
+                  <motion.button {...press} onClick={() => setSheet('skills')} className="h-9 rounded-full px-3 text-[13px] font-medium text-rust">More</motion.button>
+                )}
+              </div>
+            </motion.section>
+          )}
+        </AnimatePresence>
+
         <section className="flex flex-col gap-2">
           <label htmlFor="first" className="section-label">First message</label>
-          <textarea id="first" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="What should Claude work on?"
+          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="What should Claude work on?"
             className="w-full resize-none rounded-2xl border border-[#E0DDD2] bg-white px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+          {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
         </section>
         <AnimatePresence>{start.isError && <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="text-[13px] text-bad">{start.error.message}</motion.p>}</AnimatePresence>
       </main>
@@ -89,7 +129,17 @@ export default function NewSession() {
       </div>
 
       <Sheet open={sheet === 'model'} onOpenChange={close} title="Model">
-        <Options options={MODELS.map((m) => ({ ...m, desc: MODEL_DESC[m.key] }))} value={model} onPick={(k) => { setModel(k); setSheet(null); }} />
+        <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={model}
+          onPick={(k) => { setModel(k); if (effort && !models.find((m) => m.value === k)?.efforts.includes(effort)) setEffort(null); setSheet(null); }} />
+      </Sheet>
+      <Sheet open={sheet === 'effort'} onOpenChange={close} title="Effort">
+        <Options options={effortOptions(efforts)} value={effort ?? ''} onPick={(k) => { setEffort(k || null); setSheet(null); }} />
+      </Sheet>
+      <Sheet open={sheet === 'window'} onOpenChange={close} title="Auto-compact at">
+        <Options options={WINDOWS} value={win ?? 'auto'} onPick={(k) => { setWin(k); setSheet(null); }} />
+      </Sheet>
+      <Sheet open={sheet === 'skills'} onOpenChange={close} title="Skills" tall>
+        <SlashPicker commands={commands} query="" onPick={pickSkill} className="mx-5 min-h-0 flex-1" />
       </Sheet>
       <Sheet open={sheet === 'mode'} onOpenChange={close} title="Permissions">
         <Options options={MODES} value={mode} onPick={(k) => { setMode(k); setSheet(null); }} />
@@ -101,47 +151,6 @@ export default function NewSession() {
     </div>
   );
 }
-
-function PickerRow({ label, value, hint, onClick }: { label: string; value: string; hint?: string; onClick: () => void }) {
-  return (
-    <motion.button {...press} onClick={onClick} className="flex min-h-14 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2.5 text-left last:border-0">
-      <span className="flex flex-1 flex-col gap-0.5">
-        <span className="text-[14.5px] font-medium">{label}</span>
-        {hint && <span className="text-[12.5px] text-muted">{hint}</span>}
-      </span>
-      <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span key={value} initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} className="text-[14px] font-medium text-rust">{value}</motion.span>
-      </AnimatePresence>
-      <span className="text-muted"><Icon.Chevron /></span>
-    </motion.button>
-  );
-}
-
-function Options({ options, value, onPick }: { options: { key: string; label: string; desc: string }[]; value: string; onPick: (k: string) => void }) {
-  return (
-    <div className="mx-5 overflow-hidden rounded-2xl border border-line bg-white">
-      {options.map((o, i) => (
-        <motion.button key={o.key} {...press} onClick={() => onPick(o.key)}
-          initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, transition: { ...spring, delay: 0.05 + i * 0.04 } }}
-          className="flex min-h-14 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left text-ink last:border-0">
-          <span className="flex flex-1 flex-col gap-0.5">
-            <span className="text-[14.5px] font-semibold">{o.label}</span>
-            <span className="text-[12.5px] text-muted">{o.desc}</span>
-          </span>
-          <Radio on={o.key === value} />
-        </motion.button>
-      ))}
-    </div>
-  );
-}
-
-const Radio = ({ on }: { on: boolean }) => (
-  <span className="relative size-[22px] shrink-0 rounded-full border-[1.5px] border-[#C9C6BB]">
-    <AnimatePresence>
-      {on && <motion.span initial={{ scale: 0 }} animate={{ scale: 1 }} exit={{ scale: 0 }} className="absolute -inset-[1.5px] rounded-full border-[7px] border-rust" />}
-    </AnimatePresence>
-  </span>
-);
 
 const FolderSkeleton = () => (
   <div className="flex min-h-14 items-center gap-3 border-b border-line-soft px-3.5">
