@@ -75,5 +75,7 @@ export const MODES = [
   { key: 'acceptEdits', label: 'Auto edits', desc: 'Edits apply without asking' },
   { key: 'plan', label: 'Plan', desc: 'Read-only, proposes a plan' },
   { key: 'default', label: 'Ask', desc: 'Unapproved tools are denied until approvals ship' },
+  { key: 'auto', label: 'Auto', desc: 'A classifier approves safe actions, blocks risky ones' },
+  { key: 'bypassPermissions', label: 'Bypass', desc: 'Runs every tool without asking' },
 ];
 export const modeLabel = (k: string) => MODES.find((m) => m.key === k)?.label ?? k;

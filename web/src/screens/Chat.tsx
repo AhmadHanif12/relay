@@ -194,7 +194,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         )}
       </AnimatePresence>
 
-      <Composer base={base} id={id} cwd={session?.cwd} running={running} />
+      <Composer base={base} id={id} cwd={session?.cwd} running={running}>
+        {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
+      </Composer>
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} />}
     </div>
   );
@@ -300,7 +302,7 @@ function ToolCard({ t }: { t: Tool }) {
   );
 }
 
-function Composer({ base, id, cwd, running }: { base: string; id: string; cwd?: string; running: boolean }) {
+function Composer({ base, id, cwd, running, children }: { base: string; id: string; cwd?: string; running: boolean; children?: React.ReactNode }) {
   const api = relay(base);
   const [text, setText] = useState('');
   const [err, setErr] = useState('');
@@ -345,6 +347,7 @@ function Composer({ base, id, cwd, running }: { base: string; id: string; cwd?: 
         <Button size="round" aria-label="Send" disabled={!text.trim()} onClick={send}
           animate={{ scale: text.trim() ? 1 : 0.92 }}><Icon.Up /></Button>
       </motion.div>
+      {children}
     </div>
   );
 }
@@ -352,15 +355,12 @@ function Composer({ base, id, cwd, running }: { base: string; id: string; cwd?: 
 type View = 'main' | 'model' | 'effort' | 'mode' | 'window';
 const TITLES: Record<View, string> = { main: 'Session settings', model: 'Model', effort: 'Effort', mode: 'Permissions', window: 'Auto-compact at' };
 
-function SettingsSheet({ base, open, onOpenChange, session }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
+// Optimistic: the UI reflects the pick at once; a failed PATCH rolls back with a toast.
+function useSessionPatch(base: string, session: Session) {
   const qc = useQueryClient();
   const api = relay(base);
-  const models = useModels(base);
-  const [view, setView] = useState<View>('main');
-  const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
   const key = [base, 'session', session.id];
-  // Optimistic: the sheet reflects the pick at once; a failed PATCH rolls back with a toast.
-  const patch = useMutation({
+  return useMutation({
     mutationFn: (b: Settings) => api.patch(session.id, b),
     onMutate: (b) => {
       const prev = qc.getQueryData<Session>(key);
@@ -371,6 +371,41 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
     onSuccess: (s) => qc.setQueryData(key, s),
     onSettled: () => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); qc.invalidateQueries({ queryKey: [base, 'context', session.id] }); },
   });
+}
+
+/** Under the composer: permission mode (tap to open settings) and a one-tap bypass switch. */
+function ModeStrip({ base, session, onModes }: { base: string; session: Session; onModes: () => void }) {
+  const patch = useSessionPatch(base, session);
+  const bypass = session.permission_mode === 'bypassPermissions';
+  const lastSafe = useRef('acceptEdits');
+  if (!bypass) lastSafe.current = session.permission_mode;
+  const toggle = () => {
+    buzz(15);
+    patch.mutate({ permission_mode: bypass ? lastSafe.current : 'bypassPermissions' });
+    if (!bypass) toast("Bypass on: Claude won't ask before running anything");
+  };
+  return (
+    <div className="flex items-center justify-between px-1.5 pt-1.5 text-[12.5px]">
+      <button onClick={onModes} aria-label="Permission mode" className={cn('flex items-center gap-1 rounded-lg px-1.5 py-1 font-medium', bypass ? 'text-bad' : 'text-muted')}>
+        {modeLabel(session.permission_mode)}<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><path d="M7 10l5 5 5-5" /></svg>
+      </button>
+      <label className={cn('flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1', bypass ? 'text-bad' : 'text-muted')}>
+        Bypass permissions
+        <input type="checkbox" role="switch" className="peer sr-only" checked={bypass} onChange={toggle} />
+        <span className={cn('relative h-[22px] w-[38px] rounded-full transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-clay', bypass ? 'bg-bad' : 'bg-[#E8E6DC]')}>
+          <motion.span layout transition={{ type: 'spring', stiffness: 700, damping: 35 }}
+            className={cn('absolute top-[3px] size-4 rounded-full shadow-sm', bypass ? 'right-[3px] bg-white' : 'left-[3px] bg-[#8C8A82]')} />
+        </span>
+      </label>
+    </div>
+  );
+}
+
+function SettingsSheet({ base, open, onOpenChange, session }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
+  const models = useModels(base);
+  const [view, setView] = useState<View>('main');
+  const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
+  const patch = useSessionPatch(base, session);
   const set = (b: Settings) => { buzz(10); patch.mutate(b); setView('main'); };
   const pickModel = (m: string) => {
     if (m === session.model) return setView('main');

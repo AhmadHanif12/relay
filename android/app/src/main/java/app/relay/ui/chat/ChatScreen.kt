@@ -17,6 +17,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.ui.draw.scale
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -120,6 +125,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
     val models = rememberModels(api)
     var settingsOpen by remember { mutableStateOf(false) }
+    var modesOpen by remember { mutableStateOf(false) }
     val home by produceState<String?>(null) { value = runCatching { api.home() }.getOrNull() }
 
     val haptic = rememberHaptics()
@@ -269,12 +275,18 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         Composer(
             running = state.running,
             commands = commands,
+            mode = session?.permissionMode,
+            onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
+            onModes = { modesOpen = true },
             onSend = { store.send(it) },
             onStop = { store.interrupt() },
         )
     }
 
     val s = session
+    if (modesOpen && s != null) OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { modesOpen = false }) { m ->
+        modesOpen = false; change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
+    }
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
         val info = models.find { it.value == m }
         val drop = s.effort != null && info != null && s.effort !in info.efforts
@@ -622,7 +634,10 @@ private fun StatusPill(status: Int) {
 // ---------------------------------------------------------------- composer
 
 @Composable
-private fun Composer(running: Boolean, commands: List<Command>?, onSend: suspend (String) -> Unit, onStop: suspend () -> Unit) {
+private fun Composer(
+    running: Boolean, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
+    onSend: suspend (String) -> Unit, onStop: suspend () -> Unit,
+) {
     var tf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     val text = tf.text
     fun setText(s: String) { tf = TextFieldValue(s, TextRange(s.length)) }
@@ -726,6 +741,45 @@ private fun Composer(running: Boolean, commands: List<Command>?, onSend: suspend
                     .size(40.dp).clip(CircleShape).background(Relay.Rust).semantics { contentDescription = "Send" },
                 contentAlignment = Alignment.Center,
             ) { Glyph(UP, 18.dp, Color.White) }
+        }
+        if (mode != null) ModeStrip(mode, onMode, onModes)
+    }
+}
+
+/** Under the composer: current permission mode (tap for all modes) and a one-tap bypass switch. */
+@Composable
+private fun ModeStrip(mode: String, onMode: (String) -> Unit, onModes: () -> Unit) {
+    val bypass = mode == "bypassPermissions"
+    var lastSafe by rememberSaveable { mutableStateOf("acceptEdits") }
+    LaunchedEffect(mode) { if (!bypass) lastSafe = mode }
+    val haptic = rememberHaptics()
+    Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModes).padding(horizontal = 6.dp, vertical = 6.dp)
+                .semantics { contentDescription = "Permission mode" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(modeLabel(mode), style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted, fontWeight = FontWeight.Medium))
+            Spacer(Modifier.width(4.dp))
+            Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, if (bypass) Relay.Bad else Relay.Muted)
+        }
+        Spacer(Modifier.weight(1f))
+        val toggle = { on: Boolean -> haptic(HapticFeedbackType.LongPress); onMode(if (on) "bypassPermissions" else lastSafe) }
+        Row(
+            Modifier.clip(RoundedCornerShape(10.dp)).toggleable(bypass, role = Role.Switch, onValueChange = toggle).padding(start = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Bypass permissions", style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted))
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = bypass,
+                onCheckedChange = null,
+                modifier = Modifier.scale(0.8f),
+                colors = SwitchDefaults.colors(
+                    checkedTrackColor = Relay.Bad, checkedThumbColor = Color.White,
+                    uncheckedTrackColor = Relay.Sand, uncheckedThumbColor = Relay.Muted, uncheckedBorderColor = Relay.Line,
+                ),
+            )
         }
     }
 }

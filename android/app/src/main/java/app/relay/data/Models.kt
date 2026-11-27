@@ -90,6 +90,8 @@ val MODES = listOf(
     Option("acceptEdits", "Auto edits", "Edits apply without asking"),
     Option("plan", "Plan", "Read-only, proposes a plan"),
     Option("default", "Ask", "Unapproved tools are denied until approvals ship"),
+    Option("auto", "Auto", "A classifier approves safe actions, blocks risky ones"),
+    Option("bypassPermissions", "Bypass", "Runs every tool without asking"),
 )
 fun modelLabel(k: String) = (RelayApi.lastModels ?: FALLBACK_MODELS).find { it.value == k }?.displayName
     ?: FALLBACK_MODELS.find { it.value == k }?.displayName ?: k
