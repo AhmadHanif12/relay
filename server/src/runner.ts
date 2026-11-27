@@ -1,4 +1,4 @@
-import { query, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { sessions, events, type Event } from './db.js';
@@ -55,6 +55,8 @@ function start(sessionId: string): Runner {
       settingSources: ['user', 'project'],
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       includePartialMessages: true,
+      ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
+      ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
     },
   });
@@ -116,6 +118,31 @@ export function sendPrompt(sessionId: string, text: string) {
 
 export async function interrupt(sessionId: string) {
   await runners.get(sessionId)?.q.interrupt();
+}
+
+const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never;
+
+/** Apply new settings to the running CLI, if any; the DB row is the source of truth for the next start. */
+export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null }) {
+  const q = runners.get(sessionId)?.q;
+  if (q) {
+    if (p.model) await q.setModel(p.model);
+    if (p.permission_mode) await q.setPermissionMode(p.permission_mode as PermissionMode);
+    const flags: Record<string, unknown> = {};
+    if (p.effort !== undefined) flags.effortLevel = p.effort;
+    if (p.compact_window !== undefined) flags.autoCompactWindow = p.compact_window ? compactValue(p.compact_window) : null;
+    if (Object.keys(flags).length) await q.applyFlagSettings(flags as never);
+  }
+  emit(sessionId, 'relay_settings', p);
+}
+
+/** Context window breakdown, only while the CLI for this session is running. */
+export async function contextUsage(sessionId: string) {
+  const q = runners.get(sessionId)?.q;
+  if (!q) return null;
+  const u = await q.getContextUsage({ detail: 'summary' });
+  return { totalTokens: u.totalTokens, maxTokens: u.maxTokens, percentage: u.percentage, model: u.model,
+    categories: u.categories.map((c) => ({ name: c.name, tokens: c.tokens, kind: c.kind })) };
 }
 
 export const isLive = (sessionId: string) => runners.has(sessionId);

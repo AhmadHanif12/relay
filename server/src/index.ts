@@ -7,12 +7,16 @@ import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive } from './runner.js';
-import { commandsFor } from './commands.js';
+import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage } from './runner.js';
+import { commandsFor, modelList } from './commands.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
-const MODELS = new Set(['opus', 'sonnet', 'haiku']);
 const MODES = new Set(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']);
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const validModel = async (m: string) => (await modelList()).some((x) => x.value === m);
+// null = model default / 'auto' window; otherwise an effort level or a token count >= 100k.
+const validEffort = (e: unknown) => e === null || (typeof e === 'string' && EFFORTS.has(e));
+const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 'string' && /^\d+$/.test(w) && Number(w) >= 100_000);
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
 // on every proxied request (incl. WebSocket upgrades); we listen on loopback so nothing else reaches us.
@@ -49,6 +53,29 @@ app.get('/api/commands', async (req, reply) => {
   return commandsFor(cwd);
 });
 
+app.get('/api/models', async () => modelList());
+
+app.patch('/api/sessions/:id', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  const b = (req.body ?? {}) as { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null };
+  const p: Parameters<typeof applySettings>[1] = {};
+  if (b.model !== undefined) { if (!(await validModel(b.model))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
+  if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
+  if (b.effort !== undefined) { if (!validEffort(b.effort)) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
+  if (b.compact_window !== undefined) { if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' }); p.compact_window = b.compact_window; }
+  if (!Object.keys(p).length) return reply.code(400).send({ error: 'nothing to change' });
+  sessions.update(id, p);
+  await applySettings(id, p);
+  return { ...sessions.get(id), live: isLive(id) };
+});
+
+app.get('/api/sessions/:id/context', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  return (await contextUsage(id)) ?? reply.code(409).send({ error: 'session not running; send a message first' });
+});
+
 app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id) })));
 
 app.get('/api/sessions/:id', async (req, reply) => {
@@ -57,15 +84,16 @@ app.get('/api/sessions/:id', async (req, reply) => {
 });
 
 app.post('/api/sessions', async (req, reply) => {
-  const b = req.body as { cwd?: string; model?: string; permission_mode?: string; prompt?: string };
+  const b = req.body as { cwd?: string; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null };
+  const effort = b.effort ?? null, compact_window = b.compact_window ?? null;
   const cwd = b.cwd && insideRoot(b.cwd);
   const model = b.model ?? 'opus';
   const permission_mode = b.permission_mode ?? 'acceptEdits';
   const prompt = b.prompt?.trim();
-  if (!cwd || !MODELS.has(model) || !MODES.has(permission_mode) || !prompt)
+  if (!cwd || !(await validModel(model)) || !MODES.has(permission_mode) || !validEffort(effort) || !validWindow(compact_window) || !prompt)
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, model, permission_mode, title: prompt.replace(/\s+/g, ' ').slice(0, 80) });
+  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/\s+/g, ' ').slice(0, 80) });
   sendPrompt(id, prompt);
   return sessions.get(id);
 });

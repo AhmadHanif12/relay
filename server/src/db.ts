@@ -32,19 +32,22 @@ CREATE TABLE IF NOT EXISTS events (
 
 if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'archived'))
   db.exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+for (const col of ['effort', 'compact_window'])
+  if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === col))
+    db.exec(`ALTER TABLE sessions ADD COLUMN ${col} TEXT`);
 
 // Server just started: nothing can still be running.
 db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run();
 
 export type Session = {
   id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string;
-  model: string; permission_mode: string; status: string; created_at: number; updated_at: number;
+  model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
 };
 export type Event = { seq: number; type: string; data: unknown };
 
 const q = {
-  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, status, created_at, updated_at)
-    VALUES (@id, NULL, NULL, @cwd, @title, @model, @permission_mode, 'idle', @now, @now)`),
+  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, effort, compact_window, status, created_at, updated_at)
+    VALUES (@id, NULL, NULL, @cwd, @title, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
   list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
   archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
@@ -55,14 +58,14 @@ const q = {
 };
 
 export const sessions = {
-  create(s: { id: string; cwd: string; title: string; model: string; permission_mode: string }) {
+  create(s: { id: string; cwd: string; title: string; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
     q.insert.run({ ...s, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   list: () => q.list.all() as Session[],
   archive: (id: string) => q.archive.run(id).changes > 0,
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
-  update(id: string, patch: Partial<Pick<Session, 'sdk_session_id' | 'status' | 'model' | 'permission_mode'>>) {
+  update(id: string, patch: Partial<Pick<Session, 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
     const keys = Object.keys(patch);
     db.prepare(`UPDATE sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @now WHERE id = @id`)
       .run({ ...patch, id, now: Date.now() });

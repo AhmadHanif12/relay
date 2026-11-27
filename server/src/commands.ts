@@ -1,4 +1,5 @@
-import { query, type SlashCommand } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Query, type SlashCommand } from '@anthropic-ai/claude-agent-sdk';
+import { HOME } from './fsguard.js';
 import { CLAUDE } from './runner.js';
 
 // Built-ins that only make sense in a terminal or are covered elsewhere in the app.
@@ -20,19 +21,33 @@ export function commandsFor(cwd: string): Promise<Command[]> {
   return list;
 }
 
-async function probe(cwd: string): Promise<Command[]> {
-  // An idle streaming query: starts the CLI, answers the control request, never sends a prompt.
-  const q = query({
-    prompt: { async *[Symbol.asyncIterator]() { await new Promise(() => {}); } },
-    options: { cwd, pathToClaudeCodeExecutable: CLAUDE, settingSources: ['user', 'project'] },
-  });
-  try {
+export type Model = { value: string; displayName: string; description: string; efforts: string[] };
+let models: Promise<Model[]> | undefined;
+/** Models this account can use, with their effort levels. Cached for the life of the server. */
+export function modelList(): Promise<Model[]> {
+  models ??= withProbe(HOME, async (q) => (await q.supportedModels()).map((m) => ({
+    value: m.value, displayName: m.displayName, description: m.description, efforts: m.supportedEffortLevels ?? [],
+  }))).catch((e) => { models = undefined; throw e; });
+  return models;
+}
+
+const probe = (cwd: string) => withProbe(cwd, async (q): Promise<Command[]> => {
     const all: SlashCommand[] = await q.supportedCommands();
     const seen = new Set<string>();
     return all
       .filter((c) => !c.name.startsWith('__') && !(c.builtin && HIDE.has(c.name)) && !seen.has(c.name) && seen.add(c.name))
       .map((c) => ({ name: c.name, description: c.description, argumentHint: c.argumentHint ?? '', builtin: !!c.builtin }))
       .sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.name.localeCompare(b.name));
+});
+
+async function withProbe<T>(cwd: string, fn: (q: Query) => Promise<T>): Promise<T> {
+  // An idle streaming query: starts the CLI, answers the control request, never sends a prompt.
+  const q = query({
+    prompt: { async *[Symbol.asyncIterator]() { await new Promise(() => {}); } },
+    options: { cwd, pathToClaudeCodeExecutable: CLAUDE, settingSources: ['user', 'project'] },
+  });
+  try {
+    return await fn(q);
   } finally {
     q.close();
   }
