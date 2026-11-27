@@ -7,6 +7,7 @@ import { OnlineDot } from '@/screens/Home';
 import { Button } from '@/components/ui/button';
 import { Sheet, press, spring, buzz } from '@/motion';
 import * as Icon from '@/icons';
+import { canNotify } from '@/notices';
 
 const field = 'h-12 w-full rounded-2xl border border-[#E0DDD2] bg-white px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_#D97757]';
 
@@ -14,6 +15,7 @@ export default function Machines() {
   const machines = useMachines((s) => s.machines);
   const [url, setUrl] = useState('');
   const [editing, setEditing] = useState<Machine | null>(null);
+  const [perm, setPerm] = useState(canNotify ? Notification.permission : 'denied');
 
   const add = useMutation({
     mutationFn: async () => {
@@ -54,6 +56,17 @@ export default function Machines() {
             {add.isError && <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="px-1 text-[13px] text-bad">{add.error.message}</motion.p>}
           </AnimatePresence>
         </section>
+
+        {canNotify && (
+          <section className="flex flex-col gap-2">
+            <h2 className="section-label">Notifications</h2>
+            {perm === 'default'
+              ? <Button size="lg" variant="outline" onClick={() => Notification.requestPermission().then(setPerm)}>Enable notifications</Button>
+              : <p className="px-1 text-[13px] text-muted">{perm === 'granted'
+                ? 'On. Approvals and finished turns notify you while this tab is open in the background.'
+                : 'Blocked. Allow notifications for this site in your browser settings.'}</p>}
+          </section>
+        )}
 
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Set up another computer</h2>

@@ -6,6 +6,9 @@ import NewSession from './screens/NewSession';
 import Chat from './screens/Chat';
 import Machines from './screens/Machines';
 import { spring } from './motion';
+import { startNotices } from './notices';
+
+startNotices();
 
 // ponytail: hash routing for three screens; add a router when nested routes show up.
 // View Transitions API skipped on purpose: Motion already drives these transitions and stacking both double-animates.
