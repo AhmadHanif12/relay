@@ -207,4 +207,38 @@ class ReducerTest {
         assertEquals(listOf("a"), s("t", "[\"a\"]").waitingIds)
         assertEquals(0, s("t", null).waitingCount)
     }
+
+    @Test fun hidesTaskEventsAndSubagentMessages() {
+        val items = toItems(listOf(
+            ev(1, "assistant", """{"message":{"content":[{"type":"tool_use","id":"tA","name":"Agent","input":{"description":"Look","run_in_background":true}}]}}"""),
+            ev(2, "system", """{"subtype":"task_started","task_id":"a1","tool_use_id":"tA","task_type":"local_agent"}"""),
+            ev(3, "user", """{"message":{"content":[{"type":"tool_result","tool_use_id":"tA","content":"Async agent launched"}]}}"""),
+            ev(4, "assistant", """{"parent_tool_use_id":"tA","message":{"content":[{"type":"tool_use","id":"tS","name":"Read","input":{"file_path":"/x"}}]}}"""),
+            ev(5, "user", """{"parent_tool_use_id":"tA","message":{"content":[{"type":"tool_result","tool_use_id":"tS","content":"x"}]}}"""),
+            ev(6, "system", """{"subtype":"task_progress","task_id":"a1","usage":{"tool_uses":1}}"""),
+            ev(7, "system", """{"subtype":"task_updated","task_id":"a1","patch":{"status":"completed"}}"""),
+            ev(8, "system", """{"subtype":"task_notification","task_id":"a1","status":"completed","summary":"s"}"""),
+        ))
+        assertEquals(1, items.size)
+        assertEquals("tA", (items[0] as ChatItem.Tool).id)
+    }
+
+    @Test fun mapsTaskProgressToToolCards() {
+        val agent = BgTask("a1", toolUseId = "tA", type = "local_agent", subagentType = "general-purpose", status = "running", toolUses = 8, lastTool = "Read")
+        val shell = BgTask("b1", toolUseId = "tB", type = "local_bash", status = "running")
+        val tasks = listOf(agent, shell)
+        val card = ChatItem.Tool("tA", "Agent", "Look", "{}", null)
+        assertEquals(agent, taskFor(card, tasks))
+        assertEquals(null, taskFor(card.copy(id = "other"), tasks))
+        assertEquals("Running · 8 tool uses · Read", taskLine(agent))
+        assertEquals("Running · 1 tool use", taskLine(agent.copy(toolUses = 1, lastTool = null)))
+        assertEquals("Done · 9s", taskLine(agent.copy(status = "completed", durationMs = 9_087)))
+        assertEquals("Failed", taskLine(agent.copy(status = "failed")))
+        assertEquals("Stopped", taskLine(agent.copy(status = "killed")))
+        assertEquals("Background · running", taskLine(shell))
+        assertEquals("Background · done", taskLine(shell.copy(status = "completed")))
+        assertEquals("Background · stopped", taskLine(shell.copy(status = "killed")))
+        assertEquals("8 tool uses · 45.8K tokens · 2m 5s", taskMeta(agent.copy(tokens = 45_838, durationMs = 125_000)))
+        assertEquals(listOf("b1", "a1"), sortTasks(listOf(agent.copy(status = "completed"), shell)).map { it.id })
+    }
 }

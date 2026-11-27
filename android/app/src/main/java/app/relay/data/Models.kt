@@ -145,6 +145,7 @@ data class ChatState(
     val error: String? = null,
     val waiting: Set<String>? = null,       // approval ids the server still holds; null = not fetched yet
     val settingsBump: Int = 0,               // bumps on each live relay_settings (mode/model changed elsewhere)
+    val tasks: List<BgTask> = emptyList(),   // background tasks, newest first; refetched on task_* events
 )
 
 /** Pending = no result and (as far as we know) still held by the server; else it expired on a restart. */
@@ -213,3 +214,56 @@ fun backspaceMention(old: String, new: String, titles: Collection<String>): Pair
     }
     return null
 }
+
+// ---- Background tasks: subagents and run_in_background shells (GET /api/sessions/:id/tasks) ----
+
+@Serializable
+data class BgTask(
+    val id: String, val toolUseId: String? = null, val description: String = "",
+    val type: String? = null,                // local_agent | local_bash | …
+    val subagentType: String? = null, val backgrounded: Boolean = false,
+    val status: String = "running",          // running | completed | failed | killed | pending | paused
+    val summary: String? = null, val error: String? = null, val lastTool: String? = null,
+    val tokens: Long? = null, val toolUses: Int? = null, val durationMs: Long? = null,
+    val startSeq: Long = 0, val endTime: Long? = null,
+) {
+    val running get() = status == "running" || status == "pending"
+    val isAgent get() = type == "local_agent" || subagentType != null
+}
+
+@Serializable
+data class TaskEntry(val role: String, val text: String = "", val tool: String? = null) // user | assistant | tool | result
+
+/** kind = text (shell output) or transcript (subagent). */
+@Serializable
+data class TaskOutput(val kind: String, val text: String = "", val entries: List<TaskEntry> = emptyList(), val size: Long = 0, val truncated: Boolean = false)
+
+/** 9_400 -> 9s, 125_000 -> 2m 5s, 3_780_000 -> 1h 3m. */
+fun duration(ms: Long): String {
+    val s = ms / 1000
+    return when { s < 60 -> "${s}s"; s < 3600 -> "${s / 60}m ${s % 60}s"; else -> "${s / 3600}h ${s % 3600 / 60}m" }
+}
+
+/** "12 tool uses · 45.8K tokens · 9s" (whatever is known). */
+fun taskMeta(t: BgTask) = listOfNotNull(
+    t.toolUses?.let { if (it == 1) "1 tool use" else "$it tool uses" },
+    t.tokens?.let { "${tokens(it)} tokens" },
+    t.durationMs?.let(::duration),
+).joinToString(" · ")
+
+/** The progress line under a Task/Agent or background Bash tool card. */
+fun taskLine(t: BgTask): String = if (!t.isAgent) "Background · " + when (t.status) {
+    "running", "pending" -> "running"; "completed" -> "done"; "killed" -> "stopped"; else -> t.status
+} else when (t.status) {
+    "running", "pending" -> listOfNotNull("Running", t.toolUses?.let { if (it == 1) "1 tool use" else "$it tool uses" }, t.lastTool).joinToString(" · ")
+    "completed" -> listOfNotNull("Done", t.durationMs?.let(::duration)).joinToString(" · ")
+    "failed" -> "Failed"
+    "killed" -> "Stopped"
+    else -> t.status.replaceFirstChar(Char::uppercase)
+}
+
+/** The task a tool card launched, if any. */
+fun taskFor(tool: ChatItem.Tool, tasks: List<BgTask>) = tasks.find { it.toolUseId == tool.id }
+
+/** Running first, then newest (server order). */
+fun sortTasks(tasks: List<BgTask>) = tasks.sortedBy { if (it.running) 0 else 1 }

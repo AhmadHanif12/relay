@@ -97,7 +97,7 @@ app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
 
 app.get('/api/sessions/:id/tasks', async (req, reply) => {
   const { id } = req.params as { id: string };
-  return sessions.get(id) ? tasksOf(id) : reply.code(404).send({ error: 'not found' });
+  return sessions.get(id) ? tasksOf(id, isLive(id)) : reply.code(404).send({ error: 'not found' });
 });
 
 app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {

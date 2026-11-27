@@ -92,6 +92,9 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.relay.data.ChatItem
+import app.relay.data.BgTask
+import app.relay.data.taskFor
+import app.relay.data.taskLine
 import app.relay.data.ChatStore
 import app.relay.data.RelayApi
 import app.relay.data.Machines
@@ -135,6 +138,9 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val models = rememberModels(api)
     var settingsOpen by remember { mutableStateOf(false) }
     var modesOpen by remember { mutableStateOf(false) }
+    var tasksOpen by remember { mutableStateOf(false) }
+    var taskId by remember { mutableStateOf<String?>(null) } // open the sheet straight to this task
+    val openTask: (String?) -> Unit = { taskId = it; tasksOpen = true }
     val home by produceState<String?>(null) { value = runCatching { api.home() }.getOrNull() }
 
     val haptic = rememberHaptics()
@@ -237,7 +243,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
+        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, state.tasks, { openTask(null) }, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -248,7 +254,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             ) {
                 itemsIndexed(state.items, key = { i, _ -> i }, contentType = { _, it -> it::class }) { i, it ->
                     val fresh = remember { i >= baseline && animated.add(i) }
-                    ItemView(it, fresh, onOpen, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
+                    ItemView(it, fresh, onOpen, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
                 }
                 items(state.pending, key = { "p${it.id}" }) {
                     UserBubble(it.text, onOpen, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
@@ -336,6 +342,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (modesOpen && s != null) OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { modesOpen = false }) { m ->
         modesOpen = false; change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
     }
+    if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) })
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
         val info = models.find { it.value == m }
         val drop = s.effort != null && info != null && s.effort !in info.efforts
@@ -403,7 +410,7 @@ private fun SettingsSheet(
 // ---------------------------------------------------------------- header
 
 @Composable
-private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, onBack: () -> Unit, onSettings: () -> Unit) {
+private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, tasks: List<BgTask>, onTasks: () -> Unit, onBack: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -434,6 +441,9 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
                 )
             }
         }
+        }
+        AnimatedVisibility(tasks.isNotEmpty(), enter = scaleIn(Motion.bouncy(), 0.6f) + fadeIn(Motion.snappy()), exit = scaleOut(Motion.snappy(), 0.6f) + fadeOut(Motion.snappy())) {
+            Box(Modifier.padding(start = 8.dp)) { BackgroundChip(tasks, onTasks) }
         }
     }
 }
@@ -475,12 +485,12 @@ private fun Modifier.entrance(
 }
 
 @Composable
-private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
+private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(it.text, onOpen, modifier)
         is ChatItem.Text -> Markdown(it.text, modifier)
-        is ChatItem.Tool -> ToolCard(it, modifier.entrance(fresh))
+        is ChatItem.Tool -> ToolCard(it, taskFor(it, tasks), onTask, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
             it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -611,17 +621,21 @@ private val prettyJson = Json { prettyPrint = true }
 private fun pretty(s: String) = runCatching { prettyJson.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(s)) }.getOrDefault(s)
 
 @Composable
-private fun ToolCard(t: ChatItem.Tool, modifier: Modifier) {
+private fun ToolCard(t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, modifier: Modifier) {
     var open by rememberSaveable { mutableStateOf(false) }
-    val status = when { t.result == null -> 0; t.result.error -> 2; else -> 1 }
+    // A background task's tool_result lands at launch; its real state is the task's.
+    val status = when {
+        task != null -> when (task.status) { "running", "pending", "paused" -> 0; "completed" -> 1; "killed" -> 3; else -> 2 }
+        t.result == null -> 0; t.result.error -> 2; else -> 1
+    }
     val rot by animateFloatAsState(if (open) 90f else 0f, Motion.snappy(), label = "chev")
     Column(modifier.fillMaxWidth().card(14.dp)) {
         Row(
-            Modifier.pressable { open = !open }.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier.pressable { if (task != null) onTask(task.id) else open = !open }.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).background(Relay.Paper), contentAlignment = Alignment.Center) {
-                Glyph(if (t.isEdit) FILE else TERMINAL, 15.dp, Relay.Muted)
+                if (task?.isAgent == true) Spark(15.dp) else Glyph(if (t.isEdit) FILE else TERMINAL, 15.dp, Relay.Muted)
             }
             Spacer(Modifier.width(10.dp))
             Text(t.name, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink, maxLines = 1)
@@ -631,6 +645,10 @@ private fun ToolCard(t: ChatItem.Tool, modifier: Modifier) {
             StatusPill(status)
             Spacer(Modifier.width(6.dp))
             Glyph(CHEVRON, 14.dp, Relay.Muted, Modifier.graphicsLayer { rotationZ = rot })
+        }
+        if (task != null) AnimatedContent(taskLine(task), label = "tline", transitionSpec = { fadeIn(Motion.snappy()) togetherWith fadeOut(Motion.snappy()) }) { line ->
+            Text(line, Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, bottom = 9.dp).offset(y = (-4).dp),
+                style = Type.small.copy(fontSize = 12.sp, color = if (task.running) Relay.Rust else Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         AnimatedVisibility(
             open,
@@ -671,6 +689,7 @@ private fun StatusPill(status: Int) {
         val (bg, fg, label) = when (s) {
             0 -> Triple(Relay.RustTint, Relay.Rust, "running")
             2 -> Triple(Relay.BadTint, Relay.Bad, "error")
+            3 -> Triple(Relay.BadTint, Relay.Bad, "stopped")
             else -> Triple(Relay.OkTint, Relay.Ok, "done")
         }
         val pulse = if (s == 0) rememberInfiniteTransition(label = "run")

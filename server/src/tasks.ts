@@ -7,11 +7,12 @@ import { events, sessions } from './db.js';
 // system task_started / task_progress / task_updated / task_notification, folded by task_id.
 export type Task = {
   id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
-  status: string; summary?: string; error?: string; lastTool?: string;
+  status: string; activity?: string; summary?: string; error?: string; lastTool?: string;
   tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
 };
 
-export function tasksOf(sessionId: string): Task[] {
+/** `live` false = the CLI for this session is gone (idle-closed or server restart), so nothing can still be running. */
+export function tasksOf(sessionId: string, live = true): Task[] {
   const map = new Map<string, Task>();
   for (const e of events.after(sessionId, 0)) {
     if (e.type !== 'system') continue;
@@ -28,7 +29,7 @@ export function tasksOf(sessionId: string): Task[] {
     if (m.subtype === 'task_progress') {
       Object.assign(t, { lastTool: m.last_tool_name ?? t.lastTool, summary: m.summary ?? t.summary,
         tokens: m.usage?.total_tokens, toolUses: m.usage?.tool_uses, durationMs: m.usage?.duration_ms });
-      if (m.description) t.description = m.description;
+      if (m.description) t.activity = m.description; // keep the title stable; progress text goes here
     } else if (m.subtype === 'task_updated') {
       const p = m.patch ?? {};
       if (p.status) t.status = p.status;
@@ -42,7 +43,9 @@ export function tasksOf(sessionId: string): Task[] {
       if (m.usage) Object.assign(t, { tokens: m.usage.total_tokens, toolUses: m.usage.tool_uses, durationMs: m.usage.duration_ms });
     }
   }
-  return [...map.values()].reverse();
+  const list = [...map.values()].reverse();
+  if (!live) for (const t of list) if (t.status === 'running' || t.status === 'pending') t.status = 'killed';
+  return list;
 }
 
 /** Claude Code writes each task's output to $TMPDIR/claude-<uid>/<escaped cwd>/<sdk session>/tasks/<task>.output. */

@@ -98,6 +98,19 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         }
     }
 
+    private var tasksJob: Job? = null
+    /** Refetch the task list, debounced (task_progress events come in bursts). */
+    fun refreshTasks(wait: Long = 300) {
+        tasksJob?.cancel()
+        tasksJob = scope.launch {
+            delay(wait)
+            val t = runCatching { api.tasks(sessionId) }.getOrNull() ?: return@launch
+            _state.update { it.copy(tasks = t) }
+        }
+    }
+
+    suspend fun stopTask(taskId: String) { api.stopTask(sessionId, taskId); refreshTasks(0) }
+
     private fun connect() {
         if (!started || ws != null) return
         retry?.cancel()
@@ -146,7 +159,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
 
     private fun onFrame(e: Event) {
         when (e.type) {
-            "relay_caught_up" -> { _state.update { it.copy(caughtUp = true) }; refreshWaiting() }
+            "relay_caught_up" -> { _state.update { it.copy(caughtUp = true) }; refreshWaiting(); refreshTasks(0) }
             "partial" -> {
                 val d = e.data.obj ?: return
                 when (d.str("type")) {
@@ -174,6 +187,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                     )
                 }
                 if (e.type == "relay_settings" && _state.value.caughtUp) _state.update { it.copy(settingsBump = it.settingsBump + 1) }
+                if (e.type == "system" && e.data.obj.str("subtype")?.startsWith("task_") == true && _state.value.caughtUp) { refreshTasks(); return }
                 if (e.type == "relay_approval" && _state.value.caughtUp) {
                     e.data.obj.str("id")?.let { id -> _state.update { it.copy(waiting = it.waiting.orEmpty() + id) } }
                     refreshWaiting()

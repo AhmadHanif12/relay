@@ -26,7 +26,8 @@ import java.util.concurrent.TimeUnit
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
  * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
- * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone). One instance per machine base URL ([RelayApi.at]).
+ * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
+ * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running). One instance per machine base URL ([RelayApi.at]).
  */
 class RelayException(message: String, val code: Int = 0) : Exception(message)
 
@@ -72,6 +73,12 @@ class RelayApi private constructor(val base: String) {
     suspend fun answer(id: String, approvalId: String, body: JsonObject) { call("/api/sessions/$id/approvals/$approvalId", body) }
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
+    suspend fun tasks(id: String): List<BgTask> = get("/api/sessions/$id/tasks")
+    /** null = no output yet (404). */
+    suspend fun taskOutput(id: String, taskId: String): TaskOutput? = try { get("/api/sessions/$id/tasks/$taskId/output") }
+        catch (e: RelayException) { if (e.code == 404) null else throw e }
+    /** 409 = the session's CLI isn't running. */
+    suspend fun stopTask(id: String, taskId: String) { call("/api/sessions/$id/tasks/$taskId/stop", empty) }
     /** $HOME, cached after first fetch. */
     suspend fun home(): String = homeDir ?: fs().path.also { homeDir = it }
 
