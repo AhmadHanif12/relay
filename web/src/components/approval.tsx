@@ -1,0 +1,210 @@
+import { useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { toast } from 'sonner';
+import { relay, type Answer } from '@/api';
+import { Markdown } from '@/components/markdown';
+import { Button } from '@/components/ui/button';
+import { cn, tilde } from '@/lib/utils';
+import { buzz, soft, spring } from '@/motion';
+
+export type Approval = {
+  k: 'approval'; id: string; tool: string; input: any; toolUseId?: string; blockedPath?: string; reason?: string; canAlways: boolean;
+  mcpServer?: { name: string; source?: string };
+  result?: { decision: 'allow' | 'always' | 'deny' | 'cancelled'; message?: string; answers?: Record<string, string> };
+};
+
+const TOOL_LABEL: Record<string, string> = {
+  mcp__relay__start_session: 'Start sub-session', mcp__relay__message_session: 'Message session', mcp__relay__read_session: 'Read session',
+};
+/** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
+export const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.match(/^mcp__(.+?)__(.+)$/)?.slice(1).join(' · ') ?? name;
+export const summary = (input: any): string => input?.title ??
+  input?.command ?? input?.file_path ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description ?? input?.prompt ?? input?.text ?? JSON.stringify(input ?? {});
+
+const pre = 'm-0 max-h-60 overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body';
+
+function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
+  return (
+    <pre className={cn(pre, 'px-0')}>
+      {a.split('\n').map((l, i) => <div key={`a${i}`} className="bg-[#F8E1DA] px-3 text-bad">- {l}</div>)}
+      {b.split('\n').map((l, i) => <div key={`b${i}`} className="bg-[#E3EFE6] px-3 text-ok">+ {l}</div>)}
+    </pre>
+  );
+}
+
+function Body({ a, home }: { a: Approval; home?: string }) {
+  const i = a.input ?? {};
+  const path = (p?: string) => p && <div className="truncate font-mono text-[12px] text-ink">{tilde(p, home)}</div>;
+  switch (a.tool) {
+    case 'Bash': return <><pre className={pre}>{i.command}</pre>{i.description && <p className="text-[13px] text-body">{i.description}</p>}</>;
+    case 'Edit': return <>{path(i.file_path)}<Diff old={i.old_string} next={i.new_string} /></>;
+    case 'MultiEdit': return <>{path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <Diff key={n} old={e.old_string} next={e.new_string} />)}</>;
+    case 'Write': {
+      const lines = String(i.content ?? '').split('\n');
+      return <>{path(i.file_path)}<pre className={pre}>{lines.slice(0, 12).join('\n')}{lines.length > 12 && `\n… ${lines.length - 12} more lines`}</pre></>;
+    }
+    case 'Read': case 'Glob': case 'Grep':
+      return <>{path(i.file_path ?? i.path)}{i.pattern && <pre className={pre}>{i.pattern}</pre>}</>;
+    case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}</div>;
+    default: return <pre className={pre}>{JSON.stringify(i)}</pre>;
+  }
+}
+
+/** One line once settled: "Allowed · Bash ls …", "Denied: reason", "Answered: Blue", "Plan approved". */
+function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
+  const r = a.result;
+  const what = `${toolLabel(a.tool)} ${summary(a.input)}`;
+  if (!r) return [`Expired · ${what}`, 'muted'];
+  if (r.decision === 'cancelled') return [`Cancelled · ${what}`, 'muted'];
+  if (a.tool === 'AskUserQuestion')
+    return r.decision === 'deny' ? ['Skipped question', 'muted'] : [`Answered: ${Object.values(r.answers ?? {}).join(', ') || '—'}`, 'ok'];
+  if (a.tool === 'ExitPlanMode') return r.decision === 'deny' ? [`Kept planning${r.message ? `: ${r.message}` : ''}`, 'muted'] : ['Plan approved', 'ok'];
+  if (r.decision === 'deny') return [`Denied${r.message ? `: ${r.message}` : ` · ${what}`}`, 'bad'];
+  return [`${r.decision === 'always' ? 'Always allowed' : 'Allowed'} · ${what}`, 'ok'];
+}
+
+export function ApprovalCard({ a, pending, base, sid, home }: { a: Approval; pending: boolean; base: string; sid: string; home?: string }) {
+  const live = !a.result && pending;
+  return (
+    <motion.div layout transition={spring} className={cn('overflow-hidden border', live ? 'rounded-[16px] border-[#E9C9A0] bg-[#FDF6EC]' : 'rounded-[12px] border-line bg-white')}>
+      <AnimatePresence mode="popLayout" initial={false}>
+        {live
+          ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} /></motion.div>
+          : <motion.div key="done" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={soft}><Settled a={a} /></motion.div>}
+      </AnimatePresence>
+    </motion.div>
+  );
+}
+
+function Settled({ a }: { a: Approval }) {
+  const [text, tone] = settledLine(a);
+  return (
+    <div className="flex min-h-10 items-center gap-2 px-3 py-2 text-[13px]">
+      <span className={cn('flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold',
+        tone === 'ok' ? 'bg-[#E3EFE6] text-ok' : tone === 'bad' ? 'bg-[#F8E1DA] text-bad' : 'bg-paper text-muted')}>
+        {tone === 'ok' ? '✓' : tone === 'bad' ? '✕' : '–'}
+      </span>
+      <span className={cn('min-w-0 flex-1 truncate', tone === 'bad' ? 'text-bad' : tone === 'ok' ? 'text-ink' : 'text-muted')}>{text}</span>
+    </div>
+  );
+}
+
+function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: string; home?: string }) {
+  const [busy, setBusy] = useState(false);
+  const [why, setWhy] = useState<string | null>(null); // non-null: the deny/feedback field is open
+  const send = async (b: Answer) => {
+    buzz(12); setBusy(true);
+    try { await relay(base).approve(sid, a.id, b); }
+    catch (e) { setBusy(false); toast.error((e as { status?: number }).status === 410 ? 'This request expired' : `Couldn't answer: ${(e as Error).message}`); }
+  };
+  const deny = (message?: string) => send({ decision: 'deny', ...(message?.trim() && { message: message.trim() }) });
+  const plan = a.tool === 'ExitPlanMode';
+
+  const reasonField = why !== null && (
+    <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={soft} className="flex flex-col gap-2 overflow-hidden">
+      <textarea autoFocus rows={2} value={why} onChange={(e) => setWhy(e.target.value)} aria-label={plan ? 'Feedback on the plan' : 'Reason for denying'}
+        placeholder={plan ? 'What should change?' : 'Tell Claude why (optional)'}
+        className="w-full resize-none rounded-xl border border-[#E0DDD2] bg-white px-3 py-2 text-[14px] outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+      <div className="flex gap-2">
+        <Button variant="outline" className="flex-1" disabled={busy} onClick={() => setWhy(null)}>Back</Button>
+        <Button variant="dark" className="flex-1" disabled={busy} onClick={() => deny(why)}>{plan ? 'Keep planning' : 'Deny'}</Button>
+      </div>
+    </motion.div>
+  );
+
+  return (
+    <div className="flex flex-col gap-2.5 p-3.5">
+      <div className="flex items-center gap-2">
+        <motion.span className="size-2 rounded-full bg-[#C9852B]" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
+        <span className="text-[11.5px] font-semibold tracking-wide text-amber uppercase">
+          {a.tool === 'AskUserQuestion' ? 'Claude asks' : plan ? 'Plan ready' : 'Allow?'}
+        </span>
+        {!plan && a.tool !== 'AskUserQuestion' && <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{toolLabel(a.tool)}</span>}
+      </div>
+
+      {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
+        : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-white px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
+          : <Body a={a} home={home} />}
+
+      {(a.blockedPath || a.reason) && (
+        <p className="text-[12.5px] text-muted">
+          {a.blockedPath ? `Outside the project folder: ${tilde(a.blockedPath, home)}` : a.reason}
+        </p>
+      )}
+
+      {a.tool === 'AskUserQuestion' ? null : why !== null ? reasonField : plan ? (
+        <div className="flex flex-col gap-2">
+          <Button disabled={busy} onClick={() => send({ decision: 'allow', mode: 'acceptEdits' })}>Approve, auto-accept edits</Button>
+          <Button variant="outline" disabled={busy} onClick={() => send({ decision: 'allow', mode: 'default' })}>Approve, ask for each edit</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => setWhy('')}>Keep planning…</Button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex gap-2">
+            <Button variant="outline" className="flex-1" disabled={busy} onClick={() => deny()}>Deny</Button>
+            {a.canAlways && <Button variant="outline" className="flex-1" disabled={busy} onClick={() => send({ decision: 'allow', always: true })}>Always allow</Button>}
+            <Button className="flex-1" disabled={busy} onClick={() => send({ decision: 'allow' })}>Allow</Button>
+          </div>
+          <button disabled={busy} onClick={() => setWhy('')} className="self-start py-1 text-[12.5px] font-medium text-rust">Deny with reason…</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type Q = { question: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean };
+
+function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: Answer) => void }) {
+  const qs: Q[] = a.input?.questions ?? [];
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [other, setOther] = useState<Record<string, string | undefined>>({}); // undefined: "Other" closed
+  const answer = (q: Q) => [...(picked[q.question] ?? []), ...(other[q.question]?.trim() ? [other[q.question]!.trim()] : [])];
+  const done = qs.every((q) => answer(q).length > 0);
+  const toggle = (q: Q, label: string) => {
+    buzz(8);
+    setPicked((p) => {
+      const cur = p[q.question] ?? [];
+      return { ...p, [q.question]: q.multiSelect ? (cur.includes(label) ? cur.filter((l) => l !== label) : [...cur, label]) : cur[0] === label ? [] : [label] };
+    });
+    if (!q.multiSelect) setOther((o) => ({ ...o, [q.question]: undefined }));
+  };
+  const chip = (on: boolean) => cn('min-h-10 rounded-full border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
+    on ? 'border-rust bg-[#FBEAE1] text-rust' : 'border-line bg-white text-body');
+
+  return (
+    <div className="flex flex-col gap-3.5">
+      {qs.map((q) => (
+        <div key={q.question} className="flex flex-col gap-2">
+          <p className="text-[14.5px] font-semibold text-ink">{q.question}{q.multiSelect && <span className="font-normal text-muted"> · pick any</span>}</p>
+          <div className="flex flex-wrap gap-2">
+            {q.options.map((o) => (
+              <motion.button key={o.label} whileTap={{ scale: 0.95 }} title={o.description} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
+                onClick={() => toggle(q, o.label)} className={chip(picked[q.question]?.includes(o.label) ?? false)}>
+                {o.label}
+              </motion.button>
+            ))}
+            <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
+              onClick={() => {
+                const open = other[q.question] === undefined;
+                setOther((o) => ({ ...o, [q.question]: open ? '' : undefined }));
+                if (open && !q.multiSelect) setPicked((p) => ({ ...p, [q.question]: [] }));
+              }}>Other…</motion.button>
+          </div>
+          {q.options.some((o) => o.description && picked[q.question]?.includes(o.label)) && (
+            <p className="text-[12.5px] text-muted">{q.options.filter((o) => picked[q.question]?.includes(o.label)).map((o) => o.description).filter(Boolean).join(' · ')}</p>
+          )}
+          {other[q.question] !== undefined && (
+            <input autoFocus value={other[q.question]} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
+              placeholder="Your answer" className="h-11 rounded-xl border border-[#E0DDD2] bg-white px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+          )}
+        </div>
+      ))}
+      <div className="flex gap-2">
+        <Button variant="outline" className="flex-1" disabled={busy} onClick={() => send({ decision: 'deny', message: 'User skipped the question' })}>Skip</Button>
+        <Button className="flex-[2]" disabled={busy || !done}
+          onClick={() => send({ decision: 'allow', answers: Object.fromEntries(qs.map((q) => [q.question, answer(q).join(', ')])) })}>Submit</Button>
+      </div>
+    </div>
+  );
+}
+

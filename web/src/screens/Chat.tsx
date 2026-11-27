@@ -4,13 +4,14 @@ import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings } from '@/api';
-import { Options, PickerRow, SlashPicker, slashQuery } from '@/components/pickers';
+import { Options, PickerRow, SlashPicker, slashQuery, MentionPicker, useMentions, withChips } from '@/components/pickers';
+import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
-import { useChat, openSession, closeSession, addPending, type RelayEvent } from '@/store';
+import { useChat, openSession, closeSession, addPending, arrived, type RelayEvent } from '@/store';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
 import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
@@ -19,7 +20,7 @@ import * as Icon from '@/icons';
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Item = { k: 'user'; text: string } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string };
+  | Child | { k: 'report'; title: string; text: string } | Approval;
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -42,6 +43,7 @@ function toItems(events: RelayEvent[], models: Model[]): Item[] {
   const items: Item[] = [];
   const tools = new Map<string, Tool>();
   const children = new Map<string, Child>();
+  const approvals = new Map<string, Approval>();
   for (const { type, data } of events) {
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
@@ -53,6 +55,8 @@ function toItems(events: RelayEvent[], models: Model[]): Item[] {
       if (c) Object.assign(c, { title: data.title, status: data.status }, data.summary !== undefined && { summary: data.summary });
       else { const n: Child = { k: 'child', ...data }; children.set(data.id, n); items.push(n); }
     }
+    else if (type === 'relay_approval') { const a: Approval = { k: 'approval', ...data }; approvals.set(data.id, a); items.push(a); }
+    else if (type === 'relay_approval_result') { const a = approvals.get(data.id); if (a) a.result = data; }
     else if (type === 'relay_partial_text') items.push({ k: 'text', text: data.text });
     else if (type === 'assistant' && !data.parent_tool_use_id) {
       for (const b of data.message.content) {
@@ -75,7 +79,9 @@ function toItems(events: RelayEvent[], models: Model[]): Item[] {
     else if (type === 'result' && data.is_error) items.push({ k: 'note', text: data.result || 'Error', bad: true });
     else if (type === 'relay_error') items.push({ k: 'note', text: data.message, bad: true });
   }
-  return items;
+  // A question or plan lives in its approval card; its tool card would just repeat it.
+  const asked = new Set([...approvals.values()].filter((a) => /^(AskUserQuestion|ExitPlanMode)$/.test(a.tool)).map((a) => a.toolUseId));
+  return items.filter((it) => it.k !== 'tool' || !asked.has(it.id));
 }
 
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
@@ -95,7 +101,8 @@ export default function Chat({ mid, id }: { mid?: string; id: string }) {
 function ChatView({ m, id }: { m: Machine; id: string }) {
   const base = m.url;
   const home = useHome(base);
-  const { data: session } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id) });
+  const qc = useQueryClient();
+  const { data: session, dataUpdatedAt } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id) });
   const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
   const { events, streaming, pending, connected, connects, caughtUp, sessionId } = useChat();
   const mine = sessionId === `${base}|${id}`;
@@ -106,6 +113,14 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const running = (lastStatus ?? session?.status) === 'running';
 
   useEffect(() => { openSession(base, id); return closeSession; }, [base, id]);
+
+  // Pending = no result yet and the server still holds it (or it arrived after our last look at `waiting`).
+  const waiting = Array.isArray(session?.waiting) ? session.waiting : [];
+  const isPending = (aid: string) => !session || waiting.includes(aid) || (arrived.get(aid) ?? 0) > dataUpdatedAt;
+  const nApprovals = items.filter((it) => it.k === 'approval').length;
+  useEffect(() => { if (mine) qc.invalidateQueries({ queryKey: [base, 'session', id] }); }, [nApprovals, connects]);
+  const firstPending = items.findIndex((it) => it.k === 'approval' && !it.result && isPending(it.id));
+  useEffect(() => { if (caughtUp && pinnedRef.current) toBottom(true); }, [items.length, streaming.length, pending.length, running, firstPending]);
 
   const scroller = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
@@ -122,7 +137,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
     toBottom(false);
     requestAnimationFrame(() => requestAnimationFrame(() => toBottom(false)));
   }, [caughtUp, mine]);
-  useEffect(() => { if (caughtUp && pinnedRef.current) toBottom(true); }, [items.length, streaming.length, pending.length, running]);
+
 
   const onScroll = () => {
     const el = scroller.current!;
@@ -165,7 +180,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className="absolute inset-x-0 top-0 flex flex-col" style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending }} />
               </div>
             );
           })}
@@ -175,7 +190,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             {pending.map((p) => (
               <motion.div key={p.id} layout initial={{ opacity: 0, y: 16, scale: 0.96 }} animate={{ opacity: 0.75, y: 0, scale: 1 }} exit={{ opacity: 0 }}
                 className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">
-                {p.text}
+                {withChips(p.text, m.id)}
               </motion.div>
             ))}
           </AnimatePresence>
@@ -185,7 +200,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       </div>
 
       <AnimatePresence>
-        {!pinned && (
+        {!pinned && firstPending < 0 && (
           <motion.button key="jump" {...press} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
             className="absolute bottom-24 left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgba(20,20,19,.2)]">
@@ -194,7 +209,17 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         )}
       </AnimatePresence>
 
-      <Composer base={base} id={id} cwd={session?.cwd} running={running}>
+      <AnimatePresence>
+        {firstPending >= 0 && (
+          <motion.button key="needs" {...press} onClick={() => { buzz(10); v.scrollToIndex(firstPending, { align: 'center' }); }}
+            initial={{ opacity: 0, y: 12, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.9 }}
+            className="z-10 mx-auto mb-1 flex h-10 items-center gap-2 rounded-full border border-[#E9C9A0] bg-[#FDF0DC] px-4 text-[13px] font-semibold text-amber shadow-[0_6px_20px_rgba(138,75,18,.15)]">
+            <motion.span className="size-2 rounded-full bg-[#C9852B]" animate={{ scale: [1, 1.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />
+            Claude needs your approval
+          </motion.button>
+        )}
+      </AnimatePresence>
+      <Composer base={base} id={id} cwd={session?.cwd} home={home} running={running}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} />}
@@ -250,24 +275,23 @@ function Streaming({ chunks }: { chunks: string[] }) {
 }
 
 
-function ItemView({ it, fresh, mid }: { it: Item; fresh: boolean; mid: string }) {
+type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean };
+
+function ItemView({ it, fresh, mid, approval: ac }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
-    return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{it.text}</motion.div>;
+    return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{withChips(it.text, mid)}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
+  if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
   if (it.k === 'note') return <motion.div {...enter} className={cn('text-center text-[12.5px]', it.bad ? 'text-bad' : 'text-muted')}>{it.text}</motion.div>;
   return <motion.div {...enter}><ToolCard t={it} /></motion.div>;
 }
-
-const TOOL_LABEL: Record<string, string> = { mcp__relay__start_session: 'Start sub-session', mcp__relay__message_session: 'Message sub-session' };
-const summary = (input: any): string => input?.title ??
-  input?.command ?? input?.file_path ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description ?? input?.prompt ?? input?.text ?? JSON.stringify(input ?? {});
 
 function ToolCard({ t }: { t: Tool }) {
   const [open, setOpen] = useState(false);
@@ -277,7 +301,7 @@ function ToolCard({ t }: { t: Tool }) {
     <div className="overflow-hidden rounded-[14px] border border-line bg-white">
       <motion.button whileTap={{ scale: 0.985 }} onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
         <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : <Icon.Terminal />}</span>
-        <span className="shrink-0 text-[13px] font-semibold">{TOOL_LABEL[t.name] ?? t.name}</span>
+        <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input)}</span>
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.span key={state} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }}
@@ -302,21 +326,23 @@ function ToolCard({ t }: { t: Tool }) {
   );
 }
 
-function Composer({ base, id, cwd, running, children }: { base: string; id: string; cwd?: string; running: boolean; children?: React.ReactNode }) {
+function Composer({ base, id, cwd, home, running, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; children?: React.ReactNode }) {
   const api = relay(base);
   const [text, setText] = useState('');
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
   const commands = useCommands(base, cwd);
   const q = slashQuery(text);
+  const at = useMentions(text, setText, field);
   const pick = (name: string) => { buzz(10); setText(`/${name} `); field.current?.focus(); };
   const toggleSlash = () => { setText(q !== null ? '' : '/'); field.current?.focus(); };
   const send = async () => {
     const t = text.trim();
     if (!t) return;
+    const wire = at.encode(t);
     setText(''); setErr('');
-    const undo = addPending(t); // bubble shows instantly; the server echo replaces it
-    try { await api.prompt(id, t); } catch (e) { undo(); setText(t); setErr((e as Error).message); }
+    const undo = addPending(wire); // bubble shows instantly; the server echo replaces it
+    try { await api.prompt(id, wire); at.clear(); } catch (e) { undo(); setText(t); setErr((e as Error).message); }
   };
   return (
     <div className="relative z-10 bg-ivory px-3 pt-2" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
@@ -327,14 +353,20 @@ function Composer({ base, id, cwd, running, children }: { base: string; id: stri
             <SlashPicker commands={commands} query={q} onPick={pick} className="max-h-[45dvh] shadow-[0_8px_24px_rgba(20,20,19,.1)]" />
           </motion.div>
         )}
+        {at.query !== null && (
+          <motion.div key="at" initial={{ opacity: 0, y: 12, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }}
+            className="absolute inset-x-3 bottom-full mb-1 origin-bottom">
+            <MentionPicker base={base} exclude={id} query={at.query} home={home} onPick={(s) => { buzz(10); at.pick(s); }} className="max-h-[45dvh] shadow-[0_8px_24px_rgba(20,20,19,.1)]" />
+          </motion.div>
+        )}
       </AnimatePresence>
       <AnimatePresence>{err && <motion.p initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="px-2 pb-1 text-[12.5px] text-bad">{err}</motion.p>}</AnimatePresence>
       <motion.div layout className="flex items-end gap-2 rounded-[22px] border border-[#E0DDD2] bg-white py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgba(20,20,19,.05)] transition-shadow focus-within:shadow-[0_0_0_2px_#D97757]">
         <motion.button {...press} onMouseDown={(e) => e.preventDefault()} onClick={toggleSlash} aria-label="Skills and commands" aria-pressed={q !== null}
           className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-[#FBEAE1] text-rust' : 'text-muted')}>/</motion.button>
         <label htmlFor="composer" className="sr-only">Message Claude</label>
-        <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && q !== null) setText(''); }}
+        <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => { setText(e.target.value); at.track(e); }} onSelect={at.track}
+          onKeyDown={(e) => { at.onKeyDown(e); if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && q !== null) setText(''); }}
           placeholder={running ? 'Queue a follow-up…' : 'Reply…'}
           className="field-sizing-content max-h-40 min-h-10 flex-1 resize-none bg-transparent py-2 text-[15px] leading-[1.4] text-ink outline-none" />
         <AnimatePresence initial={false}>

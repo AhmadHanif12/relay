@@ -75,8 +75,9 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
   const info = useInfo(m);
   const key = [m.url, 'sessions'];
   const { roots, kids } = tree(q.data ?? []);
-  const running = roots.filter((s) => s.status === 'running');
-  const recent = roots.filter((s) => s.status !== 'running');
+  const needs = (s: Session) => +((s.waiting as number) > 0);
+  const running = roots.filter((s) => s.status === 'running' || needs(s)).sort((a, b) => needs(b) - needs(a));
+  const recent = roots.filter((s) => s.status !== 'running' && !needs(s));
   const name = machineName(m);
 
   const archive = async (s: Session) => {
@@ -225,7 +226,9 @@ function Row({ s, c: { m, home, onStop, onArchive }, child }: { s: Session; c: C
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <motion.span layoutId={`title-${m.id}-${s.id}`} className={`truncate text-[14.5px] ${run ? 'font-semibold' : 'font-medium'}`}>{s.title}</motion.span>
           <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>
-          {run && <span className="text-[12.5px] text-amber">Working…</span>}
+          {(s.waiting as number) > 0
+            ? <span className="flex items-center gap-1.5 self-start rounded-full bg-[#FDF0DC] px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-[#C9852B]" />Needs approval</span>
+            : run && <span className="text-[12.5px] text-amber">Working…</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">

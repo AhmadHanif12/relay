@@ -9,7 +9,7 @@ export const soft: Transition = { type: 'spring', stiffness: 260, damping: 30 };
 /** Spread onto any motion element for the 0.97 press feedback. */
 export const press = { whileTap: { scale: 0.97 }, transition: spring } as const;
 
-export const buzz = (ms = 18) => { try { navigator.vibrate?.(ms); } catch { /* unsupported */ } };
+export const buzz = (ms: number | number[] = 18) => { try { navigator.vibrate?.(ms); } catch { /* unsupported */ } };
 
 export const Skeleton = ({ className }: { className?: string }) => (
   <div className={cn('animate-pulse rounded-lg bg-sand', className)} />

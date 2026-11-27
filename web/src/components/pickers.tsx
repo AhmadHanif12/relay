@@ -1,6 +1,8 @@
+import { useRef, useState, type RefObject } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { type Command } from '@/api';
-import { cn } from '@/lib/utils';
+import { useQuery } from '@tanstack/react-query';
+import { relay, type Command, type Session } from '@/api';
+import { ago, cn, tilde } from '@/lib/utils';
 import { press, spring } from '@/motion';
 import * as Icon from '@/icons';
 
@@ -85,4 +87,88 @@ export function SlashPicker({ commands, query, onPick, className }: { commands: 
       ))}
     </div>
   );
+}
+
+// ---------------------------------------------------------------- @session mentions
+// The field shows `@Title`; on send each remembered title still present becomes `@[Title](session:<id>)`.
+export const MENTION = /@\[([^\]\n]{1,120})\]\(session:([0-9a-f-]{36})\)/g;
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export function useMentions(text: string, setText: (t: string) => void, field: RefObject<HTMLTextAreaElement | HTMLInputElement | null>) {
+  const [caret, setCaret] = useState(0);
+  const map = useRef(new Map<string, string>()); // title -> session id
+  const titles = () => [...map.current.keys()].sort((a, b) => b.length - a.length); // longest first: "Fix" vs "Fix tests"
+  // Titles have spaces, so the query may too; a mention already placed doesn't reopen the picker.
+  const raw = text.slice(0, caret).match(/(?:^|\s)@([^@\n]{0,60})$/)?.[1] ?? null;
+  const query = raw !== null && !titles().some((t) => raw.startsWith(t)) ? raw : null;
+  const place = (next: string, c: number) => {
+    setText(next); setCaret(c);
+    requestAnimationFrame(() => { field.current?.focus(); field.current?.setSelectionRange(c, c); });
+  };
+  return {
+    query,
+    track: (e: { currentTarget: HTMLTextAreaElement | HTMLInputElement }) => setCaret(e.currentTarget.selectionStart ?? 0),
+    pick: (s: Session) => {
+      const start = caret - query!.length - 1;
+      const ins = `@${s.title} `;
+      map.current.set(s.title, s.id);
+      place(text.slice(0, start) + ins + text.slice(caret), start + ins.length);
+    },
+    /** Backspace right after a mention removes the whole `@Title`. */
+    onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
+      const el = e.currentTarget;
+      if (e.key !== 'Backspace' || el.selectionStart !== el.selectionEnd) return;
+      const before = text.slice(0, el.selectionStart ?? 0);
+      const t = titles().find((t) => before.endsWith(`@${t}`));
+      if (!t) return;
+      e.preventDefault();
+      const start = before.length - t.length - 1;
+      place(text.slice(0, start) + text.slice(before.length), start);
+    },
+    encode: (t: string) => titles().reduce((acc, title) => {
+      const token = `@[${title.replace(/[\]\n]/g, ' ').slice(0, 120)}](session:${map.current.get(title)})`;
+      return acc.replace(new RegExp(`(^|\\s)@${esc(title)}(?=$|[\\s.,!?;:])`, 'g'), (_m, pre: string) => pre + token);
+    }, t),
+    clear: () => map.current.clear(),
+  };
+}
+
+/** Sessions on this machine, running first then most recent, filtered by title and folder. */
+export function MentionPicker({ base, exclude, query, home, onPick, className }: { base: string; exclude?: string; query: string; home?: string; onPick: (s: Session) => void; className?: string }) {
+  const { data, isPending } = useQuery({ queryKey: [base, 'sessions'], queryFn: () => relay(base).sessions() });
+  const q = query.toLowerCase();
+  const hits = (data ?? []).filter((s) => s.id !== exclude && (s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q)))
+    .sort((a, b) => +(b.status === 'running') - +(a.status === 'running') || b.updated_at - a.updated_at).slice(0, 30);
+  if (!isPending && !hits.length && /\s/.test(query)) return null; // "@foo bar" with no match is just text
+  return (
+    <div className={cn('no-scrollbar overflow-y-auto rounded-2xl border border-line bg-white', className)} role="listbox" aria-label="Sessions">
+      <div className="section-label sticky top-0 z-[1] bg-white px-3.5 pt-2.5 pb-1">Sessions</div>
+      {isPending && <div className="p-4 text-[13px] text-muted">Loading sessions…</div>}
+      {!isPending && !hits.length && <div className="p-4 text-[13px] text-muted">No session matches @{query}</div>}
+      {hits.map((s) => (
+        <motion.button key={s.id} {...press} role="option" aria-selected={false}
+          onMouseDown={(e) => e.preventDefault()} onClick={() => onPick(s)}
+          className="flex min-h-12 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left last:border-0">
+          <span className={cn('size-[7px] shrink-0 rounded-full', s.status === 'running' ? 'bg-clay' : s.status === 'error' ? 'bg-bad' : 'bg-[#B5B3AA]')} />
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="truncate text-[14px] font-medium text-ink">{s.title}</span>
+            <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>
+          </span>
+          <span className="shrink-0 text-xs text-muted tabular-nums">{ago(s.updated_at)}</span>
+        </motion.button>
+      ))}
+    </div>
+  );
+}
+
+/** Prompt text with `@[Title](session:id)` tokens as tappable chips. */
+export function withChips(text: string, mid: string) {
+  const out: React.ReactNode[] = [];
+  let at = 0;
+  for (const m of text.matchAll(MENTION)) {
+    out.push(text.slice(at, m.index),
+      <a key={m.index} href={`#/m/${mid}/s/${m[2]}`} className="box-decoration-clone rounded-md bg-[#F6DCCD] px-1 py-px font-medium text-rust">@{m[1]}</a>);
+    at = m.index + m[0].length;
+  }
+  return at ? [...out, text.slice(at)] : text;
 }

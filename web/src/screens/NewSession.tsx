@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
-import { Options, PickerRow, Radio, SlashPicker, slashQuery } from '@/components/pickers';
+import { Options, PickerRow, Radio, SlashPicker, slashQuery, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useMachines, machineName } from '@/machines';
 import { cn, tilde } from '@/lib/utils';
@@ -42,6 +42,7 @@ export default function NewSession() {
   const commands = useCommands(base, folder);
   const skills = commands.filter((c) => !c.builtin);
   const q = slashQuery(prompt);
+  const at = useMentions(prompt, setPrompt, first);
   // Replace any leading /command so chips swap rather than stack.
   const pickSkill = (name: string) => {
     setPrompt((p) => `/${name} ${p.replace(/^\/\S*\s*/, '')}`); setSheet(null);
@@ -49,7 +50,7 @@ export default function NewSession() {
   };
 
   const start = useMutation({
-    mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt, effort, compact_window: win }),
+    mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt: at.encode(prompt.trim()), effort, compact_window: win }),
     onSuccess: (s) => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 
@@ -123,9 +124,10 @@ export default function NewSession() {
 
         <section className="flex flex-col gap-2">
           <label htmlFor="first" className="section-label">First message</label>
-          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="What should Claude work on?"
+          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} placeholder="What should Claude work on?"
             className="w-full resize-none rounded-2xl border border-[#E0DDD2] bg-white px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_#D97757]" />
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
+          {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
         </section>
         <AnimatePresence>{start.isError && <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="text-[13px] text-bad">{start.error.message}</motion.p>}</AnimatePresence>
       </main>

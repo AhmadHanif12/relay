@@ -4,7 +4,9 @@ export type Session = {
   id: string; cwd: string; title: string; model: string; permission_mode: string;
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
+  waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
 };
+export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
 export type Model = { value: string; displayName: string; description: string; efforts: string[] };
@@ -36,6 +38,7 @@ export const relay = (base: string) => {
     prompt: (id: string, text: string) => r(`/api/sessions/${id}/prompt`, { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
+    approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
   };
 };
 export type Api = ReturnType<typeof relay>;
@@ -74,7 +77,7 @@ export const kTokens = (n: number) =>
 export const MODES = [
   { key: 'acceptEdits', label: 'Auto edits', desc: 'Edits apply without asking' },
   { key: 'plan', label: 'Plan', desc: 'Read-only, proposes a plan' },
-  { key: 'default', label: 'Ask', desc: 'Unapproved tools are denied until approvals ship' },
+  { key: 'default', label: 'Ask', desc: 'Asks before running unapproved tools' },
   { key: 'auto', label: 'Auto', desc: 'A classifier approves safe actions, blocks risky ones' },
   { key: 'bypassPermissions', label: 'Bypass', desc: 'Runs every tool without asking' },
 ];

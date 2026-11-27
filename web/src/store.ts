@@ -19,6 +19,8 @@ export const useChat = create<ChatState>(() => ({
   sessionId: null, events: [], lastSeq: 0, streaming: [], pending: [], connected: false, connects: 0, caughtUp: false,
 }));
 
+export const arrived = new Map<string, number>();
+
 let ws: WebSocket | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let dropped = false;
@@ -54,6 +56,8 @@ function connect() {
         streaming: e.type === 'assistant' || e.type === 'result' || e.type === 'relay_partial_text' ? [] : s.streaming,
       };
     });
+    // Approvals that arrive live are pending until a session refetch newer than this says otherwise.
+    if (useChat.getState().caughtUp && e.type === 'relay_approval') { arrived.set(e.data.id, Date.now()); buzz([30, 60, 30]); }
     if (useChat.getState().caughtUp && e.type === 'relay_status' && e.data.status === 'idle') buzz(25);
   };
   sock.onclose = () => {
