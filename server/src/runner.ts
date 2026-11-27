@@ -1,0 +1,114 @@
+import { query, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode } from '@anthropic-ai/claude-agent-sdk';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { sessions, events, type Event } from './db.js';
+
+// Symlink, not its target: Claude Code auto-updates swap the target.
+const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
+const IDLE_CLOSE_MS = 30 * 60_000;
+
+type Listener = (e: Event | { type: 'partial'; data: unknown }) => void;
+const listeners = new Map<string, Set<Listener>>();
+
+export function subscribe(sessionId: string, fn: Listener) {
+  let set = listeners.get(sessionId);
+  if (!set) listeners.set(sessionId, (set = new Set()));
+  set.add(fn);
+  return () => set.delete(fn);
+}
+
+function emit(sessionId: string, type: string, data: unknown) {
+  const e = events.append(sessionId, type, data);
+  listeners.get(sessionId)?.forEach((fn) => fn(e));
+}
+
+/** Push-based async iterable feeding prompts into a long-lived streaming query. */
+function inbox() {
+  const items: SDKUserMessage[] = [];
+  let wake: (() => void) | undefined;
+  return {
+    push(m: SDKUserMessage) { items.push(m); wake?.(); },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        while (items.length) yield items.shift()!;
+        await new Promise<void>((r) => (wake = r));
+        wake = undefined;
+      }
+    },
+  };
+}
+
+type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout };
+const runners = new Map<string, Runner>();
+
+function start(sessionId: string): Runner {
+  const s = sessions.get(sessionId)!;
+  const input = inbox();
+  const q = query({
+    prompt: input,
+    options: {
+      cwd: s.cwd,
+      model: s.model,
+      permissionMode: s.permission_mode as PermissionMode,
+      allowDangerouslySkipPermissions: s.permission_mode === 'bypassPermissions',
+      pathToClaudeCodeExecutable: CLAUDE,
+      settingSources: ['user', 'project'],
+      systemPrompt: { type: 'preset', preset: 'claude_code' },
+      includePartialMessages: true,
+      ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
+    },
+  });
+  const r: Runner = { q, input };
+  runners.set(sessionId, r);
+  pump(sessionId, r);
+  return r;
+}
+
+async function pump(sessionId: string, r: Runner) {
+  try {
+    for await (const m of r.q as AsyncIterable<SDKMessage>) {
+      if (m.type === 'stream_event') {
+        // Token deltas are live-only; the full assistant message is persisted when it lands.
+        listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: m.event }));
+        continue;
+      }
+      if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
+      emit(sessionId, m.type, m);
+      if (m.type === 'result') {
+        setStatus(sessionId, 'idle');
+        r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
+      }
+    }
+  } catch (err) {
+    emit(sessionId, 'relay_error', { message: String((err as Error)?.message ?? err) });
+    setStatus(sessionId, 'error');
+  } finally {
+    if (runners.get(sessionId) === r) runners.delete(sessionId);
+    if (sessions.get(sessionId)?.status === 'running') setStatus(sessionId, 'idle');
+  }
+}
+
+function setStatus(sessionId: string, status: string) {
+  sessions.update(sessionId, { status });
+  emit(sessionId, 'relay_status', { status });
+}
+
+function stop(sessionId: string) {
+  const r = runners.get(sessionId);
+  runners.delete(sessionId);
+  r?.q.close();
+}
+
+export function sendPrompt(sessionId: string, text: string) {
+  const r = runners.get(sessionId) ?? start(sessionId);
+  clearTimeout(r.idleTimer);
+  emit(sessionId, 'relay_prompt', { text });
+  setStatus(sessionId, 'running');
+  r.input.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
+}
+
+export async function interrupt(sessionId: string) {
+  await runners.get(sessionId)?.q.interrupt();
+}
+
+export const isLive = (sessionId: string) => runners.has(sessionId);
