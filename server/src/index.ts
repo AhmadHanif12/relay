@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
 import { sendPrompt, interrupt, subscribe, isLive } from './runner.js';
+import { commandsFor } from './commands.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const MODELS = new Set(['opus', 'sonnet', 'haiku']);
@@ -41,6 +42,12 @@ app.get('/api/fs', async (req, reply) => {
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));
+
+app.get('/api/commands', async (req, reply) => {
+  const cwd = insideRoot((req.query as { cwd?: string }).cwd || HOME);
+  if (!cwd) return reply.code(400).send({ error: 'not a directory under home' });
+  return commandsFor(cwd);
+});
 
 app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id) })));
 

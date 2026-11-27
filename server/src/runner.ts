@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { sessions, events, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
-const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
+export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
 const IDLE_CLOSE_MS = 30 * 60_000;
 
 type Listener = (e: Event | { type: 'partial'; data: unknown }) => void;
