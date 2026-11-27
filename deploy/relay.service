@@ -1,0 +1,16 @@
+[Unit]
+Description=Relay - phone UI for Claude Code sessions
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/relay
+ExecStart=/usr/bin/node server/dist/index.js
+Environment=NODE_ENV=production
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3
+# Long-running Claude children belong to the service; stop them with it.
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
