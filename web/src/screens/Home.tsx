@@ -67,7 +67,7 @@ function tree(sessions: Session[]) {
   return { roots: sessions.filter((s) => !s.parent_id || !ids.has(s.parent_id)), kids };
 }
 
-type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void };
+type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void; folder?: boolean };
 
 function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: boolean; stagger: boolean }) {
   const home = useHome(m.url);
@@ -104,9 +104,10 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
         <List>
           {q.isPending && <RowSkeleton />}
           {offline && !q.data && <div className="flex items-center gap-2 p-4 text-[13px] text-muted">Offline<span className="truncate font-mono text-[11.5px]">{new URL(m.url).host}</span></div>}
-          <AnimatePresence initial={false}>{rows([...running, ...recent])}</AnimatePresence>
+          {!!running.length && <AnimatePresence initial={false}>{rows(running)}</AnimatePresence>}
           {q.isSuccess && !roots.length && <div className="p-4 text-[13px] text-muted">No sessions yet.</div>}
         </List>
+        <div className="mt-2 flex flex-col gap-4"><Folders list={recent} c={ctx} offset={running.length} /></div>
       </section>
     );
   }
@@ -124,16 +125,51 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
           )}
         </List>
       </section>
-      {(q.isPending || !!recent.length) && (
-        <section className="flex flex-col gap-2">
-          <h2 className="section-label">Recent</h2>
-          <List>
-            {q.isPending && <><RowSkeleton /><RowSkeleton /><RowSkeleton /></>}
-            <AnimatePresence initial={false}>{rows(recent, running.length)}</AnimatePresence>
-          </List>
-        </section>
-      )}
+      {q.isPending && <List><RowSkeleton /><RowSkeleton /><RowSkeleton /></List>}
+      <Folders list={recent} c={ctx} offset={running.length} />
     </>
+  );
+}
+
+const PREVIEW = 3;
+/** Idle sessions grouped by working directory, newest folder first. Each folder shows PREVIEW rows until expanded. */
+function Folders({ list, c, offset }: { list: Session[]; c: Ctx; offset: number }) {
+  const groups = new Map<string, Session[]>();
+  for (const s of list) groups.set(s.cwd, [...(groups.get(s.cwd) ?? []), s]);
+  return <>{[...groups].map(([cwd, ss]) => <Folder key={cwd} cwd={cwd} ss={ss} c={c} offset={offset} />)}</>;
+}
+
+function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; offset: number }) {
+  const [open, setOpen] = useState(true);
+  const [all, setAll] = useState(false);
+  const shown = all ? ss : ss.slice(0, PREVIEW);
+  const name = cwd.replace(/\/+$/, '').split('/').pop() || '/';
+  return (
+    <section className="flex flex-col gap-2">
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2.5 rounded-xl px-1 py-1 text-left">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5E5D59" strokeWidth="1.8" strokeLinejoin="round"><path d="M3 6h6l2 2h10v11H3z" /></svg>
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-[15px] font-semibold text-ink">{name}</span>
+          <span className="truncate font-mono text-[11.5px] text-muted">{tilde(cwd, c.home)}</span>
+        </span>
+        <span className="rounded-full bg-sand px-2 py-0.5 text-[12px] font-medium text-body">{ss.length}</span>
+        <motion.svg animate={{ rotate: open ? 90 : 0 }} transition={spring} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#5E5D59" strokeWidth="2"><path d="M9 6l6 6-6 6" /></motion.svg>
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={spring} className="overflow-hidden">
+            <List>
+              <AnimatePresence initial={false}>{shown.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={{ ...c, folder: true }} />)}</AnimatePresence>
+              {ss.length > PREVIEW && (
+                <button onClick={() => setAll(!all)} className="p-3.5 text-left text-[13px] font-medium text-rust">
+                  {all ? 'Show less' : `Show ${ss.length - PREVIEW} more`}
+                </button>
+              )}
+            </List>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
   );
 }
 
@@ -194,7 +230,7 @@ const RowSkeleton = () => (
 
 const ACTIONS_W = 152;
 
-function Row({ s, c: { m, home, onStop, onArchive }, child }: { s: Session; c: Ctx; child?: boolean }) {
+function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
   const models = useModels(m.url);
   const run = s.status === 'running';
   const [scope, animate] = useAnimate();
@@ -225,7 +261,7 @@ function Row({ s, c: { m, home, onStop, onArchive }, child }: { s: Session; c: C
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <motion.span layoutId={`title-${m.id}-${s.id}`} className={`truncate text-[14.5px] ${run ? 'font-semibold' : 'font-medium'}`}>{s.title}</motion.span>
-          <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>
+          {!folder && <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>}
           {(s.waiting as number) > 0
             ? <span className="flex items-center gap-1.5 self-start rounded-full bg-[#FDF0DC] px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-[#C9852B]" />Needs approval</span>
             : run && <span className="text-[12.5px] text-amber">Working…</span>}

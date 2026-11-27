@@ -255,6 +255,35 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             } else ListRow(vm, r.s, r.depth, home, i, base + i, rows.lastIndex, openRow, { openRow = it }, onOpen, m)
                         }
                     }
+                    // Idle sessions grouped by working directory, newest folder first; each shows FOLDER_PREVIEW until expanded.
+                    fun folders(mid: String, tops: List<Session>, all: List<Session>, home: String?, firstTop: Dp) {
+                        tops.groupBy { it.cwd }.entries.forEachIndexed { fi, (cwd, list) ->
+                            val fk = "fold:$mid:$cwd"; val mk = "more:$mid:$cwd"
+                            val open = fk !in vm.expanded // folders start open; the set records collapsed ones
+                            item("fh/$mid/$cwd") {
+                                FolderHeader(cwd, home, list.size, 0, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem()) {
+                                    if (!vm.expanded.remove(fk)) vm.expanded += fk
+                                }
+                            }
+                            if (!open) return@forEachIndexed
+                            val all3 = mk in vm.expanded
+                            val shown = if (all3) list else list.take(FOLDER_PREVIEW)
+                            val rows = sessionTree(shown, all, isOpen)
+                            val hidden = list.size - shown.size
+                            val needMore = list.size > FOLDER_PREVIEW
+                            val base = gi; gi += rows.size
+                            itemsIndexed(rows, key = { _, r -> "f/" + r.key }, contentType = { _, r -> if (r.kids != null) "toggle" else "row" }) { i, r ->
+                                val md = Modifier.animateItem()
+                                val last = i == rows.lastIndex && !needMore
+                                if (r.kids != null) ToggleRow(r, i == 0, last, r.s.key in vm.expanded, md) {
+                                    if (!vm.expanded.remove(r.s.key)) vm.expanded += r.s.key
+                                } else ListRow(vm, r.s, r.depth, FOLDER, i, base + i, if (needMore) rows.size else rows.lastIndex, openRow, { openRow = it }, onOpen, md)
+                            }
+                            if (needMore) item("fm/$mid/$cwd") {
+                                MoreRow(hidden, Modifier.animateItem()) { if (!vm.expanded.remove(mk)) vm.expanded += mk }
+                            }
+                        }
+                    }
                     if (!multi) {
                         val m = machines.first()
                         val st = vm.byMachine[m.id]
@@ -262,7 +291,6 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                         val loading = all == null && st?.error == null
                         val tops = topLevel(all.orEmpty())
                         val running = sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 }, all.orEmpty(), isOpen)
-                        val recent = sessionTree(tops.filter { !it.running }, all.orEmpty(), isOpen)
                         st?.error?.let { msg ->
                             item("error") { ErrorBanner(m.name, msg, Modifier.animateItem().padding(bottom = 20.dp)) }
                         }
@@ -275,11 +303,11 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             }
                         }
                         group(running, st?.home)
-                        if (loading || recent.isNotEmpty()) {
-                            item("label-recent") { SectionLabel("Recent", Modifier.animateItem().padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
+                        if (loading) {
+                            item("label-recent") { SectionLabel("Folders", Modifier.animateItem().padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
+                            item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
                         }
-                        if (loading) item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
-                        group(recent, st?.home)
+                        folders(m.id, tops.filter { !it.running }, all.orEmpty(), st?.home, 24.dp)
                     } else machines.filter { filter == null || it.id == filter }.forEachIndexed { mi, m ->
                         val st = vm.byMachine[m.id]
                         val all = st?.sessions.orEmpty()
@@ -302,7 +330,8 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             }
                             else -> {
                                 val tops = topLevel(all)
-                                group(sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 } + tops.filter { !it.running }, all, isOpen), st.home)
+                                group(sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 }, all, isOpen), st.home)
+                                folders(m.id, tops.filter { !it.running }, all, st.home, if (tops.any { it.running }) 14.dp else 0.dp)
                             }
                         }
                     }
@@ -379,6 +408,41 @@ private fun ToggleRow(r: TreeRow, first: Boolean, last: Boolean, open: Boolean, 
 }
 
 private val INDENT = 28.dp
+private const val FOLDER = "\u0000folder" // sentinel `home`: row sits under a folder header, so skip its path line
+private const val FOLDER_PREVIEW = 3
+
+/** Folder header: last path segment, ~/path, count; tap collapses the folder. */
+@Composable
+private fun FolderHeader(cwd: String, home: String?, count: Int, running: Int, open: Boolean, top: Dp, modifier: Modifier, onClick: () -> Unit) {
+    val rot by animateFloatAsState(if (open) 90f else 0f, Motion.snappy(), label = "fchev")
+    Row(modifier.fillMaxWidth().padding(top = top).clip(RoundedCornerShape(12.dp)).pressable(onClick = onClick)
+        .padding(start = 4.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Glyph(Relay.Muted, 16.dp, folderPath)
+        Column(Modifier.weight(1f)) {
+            Text(cwd.trimEnd('/').substringAfterLast('/').ifEmpty { "/" }, style = Type.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(tilde(cwd, home), style = Type.path.copy(fontSize = 11.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (running > 0) Text("$running running", style = Type.small.copy(fontSize = 12.sp, color = Relay.Amber))
+        Text("$count", Modifier.clip(CircleShape).background(Relay.Sand).padding(horizontal = 8.dp, vertical = 2.dp),
+            style = Type.small.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Relay.Body))
+        Box(Modifier.graphicsLayer { rotationZ = rot }) { Glyph(G.CHEVRON, size = 14.dp) }
+    }
+}
+
+private val folderPath: Path.(Float) -> Unit = { u ->
+    moveTo(3f * u, 6f * u); lineTo(9f * u, 6f * u); lineTo(11f * u, 8f * u); lineTo(21f * u, 8f * u)
+    lineTo(21f * u, 19f * u); lineTo(3f * u, 19f * u); close()
+}
+
+@Composable
+private fun MoreRow(n: Int, modifier: Modifier, onClick: () -> Unit) {
+    Row(modifier.fillMaxWidth().cardSlice(false, true).pressable(onClick = onClick).heightIn(min = 40.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(if (n > 0) "Show $n more" else "Show less", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
+    }
+}
 /** Thin vertical line under the parent's icon for rows at [depth] >= 1. */
 private fun Modifier.treeLine(depth: Int): Modifier = if (depth == 0) this else drawBehind {
     val x = (32.dp + INDENT * (depth - 1)).toPx()
@@ -503,7 +567,7 @@ private fun SessionRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(s.label, style = Type.rowTitle.copy(fontWeight = if (run) FontWeight.SemiBold else FontWeight.Medium),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.sharedTitle(s.key))
-                Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (home != FOLDER) Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (s.waitingCount > 0) Text("Needs approval", Modifier.padding(top = 2.dp).clip(CircleShape).background(Relay.Amber)
                     .padding(horizontal = 8.dp, vertical = 2.dp), style = Type.small.copy(fontSize = 11.5.sp, color = Relay.Ivory, fontWeight = FontWeight.SemiBold))
                 else if (run) Text("Working…", style = Type.small.copy(color = Relay.Amber))
