@@ -119,7 +119,7 @@ app.post('/api/sessions', async (req, reply) => {
   if (!cwd || !(await validModel(model)) || !MODES.has(permission_mode) || !validEffort(effort) || !validWindow(compact_window) || !prompt)
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/\s+/g, ' ').slice(0, 80) });
+  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) });
   sendPrompt(id, prompt);
   return sessions.get(id);
 });
