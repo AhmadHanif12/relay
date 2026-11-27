@@ -65,7 +65,7 @@ function start(sessionId: string): Runner {
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
-      allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session'],
+      allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session'],
       ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
     },
   });
@@ -127,7 +127,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   clearTimeout(r.idleTimer);
   emit(sessionId, 'relay_prompt', { text, from });
   setStatus(sessionId, 'running');
-  r.input.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
+  r.input.push({ type: 'user', message: { role: 'user', content: withMentions(text, sessionId) }, parent_tool_use_id: null });
 }
 
 export async function interrupt(sessionId: string) {
@@ -166,15 +166,60 @@ function relayTools(parentId: string) {
         sendPrompt(id, a.prompt);
         return ok(`Started sub-session ${id}. Its result will arrive as a "[Sub-session" message; keep working on other things meanwhile.`);
       }),
-      tool('message_session', 'Send a follow-up message to one of your sub-sessions (by id).', {
+      tool('message_session', 'Send a message to another Relay session (a sub-session or one the user tagged), by id. It runs as a new turn there.', {
         id: z.string(), text: z.string().min(1),
       }, async (a) => {
-        if (sessions.get(a.id)?.parent_id !== parentId) return fail('not one of your sub-sessions');
+        if (a.id === parentId) return fail('that is this session');
+        if (!sessions.get(a.id)) return fail('no such session');
         sendPrompt(a.id, a.text);
         return ok('Sent.');
       }),
+      tool('read_session', 'Read the recent transcript of another Relay session (sub-session or tagged), by id.', {
+        id: z.string(), turns: z.number().int().min(1).max(50).optional().describe('How many recent exchanges (default 10)'),
+      }, async (a) => {
+        const t = sessions.get(a.id);
+        if (!t) return fail('no such session');
+        return ok(`Session "${t.title}" (${t.status}, ${t.cwd})\n\n${transcriptOf(a.id, a.turns ?? 10, 20000) || '(empty)'}`);
+      }),
     ],
   });
+}
+
+// ---------------------------------------------------------------- @mentions
+// Clients insert `@[Title](session:<id>)`. The bubble keeps the token (rendered as a chip);
+// Claude gets plain `@Title` plus a block describing each tagged session.
+const MENTION = /@\[([^\]\n]{1,120})\]\(session:([0-9a-f-]{36})\)/g;
+
+/** Last `turns` prompts and replies of a session, from its event log. */
+export function transcriptOf(id: string, turns = 6, maxChars = 6000): string {
+  const out: string[] = [];
+  for (const e of events.after(id, 0)) {
+    const d = e.data as any;
+    if (e.type === 'relay_prompt') out.push(`User: ${d.text}`);
+    else if (e.type === 'assistant') {
+      const t = (d.message?.content ?? []).flatMap((b: any) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
+      if (t) out.push(`Claude: ${t}`);
+    }
+  }
+  let text = '';
+  for (let i = out.length - 1, n = 0; i >= 0 && n < turns * 2; i--, n++) {
+    if (text.length + out[i].length > maxChars) { text = `${out[i].slice(-Math.max(0, maxChars - text.length))}\n\n${text}`; break; }
+    text = `${out[i]}\n\n${text}`;
+  }
+  return text.trim();
+}
+
+function withMentions(text: string, self: string): string {
+  const ids = new Set<string>();
+  const plain = text.replace(MENTION, (_m, title: string, id: string) => { if (id !== self) ids.add(id); return `@${title}`; });
+  const blocks = [...ids].flatMap((id) => {
+    const s = sessions.get(id);
+    if (!s) return [];
+    return [`<tagged_session id="${id}" title="${s.title.replace(/"/g, "'")}" cwd="${s.cwd}" status="${s.status}" model="${s.model}">\n` +
+      `Recent conversation (newest last):\n${transcriptOf(id) || '(empty)'}\n</tagged_session>`];
+  });
+  if (!blocks.length) return plain;
+  return `${plain}\n\n<relay_context>\nThe user tagged these Relay sessions. Use read_session for more of a transcript, message_session to send one a message.\n${blocks.join('\n')}\n</relay_context>`;
 }
 
 function reportToParent(childId: string, text: string | undefined, error: boolean) {
