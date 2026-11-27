@@ -55,7 +55,8 @@ function start(sessionId: string): Runner {
       cwd: s.cwd,
       model: s.model,
       permissionMode: s.permission_mode as PermissionMode,
-      allowDangerouslySkipPermissions: s.permission_mode === 'bypassPermissions',
+      // Lets the phone flip a running session into bypass; the starting mode is still whatever was chosen (default acceptEdits).
+      allowDangerouslySkipPermissions: true,
       pathToClaudeCodeExecutable: CLAUDE,
       settingSources: ['user', 'project'],
       systemPrompt: { type: 'preset', preset: 'claude_code' },
