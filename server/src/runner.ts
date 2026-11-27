@@ -1,11 +1,16 @@
-import { query, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel } from '@anthropic-ai/claude-agent-sdk';
+import { query, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { insideRoot } from './fsguard.js';
 import { sessions, events, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
 const IDLE_CLOSE_MS = 30 * 60_000;
+const MAX_DEPTH = 3;        // root -> child -> grandchild -> great-grandchild
+const MAX_CHILDREN = 10;    // per parent, so a confused model can't fork-bomb the box
 
 type Listener = (e: Event | { type: 'partial'; data: unknown }) => void;
 const listeners = new Map<string, Set<Listener>>();
@@ -38,7 +43,7 @@ function inbox() {
   };
 }
 
-type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout };
+type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string };
 const runners = new Map<string, Runner>();
 
 function start(sessionId: string): Runner {
@@ -57,6 +62,8 @@ function start(sessionId: string): Runner {
       includePartialMessages: true,
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
+      mcpServers: { relay: relayTools(sessionId) },
+      allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session'],
       ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
     },
   });
@@ -78,13 +85,18 @@ async function pump(sessionId: string, r: Runner) {
         listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: ev }));
         continue;
       }
-      if (m.type === 'assistant') inflight = '';
+      if (m.type === 'assistant') {
+        inflight = '';
+        const text = m.message.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
+        if (text) r.lastText = text;
+      }
       // An interrupt ends the turn without an assistant message; keep what the phone already saw.
       if (m.type === 'result' && inflight.trim()) { emit(sessionId, 'relay_partial_text', { text: inflight }); inflight = ''; }
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
         setStatus(sessionId, 'idle');
+        reportToParent(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
         r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
       }
     }
@@ -108,16 +120,67 @@ function stop(sessionId: string) {
   r?.q.close();
 }
 
-export function sendPrompt(sessionId: string, text: string) {
+export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user') {
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
-  emit(sessionId, 'relay_prompt', { text });
+  emit(sessionId, 'relay_prompt', { text, from });
   setStatus(sessionId, 'running');
   r.input.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null });
 }
 
 export async function interrupt(sessionId: string) {
   await runners.get(sessionId)?.q.interrupt();
+}
+
+const depth = (id: string) => { let d = 0; for (let s = sessions.get(id); s?.parent_id; s = sessions.get(s.parent_id)) d++; return d; };
+const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+
+/** In-process MCP tools that let a session spawn and steer its own sub-sessions. */
+function relayTools(parentId: string) {
+  return createSdkMcpServer({
+    name: 'relay',
+    instructions: 'Relay sub-sessions: start_session runs an independent Claude Code session (its own context) that the user can open on their phone. ' +
+      'When it finishes a turn its final message is delivered back to you as a user message starting with "[Sub-session". Use it for parallelizable, self-contained work.',
+    tools: [
+      tool('start_session', 'Start a sub-session: a separate Claude Code session that works on a self-contained task in parallel and reports its final message back to you when done. Returns its id.', {
+        prompt: z.string().min(1).describe('Complete brief for the sub-session: it does not see this conversation.'),
+        title: z.string().max(80).optional().describe('Short title shown in the app'),
+        cwd: z.string().optional().describe('Absolute folder to work in; defaults to this session\'s folder'),
+        model: z.string().optional().describe('Model alias (opus, sonnet, haiku, fable); defaults to this session\'s model'),
+      }, async (a) => {
+        const p = sessions.get(parentId);
+        if (!p) return fail('parent session gone');
+        if (depth(parentId) + 1 > MAX_DEPTH) return fail(`sub-sessions can nest at most ${MAX_DEPTH} deep`);
+        if (sessions.children(parentId).length >= MAX_CHILDREN) return fail(`at most ${MAX_CHILDREN} sub-sessions per session`);
+        const cwd = insideRoot(a.cwd ?? p.cwd);
+        if (!cwd) return fail('cwd must be a folder under the home directory');
+        const id = randomUUID();
+        // Children never escalate: a bypass parent still spawns acceptEdits children.
+        const permission_mode = p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
+        sessions.create({ id, parent_id: parentId, cwd, model: a.model ?? p.model, permission_mode, effort: p.effort, compact_window: p.compact_window,
+          title: (a.title ?? a.prompt).replace(/\s+/g, ' ').slice(0, 80) });
+        emit(parentId, 'relay_child', { id, title: sessions.get(id)!.title, status: 'running' });
+        sendPrompt(id, a.prompt);
+        return ok(`Started sub-session ${id}. Its result will arrive as a "[Sub-session" message; keep working on other things meanwhile.`);
+      }),
+      tool('message_session', 'Send a follow-up message to one of your sub-sessions (by id).', {
+        id: z.string(), text: z.string().min(1),
+      }, async (a) => {
+        if (sessions.get(a.id)?.parent_id !== parentId) return fail('not one of your sub-sessions');
+        sendPrompt(a.id, a.text);
+        return ok('Sent.');
+      }),
+    ],
+  });
+}
+
+function reportToParent(childId: string, text: string | undefined, error: boolean) {
+  const c = sessions.get(childId);
+  if (!c?.parent_id || !sessions.get(c.parent_id)) return;
+  const status = error ? 'error' : 'idle';
+  emit(c.parent_id, 'relay_child', { id: childId, title: c.title, status, summary: text?.slice(0, 600) ?? '' });
+  sendPrompt(c.parent_id, `[Sub-session "${c.title}" (${childId}) ${error ? 'stopped with an error' : 'finished'}]\n\n${text ?? '(no final message)'}`, 'child');
 }
 
 const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never;

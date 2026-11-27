@@ -47,10 +47,11 @@ export type Event = { seq: number; type: string; data: unknown };
 
 const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, effort, compact_window, status, created_at, updated_at)
-    VALUES (@id, NULL, NULL, @cwd, @title, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
+    VALUES (@id, @parent_id, NULL, @cwd, @title, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
   list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
   archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
+  children: db.prepare(`SELECT * FROM sessions WHERE parent_id = ? ORDER BY created_at`),
   recentCwds: db.prepare(`SELECT cwd FROM sessions GROUP BY cwd ORDER BY MAX(updated_at) DESC LIMIT 6`),
   maxSeq: db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events WHERE session_id = ?`),
   addEvent: db.prepare(`INSERT INTO events (session_id, seq, type, json) VALUES (?, ?, ?, ?)`),
@@ -58,12 +59,13 @@ const q = {
 };
 
 export const sessions = {
-  create(s: { id: string; cwd: string; title: string; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
-    q.insert.run({ ...s, now: Date.now() });
+  create(s: { id: string; parent_id?: string | null; cwd: string; title: string; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
+    q.insert.run({ parent_id: null, ...s, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   list: () => q.list.all() as Session[],
   archive: (id: string) => q.archive.run(id).changes > 0,
+  children: (id: string) => q.children.all(id) as Session[],
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
   update(id: string, patch: Partial<Pick<Session, 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
     const keys = Object.keys(patch);

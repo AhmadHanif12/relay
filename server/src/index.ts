@@ -82,6 +82,8 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   return { ...sessions.get(id), live: isLive(id) };
 });
 
+app.get('/api/sessions/:id/children', async (req) => sessions.children((req.params as { id: string }).id).map((s) => ({ ...s, live: isLive(s.id) })));
+
 app.get('/api/sessions/:id/context', async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
@@ -126,7 +128,11 @@ app.post('/api/sessions/:id/interrupt', async (req) => {
 
 app.post('/api/sessions/:id/archive', async (req, reply) => {
   const { id } = req.params as { id: string };
-  await interrupt(id);
+  // Archive the whole subtree with it.
+  const ids = [id];
+  for (let i = 0; i < ids.length; i++) ids.push(...sessions.children(ids[i]).map((c) => c.id));
+  await Promise.all(ids.map((x) => interrupt(x)));
+  ids.slice(1).forEach((x) => sessions.archive(x));
   return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
 });
 
