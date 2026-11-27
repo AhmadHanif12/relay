@@ -3,3 +3,4 @@ dist/
 *.db
 *.db-*
 docs/demo/*.webm
+docs/demo/*.mp4

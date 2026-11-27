@@ -3,7 +3,7 @@ import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
@@ -94,6 +94,14 @@ app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   socket.send(JSON.stringify({ type: 'relay_caught_up' }));
   const ping = setInterval(() => socket.ping(), 25_000);
   socket.on('close', () => { unsub(); clearInterval(ping); });
+});
+
+// Sideload the Android app over the tailnet: https://<host>/relay.apk
+const apk = fileURLToPath(new URL('../../android/app/build/outputs/apk/release/app-release.apk', import.meta.url));
+app.get('/relay.apk', async (_req, reply) => {
+  if (!existsSync(apk)) return reply.code(404).send({ error: 'apk not built' });
+  reply.header('content-type', 'application/vnd.android.package-archive').header('content-disposition', 'attachment; filename="Relay.apk"');
+  return reply.send(createReadStream(apk));
 });
 
 const webDist = fileURLToPath(new URL('../../web/dist', import.meta.url));
