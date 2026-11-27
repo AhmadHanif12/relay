@@ -1,0 +1,72 @@
+package app.relay.data
+
+import app.relay.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * REST client for the Relay server (see server/src/index.ts). All calls are suspend and throw
+ * [RelayException] with the server's `error` message on non-2xx.
+ *
+ * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
+ * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
+ * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive.
+ */
+class RelayException(message: String) : Exception(message)
+
+object RelayApi {
+    internal val json = Json { ignoreUnknownKeys = true }
+    /** Shared by REST and the chat WebSocket. */
+    internal val http: OkHttpClient = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+    private val jsonType = "application/json".toMediaType()
+    private val empty = JsonObject(emptyMap())
+    @Volatile private var homeDir: String? = null
+
+    suspend fun sessions(): List<Session> = get("/api/sessions")
+    suspend fun session(id: String): Session = get("/api/sessions/$id")
+    /** null path = $HOME; result.path of that call is the home dir. */
+    suspend fun fs(path: String? = null): Dir =
+        get("/api/fs" + (path?.let { "?path=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") } ?: ""))
+    suspend fun recentFolders(): List<String> = get("/api/recent-folders")
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String): Session =
+        json.decodeFromString(call("/api/sessions", buildJsonObject {
+            put("cwd", cwd); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
+        }))
+    suspend fun prompt(id: String, text: String) { call("/api/sessions/$id/prompt", buildJsonObject { put("text", text) }) }
+    suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
+    suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
+    /** $HOME, cached after first fetch. */
+    suspend fun home(): String = homeDir ?: fs().path.also { homeDir = it }
+
+    private suspend inline fun <reified T> get(path: String): T = json.decodeFromString(call(path, null))
+
+    /** GET when [body] is null, else POST it as JSON. Returns the raw response body. */
+    // ponytail: blocking execute() on IO, not cancellable mid-flight; switch to enqueue if that matters.
+    private suspend fun call(path: String, body: JsonElement?): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(BuildConfig.BASE_URL + path)
+        if (body != null) req.post(body.toString().toRequestBody(jsonType))
+        http.newCall(req.build()).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val err = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                throw RelayException(err ?: r.message.ifEmpty { "HTTP ${r.code}" })
+            }
+            text
+        }
+    }
+}
