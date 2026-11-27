@@ -31,7 +31,7 @@ export default function NewSession() {
         <h1 className="flex-1 font-serif text-[22px] font-semibold">New session</h1>
       </header>
 
-      <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pt-2 pb-32">
+      <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pt-2 pb-32 [&>*]:shrink-0">
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Project folder</h2>
           <div className="overflow-hidden rounded-2xl border border-line bg-white">

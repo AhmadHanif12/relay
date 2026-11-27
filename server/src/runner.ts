@@ -65,13 +65,20 @@ function start(sessionId: string): Runner {
 }
 
 async function pump(sessionId: string, r: Runner) {
+  let inflight = ''; // streamed text of the assistant message not yet persisted
   try {
     for await (const m of r.q as AsyncIterable<SDKMessage>) {
       if (m.type === 'stream_event') {
         // Token deltas are live-only; the full assistant message is persisted when it lands.
-        listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: m.event }));
+        const ev = m.event;
+        if (ev.type === 'message_start') inflight = '';
+        else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') inflight += ev.delta.text;
+        listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: ev }));
         continue;
       }
+      if (m.type === 'assistant') inflight = '';
+      // An interrupt ends the turn without an assistant message; keep what the phone already saw.
+      if (m.type === 'result' && inflight.trim()) { emit(sessionId, 'relay_partial_text', { text: inflight }); inflight = ''; }
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {

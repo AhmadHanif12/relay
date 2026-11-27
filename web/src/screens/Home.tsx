@@ -16,7 +16,7 @@ export default function Home() {
         <h1 className="font-serif text-[26px] font-semibold tracking-tight">Relay</h1>
       </header>
 
-      <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pb-32">
+      <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pb-32 [&>*]:shrink-0">
         {isError && <p className="rounded-2xl border border-[#F0C9B4] bg-white p-4 text-[13px] text-bad">Can't reach the Alienware.</p>}
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Running</h2>

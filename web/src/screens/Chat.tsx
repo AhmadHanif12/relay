@@ -17,6 +17,7 @@ function toItems(events: RelayEvent[]): Item[] {
   const tools = new Map<string, Tool>();
   for (const { type, data } of events) {
     if (type === 'relay_prompt') items.push({ k: 'user', text: data.text });
+    else if (type === 'relay_partial_text') items.push({ k: 'text', text: data.text });
     else if (type === 'assistant' && !data.parent_tool_use_id) {
       for (const b of data.message.content) {
         if (b.type === 'text' && b.text.trim()) items.push({ k: 'text', text: b.text });
@@ -65,7 +66,7 @@ export default function Chat({ id }: { id: string }) {
       </header>
 
       <main ref={scroller} onScroll={(e) => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}
-        className="no-scrollbar flex flex-1 flex-col gap-3.5 overflow-y-auto px-4 pt-4 pb-6">
+        className="no-scrollbar flex flex-1 flex-col gap-3.5 overflow-y-auto px-4 pt-4 pb-6 [&>*]:shrink-0">
         {items.map((it, i) => <ItemView key={i} it={it} />)}
         {streaming && <Prose text={streaming} />}
         {running && (
