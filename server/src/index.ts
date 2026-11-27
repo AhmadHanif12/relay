@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { execFileSync } from 'node:child_process';
+import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -32,12 +33,23 @@ const OWNER = ownerLogin();
 const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1' });
 await app.register(websocket);
 
+// The web app on one machine talks to the others directly. Only *.ts.net origins (this tailnet's
+// HTTPS names) get CORS; the owner header check below still guards every request.
 app.addHook('onRequest', async (req, reply) => {
+  const origin = req.headers.origin;
+  if (origin && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(origin)) {
+    reply.header('access-control-allow-origin', origin).header('vary', 'origin')
+      .header('access-control-allow-methods', 'GET,POST,PATCH,OPTIONS').header('access-control-allow-headers', 'content-type');
+    if (req.method === 'OPTIONS') return reply.code(204).send();
+  }
   if (req.headers['tailscale-user-login'] !== OWNER) {
     req.log.warn({ login: req.headers['tailscale-user-login'] ?? null }, 'rejected: not owner');
     return reply.code(403).send({ error: 'forbidden' });
   }
 });
+
+const tailnetName = (() => { try { return JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' })).Self?.DNSName?.replace(/\.$/, ''); } catch { return null; } })();
+app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1 }));
 
 app.get('/api/fs', async (req, reply) => {
   const p = (req.query as { path?: string }).path || HOME;

@@ -34,3 +34,14 @@ cd android && ./gradlew :app:assembleRelease   # needs JDK 17+, ANDROID_HOME=~/A
 
 The server serves the latest release build at https://alienware.tail26f3eb.ts.net/relay.apk,
 so the phone (on the tailnet) can download and sideload it directly.
+
+## Add another machine
+
+On any Linux box with Node 20+, Tailscale and Claude Code (logged in):
+
+```bash
+gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh
+```
+
+It builds Relay, installs the `relay` systemd user service, runs `tailscale serve --bg 8787`
+and prints the machine's URL. Add that URL in the app under Machines.
