@@ -26,8 +26,8 @@ const pre = 'm-0 max-h-60 overflow-auto rounded-[10px] bg-paper px-3 py-2 font-m
 function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
   return (
     <pre className={cn(pre, 'px-0')}>
-      {a.split('\n').map((l, i) => <div key={`a${i}`} className="bg-[#F8E1DA] px-3 text-bad">- {l}</div>)}
-      {b.split('\n').map((l, i) => <div key={`b${i}`} className="bg-[#E3EFE6] px-3 text-ok">+ {l}</div>)}
+      {a.split('\n').map((l, i) => <div key={`a${i}`} className="bg-bad-tint px-3 text-bad">- {l}</div>)}
+      {b.split('\n').map((l, i) => <div key={`b${i}`} className="bg-ok-tint px-3 text-ok">+ {l}</div>)}
     </pre>
   );
 }
@@ -66,7 +66,7 @@ function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
 export function ApprovalCard({ a, pending, base, sid, home }: { a: Approval; pending: boolean; base: string; sid: string; home?: string }) {
   const live = !a.result && pending;
   return (
-    <motion.div layout transition={spring} className={cn('overflow-hidden border', live ? 'rounded-[16px] border-[#E9C9A0] bg-[#FDF6EC]' : 'rounded-[12px] border-line bg-white')}>
+    <motion.div layout transition={spring} className={cn('overflow-hidden border', live ? 'rounded-[16px] border-amber-line bg-amber-wash' : 'rounded-[12px] border-line bg-surface')}>
       <AnimatePresence mode="popLayout" initial={false}>
         {live
           ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} /></motion.div>
@@ -81,7 +81,7 @@ function Settled({ a }: { a: Approval }) {
   return (
     <div className="flex min-h-10 items-center gap-2 px-3 py-2 text-[13px]">
       <span className={cn('flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold',
-        tone === 'ok' ? 'bg-[#E3EFE6] text-ok' : tone === 'bad' ? 'bg-[#F8E1DA] text-bad' : 'bg-paper text-muted')}>
+        tone === 'ok' ? 'bg-ok-tint text-ok' : tone === 'bad' ? 'bg-bad-tint text-bad' : 'bg-paper text-muted')}>
         {tone === 'ok' ? '✓' : tone === 'bad' ? '✕' : '–'}
       </span>
       <span className={cn('min-w-0 flex-1 truncate', tone === 'bad' ? 'text-bad' : tone === 'ok' ? 'text-ink' : 'text-muted')}>{text}</span>
@@ -104,7 +104,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={soft} className="flex flex-col gap-2 overflow-hidden">
       <textarea autoFocus rows={2} value={why} onChange={(e) => setWhy(e.target.value)} aria-label={plan ? 'Feedback on the plan' : 'Reason for denying'}
         placeholder={plan ? 'What should change?' : 'Tell Claude why (optional)'}
-        className="w-full resize-none rounded-xl border border-[#E0DDD2] bg-white px-3 py-2 text-[14px] outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+        className="w-full resize-none rounded-xl border border-field bg-surface px-3 py-2 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
       <div className="flex gap-2">
         <Button variant="outline" className="flex-1" disabled={busy} onClick={() => setWhy(null)}>Back</Button>
         <Button variant="dark" className="flex-1" disabled={busy} onClick={() => deny(why)}>{plan ? 'Keep planning' : 'Deny'}</Button>
@@ -115,7 +115,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
   return (
     <div className="flex flex-col gap-2.5 p-3.5">
       <div className="flex items-center gap-2">
-        <motion.span className="size-2 rounded-full bg-[#C9852B]" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
+        <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
         <span className="text-[11.5px] font-semibold tracking-wide text-amber uppercase">
           {a.tool === 'AskUserQuestion' ? 'Claude asks' : plan ? 'Plan ready' : 'Allow?'}
         </span>
@@ -123,7 +123,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
       </div>
 
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
-        : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-white px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
+        : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
           : <Body a={a} home={home} />}
 
       {(a.blockedPath || a.reason) && (
@@ -145,7 +145,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
             {a.canAlways && <Button variant="outline" className="flex-1" disabled={busy} onClick={() => send({ decision: 'allow', always: true })}>Always allow</Button>}
             <Button className="flex-1" disabled={busy} onClick={() => send({ decision: 'allow' })}>Allow</Button>
           </div>
-          <button disabled={busy} onClick={() => setWhy('')} className="self-start py-1 text-[12.5px] font-medium text-rust">Deny with reason…</button>
+          <button disabled={busy} onClick={() => setWhy('')} className="self-start py-1 text-[12.5px] font-medium text-rust-ink">Deny with reason…</button>
         </div>
       )}
     </div>
@@ -169,7 +169,7 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
     if (!q.multiSelect) setOther((o) => ({ ...o, [q.question]: undefined }));
   };
   const chip = (on: boolean) => cn('min-h-10 rounded-full border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
-    on ? 'border-rust bg-[#FBEAE1] text-rust' : 'border-line bg-white text-body');
+    on ? 'border-rust bg-rust-tint text-rust-ink' : 'border-line bg-surface text-body');
 
   return (
     <div className="flex flex-col gap-3.5">
@@ -195,7 +195,7 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
           )}
           {other[q.question] !== undefined && (
             <input autoFocus value={other[q.question]} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
-              placeholder="Your answer" className="h-11 rounded-xl border border-[#E0DDD2] bg-white px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+              placeholder="Your answer" className="h-11 rounded-xl border border-field bg-surface px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
           )}
         </div>
       ))}

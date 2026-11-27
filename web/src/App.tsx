@@ -7,6 +7,7 @@ import Chat from './screens/Chat';
 import Machines from './screens/Machines';
 import { spring } from './motion';
 import { startNotices } from './notices';
+import { useDark } from './theme';
 
 startNotices();
 
@@ -35,6 +36,7 @@ const screen = {
 
 export default function App() {
   const h = useHash();
+  const dark = useDark();
   const prev = useRef(h);
   const dir = depth(h) - depth(prev.current) || (h === prev.current ? 0 : 1);
   useEffect(() => { prev.current = h; }, [h]);
@@ -47,14 +49,14 @@ export default function App() {
         <div className="relative mx-auto h-full max-w-[600px] overflow-hidden bg-ivory">
           <AnimatePresence initial={false} custom={dir}>
             <motion.div key={key} custom={dir} variants={screen} initial="enter" animate="center" exit="exit"
-              className="absolute inset-0 bg-ivory shadow-[-12px_0_32px_rgba(20,20,19,.06)] will-change-transform">
+              className="absolute inset-0 bg-ivory shadow-[-12px_0_32px_rgb(var(--shadow-color)/.06)] will-change-transform">
               {chat ? <Chat mid={chat[1]} id={chat[2]} /> : h === '#/new' ? <NewSession /> : h === '#/machines' ? <Machines /> : <Home />}
             </motion.div>
           </AnimatePresence>
         </div>
       </LayoutGroup>
-      <Toaster position="top-center" offset={12} mobileOffset={12}
-        toastOptions={{ className: '!rounded-2xl !border-line !bg-white !font-sans !text-ink !shadow-[0_8px_24px_rgba(20,20,19,.08)]' }} />
+      <Toaster theme={dark ? 'dark' : 'light'} position="top-center" offset={12} mobileOffset={12}
+        toastOptions={{ className: '!rounded-2xl !border-line !bg-surface !font-sans !text-ink !shadow-[0_8px_24px_rgb(var(--shadow-color)/.08)]' }} />
     </MotionConfig>
   );
 }

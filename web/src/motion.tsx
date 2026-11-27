@@ -22,10 +22,10 @@ export function Sheet({ open, onOpenChange, title, children, handleOnly, tall }:
   return (
     <Drawer.Root open={open} onOpenChange={onOpenChange} handleOnly={handleOnly}>
       <Drawer.Portal>
-        <Drawer.Overlay className="fixed inset-0 z-40 bg-ink/30" />
+        <Drawer.Overlay className="fixed inset-0 z-40 bg-scrim/30" />
         <Drawer.Content aria-describedby={undefined}
           className={cn('fixed inset-x-0 bottom-0 z-50 mx-auto flex max-w-[600px] flex-col rounded-t-3xl bg-ivory outline-none', tall ? 'h-[88dvh]' : 'max-h-[85dvh]')}>
-          <Drawer.Handle className="!mt-2 !mb-1 !h-[5px] !w-9 !bg-[#D6D3C8]" />
+          <Drawer.Handle className="!mt-2 !mb-1 !h-[5px] !w-9 !bg-handle" />
           <Drawer.Title className="px-5 pt-2 pb-3 font-serif text-[22px] font-semibold">{title}</Drawer.Title>
           <div className="flex min-h-0 flex-1 flex-col" style={{ paddingBottom: 'max(20px, env(safe-area-inset-bottom))' }}>{children}</div>
         </Drawer.Content>

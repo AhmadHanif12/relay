@@ -6,7 +6,7 @@ import { parse, TableView, type Table } from '@/components/markdown';
 
 type Cat = Context['categories'][number];
 const SWATCH = ['#B4532F', '#D97757', '#E9A486', '#8A4B12', '#C98B5E', '#F2C7B2', '#6E3A1E'];
-const BUFFER = '#C9C6BB';
+const BUFFER = 'var(--color-dim)';
 const pct = (n: number, max: number) => `${+((n / max) * 100).toFixed(1)}%`;
 
 /** Headline, segmented bar (used… | free | buffer), category rows; deferred tools folded away. */
@@ -29,13 +29,13 @@ export function ContextView({ data }: { data: Context }) {
         ))}
         <span className="flex-1" />
         {buffer.map((c) => (
-          <motion.span key={c.name} className="h-full bg-[repeating-linear-gradient(135deg,#C9C6BB_0_3px,#E3E0D6_3px_6px)]"
+          <motion.span key={c.name} className="h-full bg-[repeating-linear-gradient(135deg,var(--color-dim)_0_3px,var(--color-line)_3px_6px)]"
             initial={{ width: 0 }} animate={{ width: w(c) }} transition={soft} />
         ))}
       </div>
       <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-[13px]">
         {used.map((c, i) => <CatRow key={c.name} c={c} max={data.maxTokens} color={SWATCH[i % SWATCH.length]} />)}
-        {free.map((c) => <CatRow key={c.name} c={c} max={data.maxTokens} color="#EFEDE4" muted />)}
+        {free.map((c) => <CatRow key={c.name} c={c} max={data.maxTokens} color="var(--color-sand)" muted />)}
         {buffer.map((c) => <CatRow key={c.name} c={c} max={data.maxTokens} color={BUFFER} muted />)}
       </ul>
       {deferred.length > 0 && (
@@ -55,7 +55,7 @@ const Chev = () => <svg width="12" height="12" viewBox="0 0 24 24" fill="none" s
 
 const CatRow = ({ c, max, color, muted }: { c: Cat; max: number; color?: string; muted?: boolean }) => (
   <li className={cn('flex items-center gap-2', muted ? 'text-muted' : 'text-body')}>
-    <span className="size-2.5 shrink-0 rounded-full" style={color ? { backgroundColor: color } : { border: '1px dashed #C9C6BB' }} />
+    <span className="size-2.5 shrink-0 rounded-full" style={color ? { backgroundColor: color } : { border: '1px dashed var(--color-dim)' }} />
     <span className="min-w-0 flex-1 truncate">{c.name}</span>
     <span className="w-14 text-right font-mono text-[12px] tabular-nums">{kTokens(c.tokens)}</span>
     <span className="w-12 text-right font-mono text-[11.5px] text-muted tabular-nums">{pct(c.tokens, max)}</span>
@@ -94,7 +94,7 @@ export function parseContextReport(md: string): ContextReport | null {
 
 export function ContextReportCard({ report }: { report: ContextReport }) {
   return (
-    <div className="flex flex-col gap-3 rounded-[14px] border border-line bg-white p-3.5">
+    <div className="flex flex-col gap-3 rounded-[14px] border border-line bg-surface p-3.5">
       <div className="flex items-baseline justify-between gap-2">
         <span className="text-[14px] font-semibold text-ink">Context usage</span>
         <span className="truncate font-mono text-[11.5px] text-muted">{report.ctx.model}</span>

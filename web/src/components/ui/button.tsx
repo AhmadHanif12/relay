@@ -10,7 +10,7 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default: 'bg-rust text-white font-semibold hover:bg-rust-dark',
-        outline: 'border border-line bg-white text-ink hover:bg-sand',
+        outline: 'border border-line bg-surface text-ink hover:bg-sand',
         ghost: 'bg-transparent text-ink hover:bg-sand',
         dark: 'bg-ink text-ivory hover:bg-ink/90',
       },

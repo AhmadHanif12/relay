@@ -93,7 +93,7 @@ export default function Chat({ mid, id }: { mid?: string; id: string }) {
   if (!m) return (
     <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
       <p className="text-[14px] text-muted">This session is on a machine that isn't in your list.</p>
-      <a href="#/machines" className="font-medium text-rust">Manage machines</a>
+      <a href="#/machines" className="font-medium text-rust-ink">Manage machines</a>
     </div>
   );
   return <ChatView m={m} id={id} />;
@@ -168,7 +168,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         <AnimatePresence initial={false}>
           {session?.parent_id && (
             <motion.a key="up" href={`#/m/${m.id}/s/${session.parent_id}`} {...press} initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }}
-              className="-mt-1 flex max-w-full items-center gap-1 self-start py-0.5 pr-2 text-[12px] font-medium text-rust">
+              className="-mt-1 flex max-w-full items-center gap-1 self-start py-0.5 pr-2 text-[12px] font-medium text-rust-ink">
               <span aria-hidden>↑</span><span className="truncate">{parent?.title ?? 'Parent session'}</span>
             </motion.a>
           )}
@@ -204,7 +204,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           <AnimatePresence>
             {pending.map((p) => (
               <motion.div key={p.id} layout initial={{ opacity: 0, y: 16, scale: 0.96 }} animate={{ opacity: 0.75, y: 0, scale: 1 }} exit={{ opacity: 0 }}
-                className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">
+                className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">
                 {withChips(p.text, m.id)}
               </motion.div>
             ))}
@@ -218,7 +218,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {!pinned && firstPending < 0 && (
           <motion.button key="jump" {...press} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
-            className="absolute bottom-24 left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgba(20,20,19,.2)]">
+            className="absolute bottom-24 left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]">
             <span className="rotate-180"><Icon.Up /></span>Jump to latest
           </motion.button>
         )}
@@ -228,8 +228,8 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {firstPending >= 0 && (
           <motion.button key="needs" {...press} onClick={() => { buzz(10); v.scrollToIndex(firstPending, { align: 'center' }); }}
             initial={{ opacity: 0, y: 12, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.9 }}
-            className="z-10 mx-auto mb-1 flex h-10 items-center gap-2 rounded-full border border-[#E9C9A0] bg-[#FDF0DC] px-4 text-[13px] font-semibold text-amber shadow-[0_6px_20px_rgba(138,75,18,.15)]">
-            <motion.span className="size-2 rounded-full bg-[#C9852B]" animate={{ scale: [1, 1.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />
+            className="z-10 mx-auto mb-1 flex h-10 items-center gap-2 rounded-full border border-amber-line bg-amber-tint px-4 text-[13px] font-semibold text-amber shadow-[0_6px_20px_rgba(138,75,18,.15)]">
+            <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ scale: [1, 1.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />
             Claude needs your approval
           </motion.button>
         )}
@@ -247,10 +247,10 @@ function ConnDot({ connected, connects }: { connected: boolean; connects: number
   return (
     <span className="relative flex size-[7px] shrink-0" title={connected ? 'Live' : 'Reconnecting'}>
       {connected && (
-        <motion.span key={connects} className="absolute inset-0 rounded-full bg-[#4C9A6A]"
+        <motion.span key={connects} className="absolute inset-0 rounded-full bg-live"
           initial={{ scale: 1, opacity: 0.7 }} animate={{ scale: 3, opacity: 0 }} transition={{ duration: 0.9, ease: 'easeOut' }} />
       )}
-      <motion.span className="relative size-[7px] rounded-full" animate={{ backgroundColor: connected ? '#4C9A6A' : '#B5B3AA', scale: connected ? 1 : [1, 0.7, 1] }}
+      <motion.span className="relative size-[7px] rounded-full" animate={{ backgroundColor: connected ? 'var(--color-live)' : 'var(--color-offline)', scale: connected ? 1 : [1, 0.7, 1] }}
         transition={connected ? soft : { repeat: Infinity, duration: 1 }} />
     </span>
   );
@@ -297,7 +297,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
-    return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{withChips(it.text, mid)}</motion.div>;
+    return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{withChips(it.text, mid)}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
@@ -317,7 +317,7 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
   const state = linked ? taskState(linked) : !t.result ? 'running' : t.result.error ? 'error' : 'done';
   const isEdit = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(t.name);
   return (
-    <div className="overflow-hidden rounded-[14px] border border-line bg-white">
+    <div className="overflow-hidden rounded-[14px] border border-line bg-surface">
       <motion.button whileTap={{ scale: 0.985 }} onClick={() => (linked ? openTask(linked.id) : setOpen(!open))} aria-expanded={linked ? undefined : open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
         <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : linked && !shell ? <Icon.Spark size={15} /> : <Icon.Terminal />}</span>
         <span className="flex min-w-0 flex-1 flex-col">
@@ -335,7 +335,7 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.span key={state} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }}
             className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium',
-              state === 'running' ? 'bg-[#FBEAE1] text-rust' : state === 'error' ? 'bg-[#F8E1DA] text-bad' : 'bg-[#E3EFE6] text-ok')}>
+              state === 'running' ? 'bg-rust-tint text-rust-ink' : state === 'error' ? 'bg-bad-tint text-bad' : 'bg-ok-tint text-ok')}>
             {state === 'running' ? <motion.span animate={{ opacity: [1, 0.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }}>running</motion.span> : linked?.status === 'killed' ? 'stopped' : state}
           </motion.span>
         </AnimatePresence>
@@ -347,7 +347,7 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
           <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
             className="overflow-hidden border-t border-sand">
             <pre className="m-0 max-h-60 overflow-auto bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body">{JSON.stringify(t.input, null, 2)}</pre>
-            {t.result && <pre className="m-0 max-h-96 overflow-auto bg-code px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-line">{t.result.text || '(no output)'}</pre>}
+            {t.result && <pre className="m-0 max-h-96 overflow-auto bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-code-ink">{t.result.text || '(no output)'}</pre>}
           </motion.div>
         )}
       </AnimatePresence>
@@ -379,20 +379,20 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
         {q !== null && (
           <motion.div key="slash" initial={{ opacity: 0, y: 12, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }}
             className="absolute inset-x-3 bottom-full mb-1 origin-bottom">
-            <SlashPicker commands={commands} query={q} onPick={pick} className="max-h-[45dvh] shadow-[0_8px_24px_rgba(20,20,19,.1)]" />
+            <SlashPicker commands={commands} query={q} onPick={pick} className="max-h-[45dvh] shadow-[0_8px_24px_rgb(var(--shadow-color)/.1)]" />
           </motion.div>
         )}
         {at.query !== null && (
           <motion.div key="at" initial={{ opacity: 0, y: 12, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }}
             className="absolute inset-x-3 bottom-full mb-1 origin-bottom">
-            <MentionPicker base={base} exclude={id} query={at.query} home={home} onPick={(s) => { buzz(10); at.pick(s); }} className="max-h-[45dvh] shadow-[0_8px_24px_rgba(20,20,19,.1)]" />
+            <MentionPicker base={base} exclude={id} query={at.query} home={home} onPick={(s) => { buzz(10); at.pick(s); }} className="max-h-[45dvh] shadow-[0_8px_24px_rgb(var(--shadow-color)/.1)]" />
           </motion.div>
         )}
       </AnimatePresence>
       <AnimatePresence>{err && <motion.p initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="px-2 pb-1 text-[12.5px] text-bad">{err}</motion.p>}</AnimatePresence>
-      <motion.div layout className="flex items-end gap-2 rounded-[22px] border border-[#E0DDD2] bg-white py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgba(20,20,19,.05)] transition-shadow focus-within:shadow-[0_0_0_2px_#D97757]">
+      <motion.div layout className="flex items-end gap-2 rounded-[22px] border border-field bg-surface py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgb(var(--shadow-color)/.05)] transition-shadow focus-within:shadow-[0_0_0_2px_var(--color-clay)]">
         <motion.button {...press} onMouseDown={(e) => e.preventDefault()} onClick={toggleSlash} aria-label="Skills and commands" aria-pressed={q !== null}
-          className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-[#FBEAE1] text-rust' : 'text-muted')}>/</motion.button>
+          className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-rust-tint text-rust-ink' : 'text-muted')}>/</motion.button>
         <label htmlFor="composer" className="sr-only">Message Claude</label>
         <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => { setText(e.target.value); at.track(e); }} onSelect={at.track}
           onKeyDown={(e) => { at.onKeyDown(e); if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && q !== null) setText(''); }}
@@ -453,9 +453,9 @@ function ModeStrip({ base, session, onModes }: { base: string; session: Session;
       <label className={cn('flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1', bypass ? 'text-bad' : 'text-muted')}>
         Bypass permissions
         <input type="checkbox" role="switch" className="peer sr-only" checked={bypass} onChange={toggle} />
-        <span className={cn('relative h-[22px] w-[38px] rounded-full transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-clay', bypass ? 'bg-bad' : 'bg-[#E8E6DC]')}>
+        <span className={cn('relative h-[22px] w-[38px] rounded-full transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-clay', bypass ? 'bg-bad' : 'bg-line')}>
           <motion.span layout transition={{ type: 'spring', stiffness: 700, damping: 35 }}
-            className={cn('absolute top-[3px] size-4 rounded-full shadow-sm', bypass ? 'right-[3px] bg-white' : 'left-[3px] bg-[#8C8A82]')} />
+            className={cn('absolute top-[3px] size-4 rounded-full shadow-sm', bypass ? 'right-[3px] bg-white' : 'left-[3px] bg-knob')} />
         </span>
       </label>
     </div>
@@ -481,7 +481,7 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
           className="flex min-h-0 flex-1 flex-col gap-4">
           {view === 'main' ? (
             <div className="no-scrollbar flex min-h-0 flex-col gap-4 overflow-y-auto px-5">
-              <div className="overflow-hidden rounded-2xl border border-line bg-white">
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface">
                 <PickerRow label="Model" value={modelLabel(models, session.model)} onClick={() => setView('model')} />
                 <PickerRow label="Effort" value={effortLabel(session.effort)} onClick={() => setView('effort')} />
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
@@ -491,7 +491,7 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
             </div>
           ) : (
             <>
-              <button onClick={() => setView('main')} className="-mt-2 flex h-9 items-center gap-1 self-start px-4 text-[13.5px] font-medium text-rust"><Icon.Back />Settings</button>
+              <button onClick={() => setView('main')} className="-mt-2 flex h-9 items-center gap-1 self-start px-4 text-[13.5px] font-medium text-rust-ink"><Icon.Back />Settings</button>
               {view === 'model' && <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={session.model} onPick={pickModel} />}
               {view === 'effort' && <Options options={effortOptions(efforts)} value={session.effort ?? ''} onPick={(k) => set({ effort: k || null })} />}
               {view === 'mode' && <Options options={MODES} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
@@ -510,7 +510,7 @@ function ContextCard({ base, id, open }: { base: string; id: string; open: boole
   return (
     <section className="flex flex-col gap-2">
       <h2 className="section-label">Context</h2>
-      <div className="rounded-2xl border border-line bg-white p-3.5">
+      <div className="rounded-2xl border border-line bg-surface p-3.5">
         {data ? <ContextView data={data} />
           : error ? <p className="text-[13px] text-muted">{notRunning ? 'Send a message to load context' : `Couldn't load context: ${error.message}`}</p>
           : isPending && <div className="flex flex-col gap-2"><Skeleton className="h-4 w-1/3" /><Skeleton className="h-2.5 w-full rounded-full" /></div>}
@@ -523,10 +523,10 @@ function ContextCard({ base, id, open }: { base: string; id: string; open: boole
 function ChildCard({ c, mid }: { c: Child; mid: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="overflow-hidden rounded-[14px] border border-line bg-white">
+    <div className="overflow-hidden rounded-[14px] border border-line bg-surface">
       <motion.a href={`#/m/${mid}/s/${c.id}`} whileTap={{ scale: 0.985 }} className="flex min-h-14 items-center gap-3 px-3 py-2.5 text-ink">
         <span className={cn('relative flex size-9 shrink-0 items-center justify-center rounded-[10px]',
-          c.status === 'running' ? 'text-rust' : c.status === 'error' ? 'bg-[#F8E1DA] text-bad' : 'bg-[#E3EFE6] text-ok')}>
+          c.status === 'running' ? 'text-rust-ink' : c.status === 'error' ? 'bg-bad-tint text-bad' : 'bg-ok-tint text-ok')}>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span key={c.status} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }} className="flex items-center justify-center">
               {c.status === 'running' ? <RunningRing /> : c.status === 'error' ? <span className="text-[17px] font-bold">!</span> : <Icon.Check />}

@@ -35,7 +35,7 @@ export default function Home() {
             return (
               <motion.button key={m?.id ?? 'all'} {...press} onClick={() => { buzz(10); setFilter(m?.id ?? null); }} aria-pressed={on}
                 className={cn('flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] font-medium transition-colors',
-                  on ? 'border-ink bg-ink text-ivory' : 'border-line bg-white text-body')}>
+                  on ? 'border-ink bg-ink text-ivory' : 'border-line bg-surface text-body')}>
                 {m && <span className="size-2 rounded-[3px]" style={{ background: m.accent }} />}
                 {m ? machineName(m) : 'All'}
               </motion.button>
@@ -114,7 +114,7 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
 
   return (
     <>
-      {q.isError && <p className="rounded-2xl border border-[#F0C9B4] bg-white p-4 text-[13px] text-bad">Can't reach {name}.</p>}
+      {q.isError && <p className="rounded-2xl border border-bad-line bg-surface p-4 text-[13px] text-bad">Can't reach {name}.</p>}
       <section className="flex flex-col gap-2">
         <h2 className="section-label">Running</h2>
         <List>
@@ -146,14 +146,14 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
   const name = cwd.replace(/\/+$/, '').split('/').pop() || '/';
   return (
     <section className="flex flex-col gap-2">
-      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2.5 rounded-xl px-1 py-1 text-left">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5E5D59" strokeWidth="1.8" strokeLinejoin="round"><path d="M3 6h6l2 2h10v11H3z" /></svg>
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2.5 rounded-xl px-1 py-1 text-left text-muted">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"><path d="M3 6h6l2 2h10v11H3z" /></svg>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-[15px] font-semibold text-ink">{name}</span>
           <span className="truncate font-mono text-[11.5px] text-muted">{tilde(cwd, c.home)}</span>
         </span>
         <span className="rounded-full bg-sand px-2 py-0.5 text-[12px] font-medium text-body">{ss.length}</span>
-        <motion.svg animate={{ rotate: open ? 90 : 0 }} transition={spring} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#5E5D59" strokeWidth="2"><path d="M9 6l6 6-6 6" /></motion.svg>
+        <motion.svg animate={{ rotate: open ? 90 : 0 }} transition={spring} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M9 6l6 6-6 6" /></motion.svg>
       </button>
       <AnimatePresence initial={false}>
         {open && (
@@ -161,7 +161,7 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
             <List>
               <AnimatePresence initial={false}>{shown.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={{ ...c, folder: true }} />)}</AnimatePresence>
               {ss.length > PREVIEW && (
-                <button onClick={() => setAll(!all)} className="p-3.5 text-left text-[13px] font-medium text-rust">
+                <button onClick={() => setAll(!all)} className="p-3.5 text-left text-[13px] font-medium text-rust-ink">
                   {all ? 'Show less' : `Show ${ss.length - PREVIEW} more`}
                 </button>
               )}
@@ -176,7 +176,7 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
 /** Green when reachable, muted when not, pulsing while the first probe is out. */
 export const OnlineDot = ({ on }: { on?: boolean }) => (
   <motion.span aria-label={on ? 'Online' : on === false ? 'Offline' : 'Checking'} className="size-[7px] shrink-0 rounded-full"
-    animate={{ backgroundColor: on ? '#4C9A6A' : '#B5B3AA', opacity: on === undefined ? [1, 0.4, 1] : 1 }}
+    animate={{ backgroundColor: on ? 'var(--color-live)' : 'var(--color-offline)', opacity: on === undefined ? [1, 0.4, 1] : 1 }}
     transition={on === undefined ? { repeat: Infinity, duration: 1 } : soft} />
 );
 
@@ -194,7 +194,7 @@ function SessionTree({ s, i, c, child }: { s: Session; i: number; c: Ctx; child?
       {kids.length > 0 && (
         <>
           <motion.button {...press} onClick={() => { buzz(10); setOpen(!open); }} aria-expanded={open}
-            className={cn('-mt-1 flex h-9 items-center gap-1.5 bg-white pr-3.5 text-left text-[12.5px] text-muted', child ? 'pl-[54px]' : 'pl-[62px]')}>
+            className={cn('-mt-1 flex h-9 items-center gap-1.5 bg-surface pr-3.5 text-left text-[12.5px] text-muted', child ? 'pl-[54px]' : 'pl-[62px]')}>
             <motion.span animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>
             {kids.length} sub-session{kids.length > 1 ? 's' : ''}
             {nRun > 0 && <span className="font-medium text-amber">· {nRun} running</span>}
@@ -217,7 +217,7 @@ function SessionTree({ s, i, c, child }: { s: Session; i: number; c: Ctx; child?
 }
 
 const List = ({ children }: { children: React.ReactNode }) => (
-  <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-white [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">{children}</motion.div>
+  <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">{children}</motion.div>
 );
 
 const RowSkeleton = () => (
@@ -255,15 +255,15 @@ function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Sessi
         onDragEnd={(_, info) => { snap(info.offset.x < -50 || info.velocity.x < -300 ? true : info.offset.x > 30 ? false : open); setTimeout(() => (dragged.current = false)); }}
         onClick={(e) => { if (dragged.current || open) { e.preventDefault(); if (open) snap(false); } }}
         whileTap={{ scale: 0.985 }}
-        className={cn('relative flex touch-pan-y items-center gap-3 bg-white p-3.5 text-ink select-none', child ? 'min-h-14 py-2.5' : 'min-h-[64px]')}>
-        <span className={`relative flex size-9 shrink-0 items-center justify-center rounded-[10px] ${run ? 'text-rust' : 'bg-paper text-muted'}`}>
+        className={cn('relative flex touch-pan-y items-center gap-3 bg-surface p-3.5 text-ink select-none', child ? 'min-h-14 py-2.5' : 'min-h-[64px]')}>
+        <span className={`relative flex size-9 shrink-0 items-center justify-center rounded-[10px] ${run ? 'text-rust-ink' : 'bg-paper text-muted'}`}>
           {run ? <RunningRing /> : <Icon.Chat />}
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <motion.span layoutId={`title-${m.id}-${s.id}`} className={`truncate text-[14.5px] ${run ? 'font-semibold' : 'font-medium'}`}>{s.title}</motion.span>
           {!folder && <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>}
           {(s.waiting as number) > 0
-            ? <span className="flex items-center gap-1.5 self-start rounded-full bg-[#FDF0DC] px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-[#C9852B]" />Needs approval</span>
+            ? <span className="flex items-center gap-1.5 self-start rounded-full bg-amber-tint px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-amber-dot" />Needs approval</span>
             : run && <span className="text-[12.5px] text-amber">Working…</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
         </div>
@@ -280,7 +280,7 @@ function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Sessi
 export const RunningRing = () => (
   <>
     <motion.span aria-hidden className="absolute inset-0 rounded-full"
-      style={{ background: 'conic-gradient(#D97757 0 28%, #F3DCCF 28% 100%)', mask: 'radial-gradient(circle, transparent 14px, #000 15px)', WebkitMask: 'radial-gradient(circle, transparent 14px, #000 15px)' }}
+      style={{ background: 'conic-gradient(var(--color-clay) 0 28%, var(--color-ring-tint) 28% 100%)', mask: 'radial-gradient(circle, transparent 14px, #000 15px)', WebkitMask: 'radial-gradient(circle, transparent 14px, #000 15px)' }}
       animate={{ rotate: 360 }} transition={{ repeat: Infinity, ease: 'linear', duration: 1.4 }} />
     <motion.span animate={{ scale: [1, 0.82, 1], opacity: [1, 0.6, 1] }} transition={{ repeat: Infinity, duration: 1.4, ease: 'easeInOut' }}>
       <Icon.Spark size={16} />

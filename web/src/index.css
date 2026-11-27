@@ -16,11 +16,65 @@
   --color-ok: #2F6B45;
   --color-bad: #A3361F;
   --color-code: #1F1E1B;
+  --color-surface: #FFFFFF;
+  --color-rust-tint: #FBEAE1;
+  --color-amber-tint: #FDF0DC;
+  --color-amber-line: #E9C9A0;
+  --color-amber-wash: #FDF6EC;
+  --color-amber-dot: #C9852B;
+  --color-ok-tint: #E3EFE6;
+  --color-bad-tint: #F8E1DA;
+  --color-bad-line: #F0C9B4;
+  --color-mention: #F6DCCD;
+  --color-field: #E0DDD2;
+  --color-handle: #D6D3C8;
+  --color-dim: #C9C6BB;
+  --color-knob: #8C8A82;
+  --color-live: #4C9A6A;
+  --color-offline: #B5B3AA;
+  --color-ring-tint: #F3DCCF;
+  --color-code-line: transparent;
+  --color-code-ink: #E8E6DC;
+  --color-scrim: #141413;
+  --color-rust-ink: #B4532F; /* rust for text: lifted in dark, where Rust reads ~3.3:1 */
+  --color-bubble: #EFEDE4;
+  --shadow-color: 20 20 19;
   --font-sans: Inter, system-ui, sans-serif;
   --font-serif: 'Source Serif 4', Georgia, serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   --spacing-13: 3.25rem;
 }
+
+/* Dark palette: same token names, so every utility flips. data-theme is set by src/theme.ts. */
+@layer base {
+  :root { color-scheme: light; }
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --color-ivory: #1F1E1B; --color-surface: #2A2926; --color-paper: #302F2B; --color-sand: #383732;
+    --color-line: #3B3A35; --color-line-soft: #33322E; --color-ink: #F2F0E8; --color-body: #D3D0C6; --color-muted: #A09D94;
+    --color-rust: #C8643F; --color-rust-dark: #B4532F; --color-rust-tint: #3D2A21; --color-amber: #E3A35C; --color-amber-tint: #3A2D1C;
+    --color-amber-line: #5A4325; --color-amber-wash: #2F271D; --color-amber-dot: #E3A35C;
+    --color-ok: #7DBA90; --color-ok-tint: #22322A; --color-bad: #E5806A; --color-bad-tint: #3D2420; --color-bad-line: #5A3128;
+    --color-mention: #4A3023; --color-field: #45443E; --color-handle: #4A4943; --color-dim: #5C5A53; --color-knob: #8C8A82;
+    --color-code: #151513; --color-code-line: #3B3A35; --color-live: #5FB37F; --color-offline: #6B6962; --color-ring-tint: #3D2A21; --color-bubble: #34332E; --color-scrim: #000000; --color-rust-ink: #E08566;
+    --shadow-color: 0 0 0;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-ivory: #1F1E1B; --color-surface: #2A2926; --color-paper: #302F2B; --color-sand: #383732;
+  --color-line: #3B3A35; --color-line-soft: #33322E; --color-ink: #F2F0E8; --color-body: #D3D0C6; --color-muted: #A09D94;
+  --color-rust: #C8643F; --color-rust-dark: #B4532F; --color-rust-tint: #3D2A21; --color-amber: #E3A35C; --color-amber-tint: #3A2D1C;
+  --color-amber-line: #5A4325; --color-amber-wash: #2F271D; --color-amber-dot: #E3A35C;
+  --color-ok: #7DBA90; --color-ok-tint: #22322A; --color-bad: #E5806A; --color-bad-tint: #3D2420; --color-bad-line: #5A3128;
+  --color-mention: #4A3023; --color-field: #45443E; --color-handle: #4A4943; --color-dim: #5C5A53; --color-knob: #8C8A82;
+  --color-code: #151513; --color-code-line: #3B3A35; --color-live: #5FB37F; --color-offline: #6B6962; --color-ring-tint: #3D2A21; --color-bubble: #34332E; --color-scrim: #000000; --color-rust-ink: #E08566;
+  --shadow-color: 0 0 0;
+}
+/* Theme switch: brief color crossfade, only while switching (class added by theme.ts). */
+.theme-switching, .theme-switching * { transition: background-color .25s ease, border-color .25s ease, color .25s ease, fill .25s ease !important; }
 
 html, body, #root { height: 100%; }
 body { margin: 0; overscroll-behavior-y: contain; background: var(--color-ivory); color: var(--color-ink); font-family: var(--font-sans); font-size: 14px; -webkit-tap-highlight-color: transparent; }

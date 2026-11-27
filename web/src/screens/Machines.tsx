@@ -8,8 +8,10 @@ import { Button } from '@/components/ui/button';
 import { Sheet, press, spring, buzz } from '@/motion';
 import * as Icon from '@/icons';
 import { canNotify } from '@/notices';
+import { setTheme, useThemePref, type ThemePref } from '@/theme';
+import { cn } from '@/lib/utils';
 
-const field = 'h-12 w-full rounded-2xl border border-[#E0DDD2] bg-white px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_#D97757]';
+const field = 'h-12 w-full rounded-2xl border border-field bg-surface px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]';
 
 export default function Machines() {
   const machines = useMachines((s) => s.machines);
@@ -39,7 +41,7 @@ export default function Machines() {
       </header>
 
       <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pt-2 pb-12 [&>*]:shrink-0">
-        <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-white [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
+        <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
           <AnimatePresence initial={false}>
             {machines.map((m, i) => <MachineRow key={m.id} m={m} i={i} onEdit={() => setEditing(m)} />)}
           </AnimatePresence>
@@ -57,6 +59,8 @@ export default function Machines() {
           </AnimatePresence>
         </section>
 
+        <Appearance />
+
         {canNotify && (
           <section className="flex flex-col gap-2">
             <h2 className="section-label">Notifications</h2>
@@ -71,9 +75,9 @@ export default function Machines() {
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Set up another computer</h2>
           <p className="px-1 text-[13px] text-muted">Run this on it (needs Tailscale and the GitHub CLI), then add it above.</p>
-          <div className="flex items-start gap-2 rounded-2xl bg-code p-3.5">
-            <code className="min-w-0 flex-1 font-mono text-[12px] leading-relaxed break-all text-line">{INSTALL}</code>
-            <motion.button {...press} aria-label="Copy install command" className="-m-1.5 flex size-10 shrink-0 items-center justify-center text-line"
+          <div className="flex items-start gap-2 rounded-2xl bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] p-3.5">
+            <code className="min-w-0 flex-1 font-mono text-[12px] leading-relaxed break-all text-code-ink">{INSTALL}</code>
+            <motion.button {...press} aria-label="Copy install command" className="-m-1.5 flex size-10 shrink-0 items-center justify-center text-code-ink"
               onClick={() => navigator.clipboard.writeText(INSTALL).then(() => { buzz(10); toast.success('Copied', { duration: 1500 }); }, () => toast.error('Copy failed'))}>
               <Icon.Copy />
             </motion.button>
@@ -83,6 +87,26 @@ export default function Machines() {
 
       <EditSheet m={editing} last={machines.length === 1} onClose={() => setEditing(null)} />
     </div>
+  );
+}
+
+const THEMES: { v: ThemePref; label: string }[] = [{ v: 'system', label: 'System' }, { v: 'light', label: 'Light' }, { v: 'dark', label: 'Dark' }];
+
+function Appearance() {
+  const pref = useThemePref();
+  return (
+    <section className="flex flex-col gap-2">
+      <h2 id="appearance" className="section-label">Appearance</h2>
+      <div role="radiogroup" aria-labelledby="appearance" className="flex rounded-2xl border border-line bg-surface p-1">
+        {THEMES.map((t) => (
+          <motion.button key={t.v} role="radio" aria-checked={pref === t.v} {...press} onClick={() => { buzz(10); setTheme(t.v); }}
+            className={cn('relative h-10 flex-1 rounded-xl text-[14px] font-medium transition-colors', pref === t.v ? 'text-ink' : 'text-muted')}>
+            {pref === t.v && <motion.span layoutId="theme-pill" transition={spring} className="absolute inset-0 rounded-xl bg-sand" />}
+            <span className="relative">{t.label}</span>
+          </motion.button>
+        ))}
+      </div>
+    </section>
   );
 }
 

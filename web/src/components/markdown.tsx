@@ -45,7 +45,7 @@ export const inline = (s: string): ReactNode =>
 
 export function TableView({ t }: { t: Table }) {
   return (
-    <div className="no-scrollbar overflow-x-auto rounded-xl border border-line bg-white font-sans">
+    <div className="no-scrollbar overflow-x-auto rounded-xl border border-line bg-surface font-sans">
       <table className="w-full border-collapse text-[12.5px] leading-snug">
         <thead><tr>{t.head.map((h, c) => <th key={c} style={{ textAlign: t.align[c] ?? 'left' }} className="border-b border-line bg-paper px-2.5 py-1.5 font-semibold whitespace-nowrap text-body">{inline(h)}</th>)}</tr></thead>
         <tbody>

@@ -63,13 +63,13 @@ export default function NewSession() {
 
       <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pt-2 pb-32 [&>*]:shrink-0">
         {machines.length > 1 && (
-          <div className="overflow-hidden rounded-2xl border border-line bg-white">
+          <div className="overflow-hidden rounded-2xl border border-line bg-surface">
             <PickerRow label="Machine" value={name} onClick={() => setSheet('machine')} />
           </div>
         )}
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Project folder</h2>
-          <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-white">
+          <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-surface">
             {recentQ.isPending && <><FolderSkeleton /><FolderSkeleton /></>}
             <AnimatePresence initial={false}>
               {!recentQ.isPending && folders.map((f, i) => (
@@ -85,7 +85,7 @@ export default function NewSession() {
                 </motion.button>
               ))}
             </AnimatePresence>
-            <motion.button {...press} onClick={() => setSheet('folder')} className="flex min-h-12 w-full items-center gap-3 px-3.5 py-2 text-left font-medium text-rust">
+            <motion.button {...press} onClick={() => setSheet('folder')} className="flex min-h-12 w-full items-center gap-3 px-3.5 py-2 text-left font-medium text-rust-ink">
               <Icon.Plus size={18} />Browse folders on {name}
             </motion.button>
           </motion.div>
@@ -93,7 +93,7 @@ export default function NewSession() {
 
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Setup</h2>
-          <div className="overflow-hidden rounded-2xl border border-line bg-white">
+          <div className="overflow-hidden rounded-2xl border border-line bg-surface">
             <PickerRow label="Model" value={modelLabel(models, model)} onClick={() => setSheet('model')} />
             <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
             <PickerRow label="Permissions" value={MODES.find((m) => m.key === mode)!.label} hint={MODES.find((m) => m.key === mode)!.desc} onClick={() => setSheet('mode')} />
@@ -110,12 +110,12 @@ export default function NewSession() {
                   <motion.button key={c.name} {...press} title={c.description} onClick={() => pickSkill(c.name)}
                     initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1, transition: { ...spring, delay: i * 0.03 } }}
                     className={cn('h-9 max-w-full truncate rounded-full border px-3 font-mono text-[12.5px]',
-                      prompt.startsWith(`/${c.name} `) ? 'border-rust bg-[#FBEAE1] text-rust' : 'border-line bg-white text-body')}>
+                      prompt.startsWith(`/${c.name} `) ? 'border-rust bg-rust-tint text-rust-ink' : 'border-line bg-surface text-body')}>
                     /{c.name.split(':').pop()}
                   </motion.button>
                 ))}
                 {(skills.length > 8 || commands.length > skills.length) && (
-                  <motion.button {...press} onClick={() => setSheet('skills')} className="h-9 rounded-full px-3 text-[13px] font-medium text-rust">More</motion.button>
+                  <motion.button {...press} onClick={() => setSheet('skills')} className="h-9 rounded-full px-3 text-[13px] font-medium text-rust-ink">More</motion.button>
                 )}
               </div>
             </motion.section>
@@ -125,7 +125,7 @@ export default function NewSession() {
         <section className="flex flex-col gap-2">
           <label htmlFor="first" className="section-label">First message</label>
           <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} placeholder="What should Claude work on?"
-            className="w-full resize-none rounded-2xl border border-[#E0DDD2] bg-white px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_#D97757]" />
+            className="w-full resize-none rounded-2xl border border-field bg-surface px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
           {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
         </section>
@@ -198,7 +198,7 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
       </div>
       <PullToRefresh onRefresh={() => refetch()} className="no-scrollbar min-h-0 flex-1 px-5">
         {isError && <p className="pb-2 text-[13px] text-bad">Can't open that folder.</p>}
-        <div className="overflow-hidden rounded-2xl border border-line bg-white">
+        <div className="overflow-hidden rounded-2xl border border-line bg-surface">
           <AnimatePresence mode="popLayout" initial={false} custom={dir}>
             <motion.div key={data?.path ?? 'loading'} custom={dir}
               variants={{ enter: (d: number) => ({ x: d * 60, opacity: 0 }), center: { x: 0, opacity: 1 }, exit: (d: number) => ({ x: d * -60, opacity: 0 }) }}

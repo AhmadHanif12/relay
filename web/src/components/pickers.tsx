@@ -14,7 +14,7 @@ export function PickerRow({ label, value, hint, onClick }: { label: string; valu
         {hint && <span className="text-[12.5px] text-muted">{hint}</span>}
       </span>
       <AnimatePresence mode="popLayout" initial={false}>
-        <motion.span key={value} initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} className="text-[14px] font-medium text-rust">{value}</motion.span>
+        <motion.span key={value} initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -8 }} className="text-[14px] font-medium text-rust-ink">{value}</motion.span>
       </AnimatePresence>
       <span className="text-muted"><Icon.Chevron /></span>
     </motion.button>
@@ -25,7 +25,7 @@ export type Option = { key: string; label: string; desc?: string };
 
 export function Options({ options, value, onPick }: { options: Option[]; value: string; onPick: (k: string) => void }) {
   return (
-    <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-white">
+    <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-surface">
       {options.map((o, i) => (
         <motion.button key={o.key} {...press} onClick={() => onPick(o.key)}
           initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, transition: { ...spring, delay: 0.05 + Math.min(i, 8) * 0.04 } }}
@@ -42,7 +42,7 @@ export function Options({ options, value, onPick }: { options: Option[]; value: 
 }
 
 export const Radio = ({ on }: { on: boolean }) => (
-  <span className="relative size-[22px] shrink-0 rounded-full border-[1.5px] border-[#C9C6BB]">
+  <span className="relative size-[22px] shrink-0 rounded-full border-[1.5px] border-dim">
     <AnimatePresence>
       {on && <motion.span initial={{ scale: 0 }} animate={{ scale: 1 }} exit={{ scale: 0 }} className="absolute -inset-[1.5px] rounded-full border-[7px] border-rust" />}
     </AnimatePresence>
@@ -66,12 +66,12 @@ export function SlashPicker({ commands, query, onPick, className }: { commands: 
   const hits = filter(commands, query);
   const groups = [['Skills', hits.filter((c) => !c.builtin)], ['Built-in', hits.filter((c) => c.builtin)]] as const;
   return (
-    <div className={cn('no-scrollbar overflow-y-auto rounded-2xl border border-line bg-white', className)} role="listbox" aria-label="Commands">
+    <div className={cn('no-scrollbar overflow-y-auto rounded-2xl border border-line bg-surface', className)} role="listbox" aria-label="Commands">
       {!commands.length && <div className="p-4 text-[13px] text-muted">Loading commands…</div>}
       {commands.length > 0 && !hits.length && <div className="p-4 text-[13px] text-muted">No command matches /{query}</div>}
       {groups.map(([label, list]) => list.length > 0 && (
         <div key={label}>
-          <div className="section-label sticky top-0 z-[1] bg-white px-3.5 pt-2.5 pb-1">{label}</div>
+          <div className="section-label sticky top-0 z-[1] bg-surface px-3.5 pt-2.5 pb-1">{label}</div>
           {list.map((c) => (
             <motion.button key={c.name} {...press} role="option" aria-selected={false}
               onMouseDown={(e) => e.preventDefault() /* keep the field focused */} onClick={() => onPick(c.name)}
@@ -141,15 +141,15 @@ export function MentionPicker({ base, exclude, query, home, onPick, className }:
     .sort((a, b) => +(b.status === 'running') - +(a.status === 'running') || b.updated_at - a.updated_at).slice(0, 30);
   if (!isPending && !hits.length && /\s/.test(query)) return null; // "@foo bar" with no match is just text
   return (
-    <div className={cn('no-scrollbar overflow-y-auto rounded-2xl border border-line bg-white', className)} role="listbox" aria-label="Sessions">
-      <div className="section-label sticky top-0 z-[1] bg-white px-3.5 pt-2.5 pb-1">Sessions</div>
+    <div className={cn('no-scrollbar overflow-y-auto rounded-2xl border border-line bg-surface', className)} role="listbox" aria-label="Sessions">
+      <div className="section-label sticky top-0 z-[1] bg-surface px-3.5 pt-2.5 pb-1">Sessions</div>
       {isPending && <div className="p-4 text-[13px] text-muted">Loading sessions…</div>}
       {!isPending && !hits.length && <div className="p-4 text-[13px] text-muted">No session matches @{query}</div>}
       {hits.map((s) => (
         <motion.button key={s.id} {...press} role="option" aria-selected={false}
           onMouseDown={(e) => e.preventDefault()} onClick={() => onPick(s)}
           className="flex min-h-12 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left last:border-0">
-          <span className={cn('size-[7px] shrink-0 rounded-full', s.status === 'running' ? 'bg-clay' : s.status === 'error' ? 'bg-bad' : 'bg-[#B5B3AA]')} />
+          <span className={cn('size-[7px] shrink-0 rounded-full', s.status === 'running' ? 'bg-clay' : s.status === 'error' ? 'bg-bad' : 'bg-offline')} />
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="truncate text-[14px] font-medium text-ink">{s.title}</span>
             <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>
@@ -167,7 +167,7 @@ export function withChips(text: string, mid: string) {
   let at = 0;
   for (const m of text.matchAll(MENTION)) {
     out.push(text.slice(at, m.index),
-      <a key={m.index} href={`#/m/${mid}/s/${m[2]}`} className="box-decoration-clone rounded-md bg-[#F6DCCD] px-1 py-px font-medium text-rust">@{m[1]}</a>);
+      <a key={m.index} href={`#/m/${mid}/s/${m[2]}`} className="box-decoration-clone rounded-md bg-mention px-1 py-px font-medium text-rust-ink">@{m[1]}</a>);
     at = m.index + m[0].length;
   }
   return at ? [...out, text.slice(at)] : text;

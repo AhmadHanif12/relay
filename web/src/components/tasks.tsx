@@ -27,7 +27,7 @@ export function TasksChip({ tasks, onClick }: { tasks: Task[]; onClick: () => vo
   return (
     <motion.button {...press} onClick={() => { buzz(10); onClick(); }} aria-label="Background tasks"
       initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }}
-      className={cn('flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium', n ? 'bg-[#FBEAE1] text-rust' : 'bg-paper text-body')}>
+      className={cn('flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium', n ? 'bg-rust-tint text-rust-ink' : 'bg-paper text-body')}>
       {n > 0 && <motion.span className="size-1.5 rounded-full bg-clay" animate={{ scale: [1, 1.5, 1], opacity: [1, 0.5, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />}
       {n ? `${n} running` : `${tasks.length} task${tasks.length === 1 ? '' : 's'}`}
     </motion.button>
@@ -40,7 +40,7 @@ export function StatusPill({ status }: { status: Task['status'] }) {
     <AnimatePresence mode="popLayout" initial={false}>
       <motion.span key={status} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }}
         className={cn('flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium',
-          status === 'completed' ? 'bg-[#E3EFE6] text-ok' : bad ? 'bg-[#F8E1DA] text-bad' : 'bg-[#FBEAE1] text-rust')}>
+          status === 'completed' ? 'bg-ok-tint text-ok' : bad ? 'bg-bad-tint text-bad' : 'bg-rust-tint text-rust-ink')}>
         {status === 'running' && <motion.span className="size-2.5 rounded-full border-[1.5px] border-rust border-t-transparent" animate={{ rotate: 360 }} transition={{ repeat: Infinity, ease: 'linear', duration: 0.8 }} />}
         {status === 'completed' && <span className="-my-1 scale-75"><Icon.Check /></span>}
         {status === 'killed' ? 'stopped' : status}
@@ -80,13 +80,13 @@ export function TasksSheet({ base, sid, tasks, open, onOpenChange, taskId, setTa
         <motion.div key={task?.id ?? 'list'} initial={{ opacity: 0, x: task ? 40 : -40 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: task ? -40 : 40 }}
           className="flex min-h-0 flex-1 flex-col">
           {task ? <Detail base={base} sid={sid} t={task} onBack={() => setTaskId(null)} stop={stop} /> : (
-            <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-white">
+            <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-surface">
               {!sorted.length && <p className="p-4 text-[13px] text-muted">No background tasks.</p>}
               {sorted.map((t, i) => (
                 <motion.div key={t.id} role="button" tabIndex={0} {...press} onClick={() => { buzz(10); setTaskId(t.id); }}
                   initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, transition: { ...spring, delay: 0.05 + Math.min(i, 8) * 0.04 } }}
                   className="flex min-h-16 w-full cursor-pointer items-center gap-3 border-b border-line-soft px-3.5 py-2.5 text-left text-ink last:border-0">
-                  <span className={cn('flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-paper', live(t) ? 'text-rust' : 'text-muted')}>
+                  <span className={cn('flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-paper', live(t) ? 'text-rust-ink' : 'text-muted')}>
                     {isAgent(t) ? <Icon.Spark size={17} /> : <Icon.Terminal />}
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -115,7 +115,7 @@ function Detail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: 
   return (
     <>
       <div className="-mt-2 flex items-center gap-2 px-4 pb-2">
-        <button onClick={onBack} className="flex h-9 shrink-0 items-center gap-1 text-[13.5px] font-medium text-rust"><Icon.Back />Tasks</button>
+        <button onClick={onBack} className="flex h-9 shrink-0 items-center gap-1 text-[13.5px] font-medium text-rust-ink"><Icon.Back />Tasks</button>
         <span className="flex-1" />
         {running ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending} /> : <StatusPill status={t.status} />}
       </div>
@@ -127,7 +127,7 @@ function Detail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: 
       {data?.kind === 'text' ? <ShellOutput text={data.text} truncated={data.truncated} />
         : (
           <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-4 [&>*]:shrink-0">
-            {t.summary && !running && <div className="rounded-[14px] border border-line bg-white px-3.5 py-2.5"><Markdown text={t.summary} /></div>}
+            {t.summary && !running && <div className="rounded-[14px] border border-line bg-surface px-3.5 py-2.5"><Markdown text={t.summary} /></div>}
             {data?.kind === 'transcript' ? <>
               {data.truncated && <p className="text-[12px] text-muted">Showing the latest 200KB</p>}
               {data.entries.map((e, i) => <Entry key={i} e={e} first={i === 0 && !data.truncated} />)}
@@ -151,7 +151,7 @@ function ShellOutput({ text, truncated }: { text: string; truncated: boolean }) 
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 px-4 pb-2">
       {truncated && <p className="px-1 text-[12px] text-muted">Showing last 200KB</p>}
       <pre ref={ref} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}
-        className="m-0 min-h-0 flex-1 overflow-auto rounded-[14px] bg-code px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-line">
+        className="m-0 min-h-0 flex-1 overflow-auto rounded-[14px] bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-code-ink">
         {text || '(no output yet)'}
       </pre>
     </div>
