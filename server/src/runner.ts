@@ -1,4 +1,4 @@
-import { query, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel } from '@anthropic-ai/claude-agent-sdk';
+import { query, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -64,6 +64,7 @@ function start(sessionId: string): Runner {
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
+      canUseTool: askPhone(sessionId),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session'],
       ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
     },
@@ -182,6 +183,56 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
   const status = error ? 'error' : 'idle';
   emit(c.parent_id, 'relay_child', { id: childId, title: c.title, status, summary: text?.slice(0, 600) ?? '' });
   sendPrompt(c.parent_id, `[Sub-session "${c.title}" (${childId}) ${error ? 'stopped with an error' : 'finished'}]\n\n${text ?? '(no final message)'}`, 'child');
+}
+
+// ---------------------------------------------------------------- approvals
+// Anything the permission mode doesn't auto-allow lands here and waits for the phone.
+type Pending = { sessionId: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void };
+const pending = new Map<string, Pending>();
+
+export const waitingOn = (sessionId: string) => [...pending].filter(([, p]) => p.sessionId === sessionId).map(([id]) => id);
+
+function askPhone(sessionId: string): CanUseTool {
+  return (tool, input, opts) => new Promise<PermissionResult>((resolve) => {
+    const id = randomUUID();
+    pending.set(id, { sessionId, input, suggestions: opts.suggestions, resolve });
+    emit(sessionId, 'relay_approval', {
+      id, tool, input, toolUseId: opts.toolUseID, blockedPath: opts.blockedPath, reason: opts.decisionReason,
+      canAlways: !!opts.suggestions?.length, mcpServer: opts.mcpServer,
+    });
+    opts.signal.addEventListener('abort', () => settle(id, 'cancelled', { behavior: 'deny', message: 'Cancelled' }), { once: true });
+  });
+}
+
+function settle(id: string, decision: string, r: PermissionResult, extra: Record<string, unknown> = {}) {
+  const p = pending.get(id);
+  if (!p) return false;
+  pending.delete(id);
+  emit(p.sessionId, 'relay_approval_result', { id, decision, ...extra });
+  p.resolve(r);
+  return true;
+}
+
+export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
+
+/** The phone's answer. `answers` fills AskUserQuestion; `mode` switches permission mode on allow (ExitPlanMode). */
+export function answerApproval(sessionId: string, id: string, a: Answer): boolean {
+  const p = pending.get(id);
+  if (!p || p.sessionId !== sessionId) return false;
+  if (a.decision === 'deny')
+    return settle(id, 'deny', { behavior: 'deny', message: a.message?.trim() || 'The user denied this action.' }, a.message ? { message: a.message } : {});
+  const updatedPermissions: PermissionUpdate[] = [];
+  if (a.always && p.suggestions) updatedPermissions.push(...p.suggestions);
+  if (a.mode) {
+    updatedPermissions.push({ type: 'setMode', mode: a.mode as PermissionMode, destination: 'session' });
+    sessions.update(sessionId, { permission_mode: a.mode });
+    emit(sessionId, 'relay_settings', { permission_mode: a.mode });
+  }
+  return settle(id, a.always ? 'always' : 'allow', {
+    behavior: 'allow',
+    updatedInput: a.answers ? { ...p.input, answers: a.answers } : p.input,
+    ...(updatedPermissions.length ? { updatedPermissions } : {}),
+  }, a.answers ? { answers: a.answers } : {});
 }
 
 const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never;
