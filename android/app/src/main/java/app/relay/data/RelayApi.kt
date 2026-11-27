@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
  * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
- * GET /api/machine, GET /api/sessions/:id/children. One instance per machine base URL ([RelayApi.at]).
+ * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone). One instance per machine base URL ([RelayApi.at]).
  */
 class RelayException(message: String, val code: Int = 0) : Exception(message)
 
@@ -69,6 +69,7 @@ class RelayApi private constructor(val base: String) {
         private set
     suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it; lastModels = it }
     suspend fun prompt(id: String, text: String) { call("/api/sessions/$id/prompt", buildJsonObject { put("text", text) }) }
+    suspend fun answer(id: String, approvalId: String, body: JsonObject) { call("/api/sessions/$id/approvals/$approvalId", body) }
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
     /** $HOME, cached after first fetch. */

@@ -74,6 +74,15 @@ import app.relay.data.effortOptions
 import app.relay.data.modelOptions
 import app.relay.data.windowLabel
 import app.relay.data.withCommand
+import app.relay.data.backspaceMention
+import app.relay.data.encodeMentions
+import app.relay.data.expired
+import app.relay.data.mentionQuery
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.platform.LocalContext
+import android.os.VibrationEffect
+import android.os.Vibrator
+import kotlinx.serialization.json.JsonObject
 import app.relay.ui.OptionSheet
 import app.relay.ui.PickerRow
 import app.relay.ui.SectionLabel
@@ -118,7 +127,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.poke() }
     val state by store.state.collectAsState()
     var session by remember(sessionId) { mutableStateOf<Session?>(null) }
-    LaunchedEffect(sessionId) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it } }
+    LaunchedEffect(sessionId, state.settingsBump) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it } }
     val parentId = session?.parentId
     val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
@@ -206,8 +215,29 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
     }
 
+    /** POST an approval answer; false (and a toast) on failure. 410 = it expired, so refetch what's still waiting. */
+    suspend fun answer(aid: String, body: JsonObject): Boolean = try {
+        api.answer(sessionId, aid, body); haptic(HapticFeedbackType.TextHandleMove); true
+    } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        if ((e as? RelayException)?.code == 410) { flash("No longer waiting"); store.refreshWaiting() } else flash(e.message ?: "Couldn't answer")
+        false
+    }
+    val waitingAt = state.items.indexOfFirst { it is ChatItem.Approval && it.result == null && !it.expired(state.waiting) }
+    // Buzz for approvals that arrive live (not on replay).
+    val ctx = LocalContext.current
+    val seenApprovals = remember { HashSet<String>() }
+    LaunchedEffect(state.items.size, everCaught) {
+        if (!everCaught) return@LaunchedEffect
+        state.items.forEachIndexed { i, it ->
+            if (it is ChatItem.Approval && seenApprovals.add(it.id) && i >= baseline && it.result == null) {
+                haptic(HapticFeedbackType.LongPress)
+                ctx.getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 50, 90, 50), -1))
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.title ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
+        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -218,10 +248,10 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             ) {
                 itemsIndexed(state.items, key = { i, _ -> i }, contentType = { _, it -> it::class }) { i, it ->
                     val fresh = remember { i >= baseline && animated.add(i) }
-                    ItemView(it, fresh, onOpen, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
+                    ItemView(it, fresh, onOpen, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
                 }
                 items(state.pending, key = { "p${it.id}" }) {
-                    UserBubble(it.text, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+                    UserBubble(it.text, onOpen, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                         .entrance(true, alpha = 0.75f, rise = 16.dp, from = 0.96f, origin = TransformOrigin(1f, 1f)))
                 }
                 if (streaming) item(key = "stream") {
@@ -255,7 +285,25 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             }
 
             androidx.compose.animation.AnimatedVisibility(
-                everCaught && !pinned, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                everCaught && waitingAt >= 0, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                enter = slideInVertically(Motion.bouncy()) { it } + scaleIn(Motion.bouncy(), 0.9f) + fadeIn(Motion.snappy()),
+                exit = slideOutVertically(Motion.snappy()) { it } + scaleOut(Motion.snappy(), 0.9f) + fadeOut(Motion.snappy()),
+            ) {
+                Row(
+                    Modifier.pressable { pinned = false; scope.launch { auto.value = true; try { list.animateScrollToItem(maxOf(waitingAt, 0)) } finally { auto.value = false } } }
+                        .height(40.dp)
+                        .shadow(10.dp, CircleShape, ambientColor = Relay.Amber.copy(alpha = 0.3f), spotColor = Relay.Amber.copy(alpha = 0.3f))
+                        .clip(CircleShape).background(Relay.Amber).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(7.dp).background(Relay.Ivory, CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Claude needs your approval", color = Relay.Ivory, fontFamily = Inter, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                everCaught && !pinned && waitingAt < 0, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
                 enter = slideInVertically(Motion.bouncy()) { it } + scaleIn(Motion.bouncy(), 0.9f) + fadeIn(Motion.snappy()),
                 exit = slideOutVertically(Motion.snappy()) { it } + scaleOut(Motion.snappy(), 0.9f) + fadeOut(Motion.snappy()),
             ) {
@@ -273,6 +321,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             }
         }
         Composer(
+            api = api, sessionId = sessionId,
             running = state.running,
             commands = commands,
             mode = session?.permissionMode,
@@ -370,7 +419,7 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
                 style = Type.small.copy(fontSize = 12.sp, color = Relay.Rust, fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
         Column(Modifier.fillMaxWidth().pressable(onClick = onSettings).semantics { contentDescription = "Session settings" }) {
             Text(
-                session?.title ?: " ", Modifier.sharedTitle(sharedKey),
+                session?.label ?: " ", Modifier.sharedTitle(sharedKey),
                 style = TextStyle(fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Relay.Ink),
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
@@ -426,10 +475,10 @@ private fun Modifier.entrance(
 }
 
 @Composable
-private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, modifier: Modifier) {
+private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
-        is ChatItem.User -> UserBubble(it.text, modifier)
+        is ChatItem.User -> UserBubble(it.text, onOpen, modifier)
         is ChatItem.Text -> Markdown(it.text, modifier)
         is ChatItem.Tool -> ToolCard(it, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
@@ -443,6 +492,7 @@ private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, mod
         is ChatItem.Context -> ContextCard(it.report, modifier.entrance(fresh))
         is ChatItem.Child -> ChildCard(it, modifier.entrance(fresh)) { onOpen(it.id) }
         is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
+        is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
     }
 }
 
@@ -493,10 +543,12 @@ private fun ReportNote(r: ChatItem.Report, modifier: Modifier) {
 private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)
 
 @Composable
-private fun UserBubble(text: String, modifier: Modifier = Modifier) {
+private fun UserBubble(text: String, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
+    val open by rememberUpdatedState(onOpen)
+    val shown = remember(text) { mentionText(text) { open(it) } }
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Box(Modifier.fillMaxWidth(0.82f), contentAlignment = Alignment.CenterEnd) {
-            Text(text, Modifier.clip(BubbleShape).background(Relay.Sand).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
+            Text(shown, Modifier.clip(BubbleShape).background(Relay.Sand).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
         }
     }
 }
@@ -635,6 +687,7 @@ private fun StatusPill(status: Int) {
 
 @Composable
 private fun Composer(
+    api: RelayApi, sessionId: String,
     running: Boolean, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     onSend: suspend (String) -> Unit, onStop: suspend () -> Unit,
 ) {
@@ -645,8 +698,11 @@ private fun Composer(
     var hidden by remember { mutableStateOf(false) }  // dismissed with back until the text changes
     val slashing = text.startsWith("/") && text.none { it.isWhitespace() }
     val picking = (slashing || forced) && !hidden
+    val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
+    val mq = if (tf.selection.collapsed && !picking) mentionQuery(text, tf.selection.start) else null
+    val mentioning = mq != null && !hidden
     val focus = remember { FocusRequester() }
-    BackHandler(picking) { forced = false; hidden = true }
+    BackHandler(picking || mentioning) { forced = false; hidden = true }
     var err by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -660,11 +716,12 @@ private fun Composer(
     fun send() {
         val t = text.trim()
         if (t.isEmpty()) return
-        setText(""); err = null; forced = false
+        val m = mentions.toMap()
+        setText(""); err = null; forced = false; mentions.clear()
         haptic(HapticFeedbackType.TextHandleMove)
         scope.launch {
-            try { onSend(t) } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                if (tf.text.isEmpty()) setText(t)
+            try { onSend(encodeMentions(t, m)) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                if (tf.text.isEmpty()) { setText(t); mentions.putAll(m) }
                 err = e.message ?: "Couldn't send"
             }
         }
@@ -689,6 +746,23 @@ private fun Composer(
                 focus.requestFocus()
             }
         }
+        AnimatedVisibility(
+            mentioning,
+            enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
+            exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + fadeOut(Motion.snappy()),
+        ) {
+            var last by remember { mutableStateOf(mq) }
+            if (mq != null) last = mq
+            last?.let { (at, q) ->
+                MentionPicker(api, sessionId, q) { s ->
+                    haptic(HapticFeedbackType.TextHandleMove)
+                    val title = mentionTitle(s)
+                    mentions[title] = s.id
+                    tf = insertMention(tf, at, q, title)
+                    focus.requestFocus()
+                }
+            }
+        }
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White)
                 .border(1.dp, border, RoundedCornerShape(22.dp)).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -707,7 +781,12 @@ private fun Composer(
             ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
             BasicTextField(
                 value = tf,
-                onValueChange = { if (it.text != tf.text) hidden = false; tf = it; if (err != null) err = null },
+                onValueChange = {
+                    if (it.text != tf.text) hidden = false
+                    val cut = backspaceMention(tf.text, it.text, mentions.keys)
+                    tf = if (cut != null) TextFieldValue(cut.first, TextRange(cut.second)) else it
+                    if (err != null) err = null
+                },
                 modifier = Modifier.weight(1f).heightIn(min = 40.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused },
                 textStyle = field,
                 maxLines = 6,

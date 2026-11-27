@@ -79,6 +79,15 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import app.relay.data.backspaceMention
+import app.relay.data.encodeMentions
+import app.relay.data.mentionQuery
+import app.relay.ui.chat.MentionPicker
+import app.relay.ui.chat.insertMention
+import app.relay.ui.chat.mentionTitle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -156,7 +165,10 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
     var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
     val models = rememberModels(api)
-    var prompt by rememberSaveable { mutableStateOf("") }
+    var pf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val prompt = pf.text
+    val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
+    val mq = if (pf.selection.collapsed) mentionQuery(prompt, pf.selection.start) else null
     var sheet by remember { mutableStateOf<SheetKind?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -232,7 +244,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                     FlowRow(Modifier.fillMaxWidth().animateContentSize(Motion.snappy()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         shown.forEach { c ->
-                            Chip("/${c.name}") { haptic(HapticFeedbackType.TextHandleMove); prompt = withCommand(prompt, c.name) }
+                            Chip("/${c.name}") { haptic(HapticFeedbackType.TextHandleMove); withCommand(prompt, c.name).let { pf = TextFieldValue(it, TextRange(it.length)) } }
                         }
                         if (!allSkills && sk.orEmpty().size > 8) Chip("More", mono = false) { allSkills = true }
                     }
@@ -244,7 +256,11 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                 val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.snappy(), label = "border")
                 val shape = RoundedCornerShape(16.dp)
                 BasicTextField(
-                    value = prompt, onValueChange = { prompt = it; error = null },
+                    value = pf, onValueChange = {
+                        val cut = backspaceMention(pf.text, it.text, mentions.keys)
+                        pf = if (cut != null) TextFieldValue(cut.first, TextRange(cut.second)) else it
+                        error = null
+                    },
                     textStyle = Type.body.copy(fontSize = 15.sp, lineHeight = 21.75.sp),
                     cursorBrush = SolidColor(Relay.Clay), minLines = 4,
                     modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
@@ -270,14 +286,27 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
         }
 
         // Bottom bar: imePadding above consumes IME insets, so nav bar padding collapses while typing.
-        Box(Modifier.fillMaxWidth().background(Relay.Ivory).navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp)) {
+        Column(Modifier.fillMaxWidth().background(Relay.Ivory).navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp)) {
+            AnimatedVisibility(mq != null, enter = fadeIn(Motion.snappy()) + expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom),
+                exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom)) {
+                var last by remember { mutableStateOf(mq) }
+                if (mq != null) last = mq
+                last?.let { (at, q) ->
+                    MentionPicker(api, null, q) { s ->
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        val title = mentionTitle(s)
+                        mentions[title] = s.id
+                        pf = insertMention(pf, at, q, title)
+                    }
+                }
+            }
             StartButton(machine.name, enabled = canStart, busy = busy) {
                 val cwd = folder ?: return@StartButton
                 haptic(HapticFeedbackType.LongPress)
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(machine.id, api.create(cwd, model, mode, prompt.trim(), effort, window).id)
+                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false

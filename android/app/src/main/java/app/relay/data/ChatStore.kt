@@ -52,7 +52,9 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         if (!fetchedStatus) {
             fetchedStatus = true
             scope.launch {
-                fallbackRunning = runCatching { api.session(sessionId).running }.getOrNull()
+                val s = runCatching { api.session(sessionId) }.getOrNull()
+                fallbackRunning = s?.running
+                s?.waitingIds?.let { w -> _state.update { it.copy(waiting = w.toSet()) } }
                 recompute()
             }
         }
@@ -87,6 +89,14 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     }
 
     suspend fun interrupt(): Unit = api.interrupt(sessionId)
+
+    /** Refetch which approvals the server still holds (after a reconnect, a new approval, or a 410). */
+    fun refreshWaiting() {
+        scope.launch {
+            val w = runCatching { api.session(sessionId).waitingIds }.getOrNull() ?: return@launch
+            _state.update { it.copy(waiting = w.toSet()) }
+        }
+    }
 
     private fun connect() {
         if (!started || ws != null) return
@@ -136,7 +146,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
 
     private fun onFrame(e: Event) {
         when (e.type) {
-            "relay_caught_up" -> _state.update { it.copy(caughtUp = true) }
+            "relay_caught_up" -> { _state.update { it.copy(caughtUp = true) }; refreshWaiting() }
             "partial" -> {
                 val d = e.data.obj ?: return
                 when (d.str("type")) {
@@ -162,6 +172,11 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                         pending = if (i < 0) s.pending else s.pending.filterIndexed { j, _ -> j != i },
                         streaming = if (e.type in RESETS_STREAM) "" else s.streaming,
                     )
+                }
+                if (e.type == "relay_settings" && _state.value.caughtUp) _state.update { it.copy(settingsBump = it.settingsBump + 1) }
+                if (e.type == "relay_approval" && _state.value.caughtUp) {
+                    e.data.obj.str("id")?.let { id -> _state.update { it.copy(waiting = it.waiting.orEmpty() + id) } }
+                    refreshWaiting()
                 }
                 recompute()
             }
@@ -274,7 +289,38 @@ internal fun parseContext(md: String): ContextReport? {
     )
 }
 
-private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message sub-session")
+private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message session",
+    "mcp__relay__read_session" to "Read session")
+internal fun toolLabel(name: String) = FRIENDLY[name] ?: name
+private fun toolSummary(name: String, input: JsonElement?): String {
+    when (name) {
+        "AskUserQuestion" -> ((input.obj?.get("questions") as? JsonArray)?.firstOrNull().obj.str("question"))?.let { return it }
+        "ExitPlanMode" -> input.obj.str("plan")?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim('#', ' ')?.let { return it }
+    }
+    val keys = if (name in FRIENDLY) listOf("title", "text", "prompt", "id") else SUMMARY_KEYS
+    return keys.firstNotNullOfOrNull { input.obj.str(it) } ?: input.toString()
+}
+
+/** The one line a decided approval collapses to. */
+internal fun approvalLine(a: ChatItem.Approval): String {
+    val r = a.result ?: return ""
+    val what = "${toolLabel(a.tool)} ${toolSummary(a.tool, a.input).lineSequence().first()}".trim()
+    val msg = r.message?.takeIf { it.isNotBlank() }
+    return when (r.decision) {
+        "cancelled" -> "Cancelled · $what"
+        "deny" -> when (a.tool) {
+            "AskUserQuestion" -> "Skipped"
+            "ExitPlanMode" -> "Kept planning" + (msg?.let { ": $it" } ?: "")
+            else -> "Denied" + (msg?.let { ": $it" } ?: " · $what")
+        }
+        else -> when {
+            a.tool == "AskUserQuestion" -> "Answered: " + r.answers.orEmpty().values.joinToString(" · ")
+            a.tool == "ExitPlanMode" -> "Plan approved"
+            r.decision == "always" -> "Always allowed · $what"
+            else -> "Allowed · $what"
+        }
+    }
+}
 private val REPORT_TITLE = Regex("^\\[Sub-session \"(.*)\" \\(")
 
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
@@ -282,6 +328,8 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     val items = mutableListOf<ChatItem>()
     val tools = HashMap<String, Int>() // tool_use id -> index in items
     val children = HashMap<String, Int>() // child session id -> index of its card
+    val approvals = HashMap<String, Int>() // approval id -> index of its card
+    var planFile: String? = null // last Write to ~/.claude/plans/*, for an ExitPlanMode that arrives without `plan`
     for (e in events) {
         val d = e.data.obj
         when (e.type) {
@@ -298,6 +346,20 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                     d.str("summary")?.takeIf { it.isNotEmpty() } ?: old?.summary.orEmpty())
                 if (i == null) { children[id] = items.size; items += c } else items[i] = c
             }
+            "relay_approval" -> {
+                val id = d.str("id") ?: continue
+                approvals[id] = items.size
+                val tool = d.str("tool").orEmpty()
+                var input = d?.get("input").obj ?: JsonObject(emptyMap())
+                if (tool == "ExitPlanMode" && input.str("plan").isNullOrBlank() && planFile != null) input = JsonObject(input + ("plan" to JsonPrimitive(planFile)))
+                items += ChatItem.Approval(id, tool, input, d.str("reason"),
+                    d.str("blockedPath"), (d?.get("canAlways") as? JsonPrimitive)?.booleanOrNull == true, d?.get("mcpServer").obj.str("name"), null)
+            }
+            "relay_approval_result" -> {
+                val i = d.str("id")?.let { approvals[it] } ?: continue
+                val answers = d?.get("answers").obj?.mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull.orEmpty() }
+                items[i] = (items[i] as ChatItem.Approval).copy(result = ApprovalResult(d.str("decision") ?: "allow", d.str("message"), answers))
+            }
             "relay_partial_text" -> items += ChatItem.Text(d.str("text").orEmpty())
             "assistant" -> {
                 if (!d.str("parent_tool_use_id").isNullOrEmpty()) continue
@@ -312,10 +374,9 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                             val id = o.str("id").orEmpty()
                             val input = o["input"] ?: JsonObject(emptyMap())
                             val name = o.str("name").orEmpty()
-                            val keys = if (name in FRIENDLY) listOf("title", "text", "prompt") else SUMMARY_KEYS
-                            val summary = keys.firstNotNullOfOrNull { input.obj.str(it) } ?: input.toString()
+                            if (name == "Write" && "/.claude/plans/" in input.obj.str("file_path").orEmpty()) planFile = input.obj.str("content")
                             tools[id] = items.size
-                            items += ChatItem.Tool(id, FRIENDLY[name] ?: name, summary, pretty.encodeToString(JsonElement.serializer(), input), null)
+                            items += ChatItem.Tool(id, toolLabel(name), toolSummary(name, input), pretty.encodeToString(JsonElement.serializer(), input), null)
                         }
                     }
                 }

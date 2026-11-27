@@ -261,7 +261,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                         val all = st?.sessions
                         val loading = all == null && st?.error == null
                         val tops = topLevel(all.orEmpty())
-                        val running = sessionTree(tops.filter { it.running }, all.orEmpty(), isOpen)
+                        val running = sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 }, all.orEmpty(), isOpen)
                         val recent = sessionTree(tops.filter { !it.running }, all.orEmpty(), isOpen)
                         st?.error?.let { msg ->
                             item("error") { ErrorBanner(m.name, msg, Modifier.animateItem().padding(bottom = 20.dp)) }
@@ -302,7 +302,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             }
                             else -> {
                                 val tops = topLevel(all)
-                                group(sessionTree(tops.filter { it.running } + tops.filter { !it.running }, all, isOpen), st.home)
+                                group(sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 } + tops.filter { !it.running }, all, isOpen), st.home)
                             }
                         }
                     }
@@ -501,10 +501,12 @@ private fun SessionRow(
             ) { if (run) RunningRing(36.dp) else Glyph(Relay.Muted, 18.dp, chatPath) }
 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(s.title, style = Type.rowTitle.copy(fontWeight = if (run) FontWeight.SemiBold else FontWeight.Medium),
+                Text(s.label, style = Type.rowTitle.copy(fontWeight = if (run) FontWeight.SemiBold else FontWeight.Medium),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.sharedTitle(s.key))
                 Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (run) Text("Working…", style = Type.small.copy(color = Relay.Amber))
+                if (s.waitingCount > 0) Text("Needs approval", Modifier.padding(top = 2.dp).clip(CircleShape).background(Relay.Amber)
+                    .padding(horizontal = 8.dp, vertical = 2.dp), style = Type.small.copy(fontSize = 11.5.sp, color = Relay.Ivory, fontWeight = FontWeight.SemiBold))
+                else if (run) Text("Working…", style = Type.small.copy(color = Relay.Amber))
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))
             }
 
@@ -631,7 +633,7 @@ private val weekday = DateTimeFormatter.ofPattern("EEE")
 private val monthDay = DateTimeFormatter.ofPattern("MMM d")
 
 /** now / 5m / 3h / Tue / Mar 4, matching the web's ago(). updatedAt is epoch ms. */
-private fun ago(ms: Long): String {
+fun ago(ms: Long): String {
     val s = (System.currentTimeMillis() - ms) / 1000
     return when {
         s < 60 -> "now"

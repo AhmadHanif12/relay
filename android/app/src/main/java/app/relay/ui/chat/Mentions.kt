@@ -1,0 +1,96 @@
+package app.relay.ui.chat
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withLink
+import app.relay.data.MENTION
+import app.relay.data.RelayApi
+import app.relay.data.Session
+import app.relay.data.tilde
+import app.relay.ui.SectionLabel
+import app.relay.ui.Skeleton
+import app.relay.ui.card
+import app.relay.ui.pressable
+import app.relay.ui.sessions.ago
+import app.relay.ui.theme.Relay
+import app.relay.ui.theme.Type
+
+/** Display title for a mention: no `]` or newlines (they'd break the token), capped. */
+fun mentionTitle(s: Session) = s.label.replace("]", ")").replace('\n', ' ').take(100).trim()
+
+/** Replace the `@query` at [at] in [tf] with `@Title `, cursor after it. */
+fun insertMention(tf: TextFieldValue, at: Int, query: String, title: String): TextFieldValue {
+    val t = tf.text
+    val s = t.substring(0, at) + "@$title " + t.substring((at + 1 + query.length).coerceAtMost(t.length)).trimStart(' ')
+    return TextFieldValue(s, TextRange(at + title.length + 2))
+}
+
+/** Prompt text with `@[Title](session:id)` tokens drawn as clay chips that open the session. */
+fun mentionText(text: String, onOpen: (String) -> Unit): AnnotatedString = buildAnnotatedString {
+    var last = 0
+    val chip = TextLinkStyles(SpanStyle(color = Relay.Rust, background = Relay.RustTint, fontWeight = FontWeight.Medium))
+    for (m in MENTION.findAll(text)) {
+        append(text.substring(last, m.range.first))
+        val id = m.groupValues[2]
+        withLink(LinkAnnotation.Clickable("s:$id", chip) { onOpen(id) }) { append(" @${m.groupValues[1]} ") }
+        last = m.range.last + 1
+    }
+    append(text.substring(last))
+}
+
+/** Sessions on [api]'s machine (minus [exclude]) filtered by [query] on title and cwd; running first, then recent. */
+@Composable
+fun MentionPicker(api: RelayApi, exclude: String?, query: String, onPick: (Session) -> Unit) {
+    val all by produceState<List<Session>?>(null, api) { value = runCatching { api.sessions() }.getOrNull() ?: emptyList() }
+    val home by produceState<String?>(null, api) { value = runCatching { api.home() }.getOrNull() }
+    val q = query.lowercase()
+    val shown = remember(all, q) {
+        all.orEmpty().filter { it.id != exclude && (q in it.label.lowercase() || q in it.cwd.lowercase()) }
+            .sortedWith(compareByDescending<Session> { it.running }.thenByDescending { it.updatedAt })
+    }
+    LazyColumn(Modifier.padding(bottom = 8.dp).fillMaxWidth().heightIn(max = 300.dp).card(16.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
+        when {
+            all == null -> items(3) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Skeleton(Modifier.fillMaxWidth(0.5f).height(14.dp)); Skeleton(Modifier.fillMaxWidth(0.3f).height(12.dp))
+                }
+            }
+            shown.isEmpty() -> item { Text("No matching sessions", Modifier.padding(horizontal = 14.dp, vertical = 12.dp), style = Type.small) }
+            else -> {
+                item { SectionLabel("Sessions", Modifier.padding(start = 14.dp, top = 6.dp, bottom = 2.dp)) }
+                items(shown, key = { it.id }) { s ->
+                    Row(Modifier.fillMaxWidth().pressable { onPick(s) }.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(Modifier.size(7.dp).background(when { s.running -> Relay.Live; s.status == "error" -> Relay.Bad; else -> Relay.Offline }, CircleShape))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(s.label, style = Type.rowTitle.copy(fontSize = 14.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(ago(s.updatedAt), style = Type.small.copy(fontSize = 12.sp))
+                    }
+                }
+            }
+        }
+    }
+}

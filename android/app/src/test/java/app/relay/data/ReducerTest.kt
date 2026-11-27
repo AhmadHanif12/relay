@@ -147,4 +147,64 @@ class ReducerTest {
         assertEquals(listOf("a:0", "t/a:1", "b:1", "t/b:2", "c:2"),
             sessionTree(tops.take(1), all) { true }.map { (if (it.kids != null) "t/" else "") + it.s.id + ":" + it.depth })
     }
+
+    @Test fun reducesApprovals() {
+        val items = toItems(listOf(
+            ev(1, "relay_approval", """{"id":"a1","tool":"Bash","input":{"command":"touch x"},"canAlways":true,"reason":"needs ok"}"""),
+            ev(2, "relay_approval", """{"id":"a2","tool":"Bash","input":{"command":"rm y"},"canAlways":false}"""),
+            ev(3, "relay_approval", """{"id":"a3","tool":"AskUserQuestion","input":{"questions":[{"question":"Pick a color","header":"Color","options":[{"label":"Red"},{"label":"Blue"}],"multiSelect":false}]}}"""),
+            ev(4, "relay_approval", """{"id":"a4","tool":"ExitPlanMode","input":{"plan":"# Plan"}}"""),
+            ev(5, "relay_approval", """{"id":"a5","tool":"Write","input":{"file_path":"/a"}}"""),
+            ev(6, "relay_approval_result", """{"id":"a1","decision":"always"}"""),
+            ev(7, "relay_approval_result", """{"id":"a2","decision":"deny","message":"not now"}"""),
+            ev(8, "relay_approval_result", """{"id":"a3","decision":"allow","answers":{"Pick a color":"Blue"}}"""),
+            ev(9, "relay_approval_result", """{"id":"a4","decision":"allow"}"""),
+            ev(10, "relay_approval_result", """{"id":"nope","decision":"allow"}"""),
+        )).map { it as ChatItem.Approval }
+        assertEquals(listOf("a1", "a2", "a3", "a4", "a5"), items.map { it.id })
+        assertEquals(true, items[0].canAlways)
+        assertEquals("needs ok", items[0].reason)
+        assertEquals(listOf("Always allowed · Bash touch x", "Denied: not now", "Answered: Blue", "Plan approved", ""), items.map(::approvalLine))
+        assertEquals(ApprovalResult("allow", null, mapOf("Pick a color" to "Blue")), items[2].result)
+        // a5: pending while the server holds it, expired once it doesn't; unknown (null) = pending.
+        assertEquals(false, items[4].expired(setOf("a5")))
+        assertEquals(true, items[4].expired(emptySet()))
+        assertEquals(false, items[4].expired(null))
+        assertEquals(false, items[0].expired(emptySet())) // decided, not expired
+        val cancelled = items[4].copy(result = ApprovalResult("cancelled", null, null))
+        assertEquals("Cancelled · Write /a", approvalLine(cancelled))
+    }
+
+    @Test fun exitPlanFallsBackToPlanFile() {
+        val items = toItems(listOf(
+            ev(1, "assistant", """{"message":{"content":[{"type":"tool_use","id":"w","name":"Write","input":{"file_path":"/h/.claude/plans/p.md","content":"# Plan: x"}}]}}"""),
+            ev(2, "relay_approval", """{"id":"a","tool":"ExitPlanMode","input":{}}"""),
+            ev(3, "relay_approval", """{"id":"b","tool":"ExitPlanMode","input":{"plan":"own"}}"""),
+        ))
+        assertEquals("# Plan: x", ((items[1] as ChatItem.Approval).input["plan"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("own", ((items[2] as ChatItem.Approval).input["plan"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
+
+    @Test fun parsesMentions() {
+        val id = "0b6c7a9e-1111-2222-3333-444455556666"
+        val other = "9b6c7a9e-1111-2222-3333-444455556666"
+        val sent = encodeMentions("what did @Say hi in 3 words. reply? and @Say", mapOf("Say hi in 3 words." to id, "Say" to other, "Gone" to id))
+        assertEquals("what did @[Say hi in 3 words.](session:$id) reply? and @[Say](session:$other)", sent)
+        assertEquals("what did @Say hi in 3 words. reply? and @Say", plainMentions(sent))
+        assertEquals("no mentions", encodeMentions("no mentions", mapOf("x" to id)))
+        assertEquals(0 to "Sa", mentionQuery("@Sa", 3))
+        assertEquals(4 to "", mentionQuery("hey @", 5))
+        assertEquals(null, mentionQuery("a@b", 3))
+        assertEquals(null, mentionQuery("@Say hi", 7))
+        assertEquals("hey " to 4, backspaceMention("hey @Say", "hey @Sa", listOf("Say")))
+        assertEquals("hi  x" to 3, backspaceMention("hi @Say x", "hi @Sy x", listOf("Say")))
+        assertEquals(null, backspaceMention("hi @Say x", "hi @Sayx", listOf("Say"))) // deleting the trailing space is normal
+        assertEquals(null, backspaceMention("hello", "hell", listOf("Say")))
+        fun s(t: String, w: String?) = Session("x", "/", t, "opus", "default", status = "idle", createdAt = 0, updatedAt = 0,
+            waiting = w?.let { Json.parseToJsonElement(it) })
+        assertEquals("ask @Say", s("ask @[Say](session:$id)", null).label)
+        assertEquals(2, s("t", "2").waitingCount)
+        assertEquals(listOf("a"), s("t", "[\"a\"]").waitingIds)
+        assertEquals(0, s("t", null).waitingCount)
+    }
 }

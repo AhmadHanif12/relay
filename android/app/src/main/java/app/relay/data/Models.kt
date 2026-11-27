@@ -2,7 +2,12 @@ package app.relay.data
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 @Serializable
 data class Session(
@@ -18,10 +23,16 @@ data class Session(
     @SerialName("updated_at") val updatedAt: Long,
     val live: Boolean = false,
     @SerialName("parent_id") val parentId: String? = null,
+    /** Pending approval ids (GET /api/sessions/:id) or their count (GET /api/sessions). */
+    val waiting: JsonElement? = null,
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
     val running get() = status == "running"
     val key get() = "$machineId/$id"
+    val waitingIds get() = (waiting as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+    val waitingCount get() = (waiting as? JsonPrimitive)?.intOrNull ?: waitingIds?.size ?: 0
+    /** Title with @mention tokens shown as plain @Title. */
+    val label get() = plainMentions(title)
 }
 
 @Serializable
@@ -89,7 +100,7 @@ fun tokens(n: Long): String {
 val MODES = listOf(
     Option("acceptEdits", "Auto edits", "Edits apply without asking"),
     Option("plan", "Plan", "Read-only, proposes a plan"),
-    Option("default", "Ask", "Unapproved tools are denied until approvals ship"),
+    Option("default", "Ask", "Asks you before running tools"),
     Option("auto", "Auto", "A classifier approves safe actions, blocks risky ones"),
     Option("bypassPermissions", "Bypass", "Runs every tool without asking"),
 )
@@ -113,7 +124,13 @@ sealed interface ChatItem {
     data class Child(val id: String, val title: String, val status: String, val summary: String) : ChatItem
     /** Auto-delivered report from a sub-session (relay_prompt from=child). */
     data class Report(val title: String, val text: String) : ChatItem
+    /** A tool waiting for the phone (relay_approval); [result] from relay_approval_result. */
+    data class Approval(
+        val id: String, val tool: String, val input: JsonObject, val reason: String?, val blockedPath: String?,
+        val canAlways: Boolean, val mcpServer: String?, val result: ApprovalResult?,
+    ) : ChatItem
 }
+data class ApprovalResult(val decision: String, val message: String?, val answers: Map<String, String>?) // allow | always | deny | cancelled
 data class ToolResult(val text: String, val error: Boolean)
 data class Pending(val id: Long, val text: String)
 
@@ -126,7 +143,12 @@ data class ChatState(
     val connects: Int = 0,                   // bumps on each (re)connect, for the header dot pulse
     val caughtUp: Boolean = false,           // backlog replayed; later items are live
     val error: String? = null,
+    val waiting: Set<String>? = null,       // approval ids the server still holds; null = not fetched yet
+    val settingsBump: Int = 0,               // bumps on each live relay_settings (mode/model changed elsewhere)
 )
+
+/** Pending = no result and (as far as we know) still held by the server; else it expired on a restart. */
+fun ChatItem.Approval.expired(waiting: Set<String>?) = result == null && waiting != null && id !in waiting
 
 /** Put "/name " at the start of [text], replacing a leading /command if there is one. */
 fun withCommand(text: String, name: String): String {
@@ -153,4 +175,41 @@ fun sessionTree(tops: List<Session>, all: List<Session>, open: (Session) -> Bool
     }
     tops.forEach { walk(it, 0) }
     return out
+}
+
+// ---- @session mentions: `@[Title](session:<uuid>)` in prompt text ----
+
+val MENTION = Regex("@\\[([^\\]\\n]{1,120})\\]\\(session:([0-9a-f-]{36})\\)")
+fun plainMentions(s: String) = s.replace(MENTION, "@$1")
+
+/** Each remembered `@Title` (title -> session id) still in [text] becomes a token. Longest titles first. */
+fun encodeMentions(text: String, mentions: Map<String, String>): String {
+    val live = mentions.filterKeys { "@$it" in text }
+    if (live.isEmpty()) return text
+    val alt = live.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+    return Regex("@($alt)").replace(text) { m -> "@[${m.groupValues[1]}](session:${live.getValue(m.groupValues[1])})" }
+}
+
+/** The `@query` being typed before [cursor]: (index of @, query), or null. @ must start the text or follow whitespace. */
+fun mentionQuery(text: String, cursor: Int): Pair<Int, String>? {
+    val before = text.substring(0, cursor.coerceIn(0, text.length))
+    val at = before.lastIndexOf('@')
+    if (at < 0 || (at > 0 && !before[at - 1].isWhitespace())) return null
+    val q = before.substring(at + 1)
+    return if (q.any { it.isWhitespace() }) null else at to q
+}
+
+/** If [new] is [old] minus one char that fell inside a remembered `@Title`, drop the whole mention: (text, cursor). */
+fun backspaceMention(old: String, new: String, titles: Collection<String>): Pair<String, Int>? {
+    if (new.length != old.length - 1) return null
+    val k = old.indices.firstOrNull { it >= new.length || old[it] != new[it] } ?: return null
+    if (old.removeRange(k, k + 1) != new) return null
+    for (t in titles) {
+        var i = old.indexOf("@$t")
+        while (i >= 0) {
+            if (k in i until i + t.length + 1) return old.removeRange(i, i + t.length + 1) to i
+            i = old.indexOf("@$t", i + 1)
+        }
+    }
+    return null
 }
