@@ -1,63 +1,52 @@
 import { useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
-import { api, useHome, useModels, modelLabel, type Session } from '@/api';
-import { ago, tilde } from '@/lib/utils';
-import { PullToRefresh, Skeleton, press, spring, buzz } from '@/motion';
+import { relay, useHome, useModels, modelLabel, type Session } from '@/api';
+import { useMachines, useInfo, machineName, type Machine } from '@/machines';
+import { ago, cn, tilde } from '@/lib/utils';
+import { PullToRefresh, Skeleton, press, spring, soft, buzz } from '@/motion';
 import * as Icon from '@/icons';
 
+type Q = UseQueryResult<Session[]>;
+
 export default function Home() {
-  const home = useHome();
-  const qc = useQueryClient();
-  const { data: sessions, isError, isPending, refetch } = useQuery({ queryKey: ['sessions'], queryFn: api.sessions, refetchInterval: 4000 });
-  const running = (sessions ?? []).filter((s) => s.status === 'running');
-  const recent = (sessions ?? []).filter((s) => s.status !== 'running');
+  const machines = useMachines((s) => s.machines);
+  const [filter, setFilter] = useState<string | null>(null);
+  const qs = useQueries({ queries: machines.map((m) => ({ queryKey: [m.url, 'sessions'], queryFn: () => relay(m.url).sessions(), refetchInterval: 4000 })) });
+  const multi = machines.length > 1;
   const firstPaint = useRef(true);
   const stagger = firstPaint.current;
-  if (sessions) queueMicrotask(() => { firstPaint.current = false; });
-
-  const archive = async (s: Session) => {
-    qc.setQueryData<Session[]>(['sessions'], (old) => old?.filter((x) => x.id !== s.id));
-    buzz();
-    try { await api.archive(s.id); toast('Archived', { description: s.title, duration: 2000 }); }
-    catch (e) { toast.error((e as Error).message); qc.invalidateQueries({ queryKey: ['sessions'] }); }
-  };
-  const stop = async (s: Session) => { buzz(); await api.interrupt(s.id).catch((e) => toast.error(e.message)); refetch(); };
+  if (qs.some((q) => q.data)) queueMicrotask(() => { firstPaint.current = false; });
+  const shown = machines.map((m, i) => [m, qs[i]] as const).filter(([m]) => !multi || !filter || filter === m.id);
 
   return (
     <div className="relative flex h-full flex-col">
-      <header className="flex items-center gap-2 px-5 pt-5 pb-3" style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}>
+      <header className="flex items-center gap-2 pt-5 pr-2 pb-3 pl-5" style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}>
         <motion.span className="text-clay" initial={{ rotate: -90, scale: 0.6 }} animate={{ rotate: 0, scale: 1 }}><Icon.Spark size={24} /></motion.span>
-        <h1 className="font-serif text-[26px] font-semibold tracking-tight">Relay</h1>
+        <h1 className="flex-1 font-serif text-[26px] font-semibold tracking-tight">Relay</h1>
+        <motion.a href="#/machines" aria-label="Machines" {...press} className="flex size-11 items-center justify-center text-body"><Icon.Server /></motion.a>
       </header>
 
-      <PullToRefresh onRefresh={() => refetch()} className="no-scrollbar flex-1">
+      {multi && (
+        <div className="no-scrollbar flex shrink-0 gap-2 overflow-x-auto px-5 pb-3">
+          {[null, ...machines].map((m) => {
+            const on = (m?.id ?? null) === filter;
+            return (
+              <motion.button key={m?.id ?? 'all'} {...press} onClick={() => { buzz(10); setFilter(m?.id ?? null); }} aria-pressed={on}
+                className={cn('flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-[13px] font-medium transition-colors',
+                  on ? 'border-ink bg-ink text-ivory' : 'border-line bg-white text-body')}>
+                {m && <span className="size-2 rounded-[3px]" style={{ background: m.accent }} />}
+                {m ? machineName(m) : 'All'}
+              </motion.button>
+            );
+          })}
+        </div>
+      )}
+
+      <PullToRefresh onRefresh={() => Promise.all(qs.map((q) => q.refetch()))} className="no-scrollbar flex-1">
         <main className="flex flex-col gap-5 px-5 pb-32 [&>*]:shrink-0">
-          {isError && <p className="rounded-2xl border border-[#F0C9B4] bg-white p-4 text-[13px] text-bad">Can't reach the Alienware.</p>}
-          <section className="flex flex-col gap-2">
-            <h2 className="section-label">Running</h2>
-            <List>
-              {isPending && <RowSkeleton />}
-              <AnimatePresence initial={false}>
-                {running.map((s, i) => <Row key={s.id} s={s} i={i} stagger={stagger} home={home} onStop={stop} onArchive={archive} />)}
-              </AnimatePresence>
-              {!isPending && !running.length && (
-                <motion.div layout className="p-4 text-[13px] text-muted" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>Nothing running on this machine.</motion.div>
-              )}
-            </List>
-          </section>
-          {(isPending || !!recent.length) && (
-            <section className="flex flex-col gap-2">
-              <h2 className="section-label">Recent</h2>
-              <List>
-                {isPending && <><RowSkeleton /><RowSkeleton /><RowSkeleton /></>}
-                <AnimatePresence initial={false}>
-                  {recent.map((s, i) => <Row key={s.id} s={s} i={i + running.length} stagger={stagger} home={home} onStop={stop} onArchive={archive} />)}
-                </AnimatePresence>
-              </List>
-            </section>
-          )}
+          {shown.map(([m, q]) => <MachineSessions key={m.id} m={m} q={q} multi={multi} stagger={stagger} />)}
         </main>
       </PullToRefresh>
 
@@ -67,6 +56,126 @@ export default function Home() {
         <Icon.Plus />New session
       </motion.a>
     </div>
+  );
+}
+
+/** Top-level sessions plus a parent -> children map. Orphans (parent not listed) count as top level. */
+function tree(sessions: Session[]) {
+  const ids = new Set(sessions.map((s) => s.id));
+  const kids = new Map<string, Session[]>();
+  for (const s of sessions) if (s.parent_id && ids.has(s.parent_id)) kids.set(s.parent_id, [...(kids.get(s.parent_id) ?? []), s]);
+  return { roots: sessions.filter((s) => !s.parent_id || !ids.has(s.parent_id)), kids };
+}
+
+type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void };
+
+function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: boolean; stagger: boolean }) {
+  const home = useHome(m.url);
+  const qc = useQueryClient();
+  const info = useInfo(m);
+  const key = [m.url, 'sessions'];
+  const { roots, kids } = tree(q.data ?? []);
+  const running = roots.filter((s) => s.status === 'running');
+  const recent = roots.filter((s) => s.status !== 'running');
+  const name = machineName(m);
+
+  const archive = async (s: Session) => {
+    qc.setQueryData<Session[]>(key, (old) => old?.filter((x) => x.id !== s.id && x.parent_id !== s.id));
+    buzz();
+    try { await relay(m.url).archive(s.id); toast('Archived', { description: s.title, duration: 2000 }); }
+    catch (e) { toast.error((e as Error).message); qc.invalidateQueries({ queryKey: key }); }
+  };
+  const stop = async (s: Session) => { buzz(); await relay(m.url).interrupt(s.id).catch((e) => toast.error(e.message)); q.refetch(); };
+  const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive };
+  const rows = (list: Session[], offset = 0) => list.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={ctx} />);
+
+  if (multi) {
+    const offline = q.isError || (info.isError && !q.data);
+    const nRun = (q.data ?? []).filter((s) => s.status === 'running').length;
+    return (
+      <section className="flex flex-col gap-2">
+        <h2 className="flex items-center gap-2 px-1">
+          <span className="size-2.5 rounded-[3px]" style={{ background: m.accent }} />
+          <span className="text-[14px] font-semibold text-ink">{name}</span>
+          <OnlineDot on={offline ? false : info.isSuccess || q.isSuccess ? true : undefined} />
+          {nRun > 0 && <span className="ml-auto text-[12px] font-medium text-amber">{nRun} running</span>}
+        </h2>
+        <List>
+          {q.isPending && <RowSkeleton />}
+          {offline && !q.data && <div className="flex items-center gap-2 p-4 text-[13px] text-muted">Offline<span className="truncate font-mono text-[11.5px]">{new URL(m.url).host}</span></div>}
+          <AnimatePresence initial={false}>{rows([...running, ...recent])}</AnimatePresence>
+          {q.isSuccess && !roots.length && <div className="p-4 text-[13px] text-muted">No sessions yet.</div>}
+        </List>
+      </section>
+    );
+  }
+
+  return (
+    <>
+      {q.isError && <p className="rounded-2xl border border-[#F0C9B4] bg-white p-4 text-[13px] text-bad">Can't reach {name}.</p>}
+      <section className="flex flex-col gap-2">
+        <h2 className="section-label">Running</h2>
+        <List>
+          {q.isPending && <RowSkeleton />}
+          <AnimatePresence initial={false}>{rows(running)}</AnimatePresence>
+          {!q.isPending && !running.length && (
+            <motion.div layout className="p-4 text-[13px] text-muted" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>Nothing running on this machine.</motion.div>
+          )}
+        </List>
+      </section>
+      {(q.isPending || !!recent.length) && (
+        <section className="flex flex-col gap-2">
+          <h2 className="section-label">Recent</h2>
+          <List>
+            {q.isPending && <><RowSkeleton /><RowSkeleton /><RowSkeleton /></>}
+            <AnimatePresence initial={false}>{rows(recent, running.length)}</AnimatePresence>
+          </List>
+        </section>
+      )}
+    </>
+  );
+}
+
+/** Green when reachable, muted when not, pulsing while the first probe is out. */
+export const OnlineDot = ({ on }: { on?: boolean }) => (
+  <motion.span aria-label={on ? 'Online' : on === false ? 'Offline' : 'Checking'} className="size-[7px] shrink-0 rounded-full"
+    animate={{ backgroundColor: on ? '#4C9A6A' : '#B5B3AA', opacity: on === undefined ? [1, 0.4, 1] : 1 }}
+    transition={on === undefined ? { repeat: Infinity, duration: 1 } : soft} />
+);
+
+/** A session row with its sub-sessions folded under it ("N sub-sessions"), expandable. */
+function SessionTree({ s, i, c, child }: { s: Session; i: number; c: Ctx; child?: boolean }) {
+  const kids = c.kids.get(s.id) ?? [];
+  const [open, setOpen] = useState(false);
+  const nRun = kids.filter((k) => k.status === 'running').length;
+  return (
+    <motion.div layout="position" className="flex flex-col"
+      initial={c.stagger ? { opacity: 0, y: 12 } : { opacity: 0, height: 0 }}
+      animate={{ opacity: 1, y: 0, height: 'auto', transition: { ...spring, delay: c.stagger ? i * 0.045 : 0 } }}
+      exit={{ opacity: 0, height: 0, x: -40 }}>
+      <Row s={s} c={c} child={child} />
+      {kids.length > 0 && (
+        <>
+          <motion.button {...press} onClick={() => { buzz(10); setOpen(!open); }} aria-expanded={open}
+            className={cn('-mt-1 flex h-9 items-center gap-1.5 bg-white pr-3.5 text-left text-[12.5px] text-muted', child ? 'pl-[54px]' : 'pl-[62px]')}>
+            <motion.span animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>
+            {kids.length} sub-session{kids.length > 1 ? 's' : ''}
+            {nRun > 0 && <span className="font-medium text-amber">· {nRun} running</span>}
+          </motion.button>
+          <AnimatePresence initial={false}>
+            {open && (
+              <motion.div key="kids" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
+                className="overflow-hidden">
+                {/* Thin tree line down the indent, aligned under the parent's icon. */}
+                <div className="ml-8 border-l border-line [&>*]:border-t [&>*]:border-line-soft">
+                  {kids.map((k, j) => <SessionTree key={k.id} s={k} i={j} c={{ ...c, stagger: false }} child />)}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </>
+      )}
+    </motion.div>
   );
 }
 
@@ -84,10 +193,8 @@ const RowSkeleton = () => (
 
 const ACTIONS_W = 152;
 
-function Row({ s, i, stagger, home, onStop, onArchive }: {
-  s: Session; i: number; stagger: boolean; home?: string; onStop: (s: Session) => void; onArchive: (s: Session) => void;
-}) {
-  const models = useModels();
+function Row({ s, c: { m, home, onStop, onArchive }, child }: { s: Session; c: Ctx; child?: boolean }) {
+  const models = useModels(m.url);
   const run = s.status === 'running';
   const [scope, animate] = useAnimate();
   const [open, setOpen] = useState(false);
@@ -95,10 +202,7 @@ function Row({ s, i, stagger, home, onStop, onArchive }: {
   const snap = (o: boolean) => { setOpen(o); animate(scope.current, { x: o ? -ACTIONS_W : 0 }, spring); };
 
   return (
-    <motion.div layout="position" layoutId={`row-${s.id}`} className="relative overflow-hidden"
-      initial={stagger ? { opacity: 0, y: 12 } : { opacity: 0, height: 0 }}
-      animate={{ opacity: 1, y: 0, height: 'auto', transition: { ...spring, delay: stagger ? i * 0.045 : 0 } }}
-      exit={{ opacity: 0, height: 0, x: -40 }}>
+    <div className="relative overflow-hidden">
       <div className="absolute inset-y-0 right-0 flex" style={{ width: ACTIONS_W }}>
         <button onClick={() => { snap(false); onStop(s); }} disabled={!run}
           className="flex flex-1 flex-col items-center justify-center gap-1 bg-ink text-xs font-medium text-ivory disabled:opacity-40">
@@ -108,18 +212,18 @@ function Row({ s, i, stagger, home, onStop, onArchive }: {
           <Icon.Archive />Archive
         </button>
       </div>
-      <motion.a ref={scope} href={`#/s/${s.id}`} draggable={false}
+      <motion.a ref={scope} href={`#/m/${m.id}/s/${s.id}`} draggable={false}
         drag="x" dragDirectionLock dragConstraints={{ left: -ACTIONS_W, right: 0 }} dragElastic={{ left: 0.15, right: 0 }} dragMomentum={false}
         onDragStart={() => { dragged.current = true; }}
         onDragEnd={(_, info) => { snap(info.offset.x < -50 || info.velocity.x < -300 ? true : info.offset.x > 30 ? false : open); setTimeout(() => (dragged.current = false)); }}
         onClick={(e) => { if (dragged.current || open) { e.preventDefault(); if (open) snap(false); } }}
         whileTap={{ scale: 0.985 }}
-        className="relative flex min-h-[64px] touch-pan-y items-center gap-3 bg-white p-3.5 text-ink select-none">
+        className={cn('relative flex touch-pan-y items-center gap-3 bg-white p-3.5 text-ink select-none', child ? 'min-h-14 py-2.5' : 'min-h-[64px]')}>
         <span className={`relative flex size-9 shrink-0 items-center justify-center rounded-[10px] ${run ? 'text-rust' : 'bg-paper text-muted'}`}>
           {run ? <RunningRing /> : <Icon.Chat />}
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <motion.span layoutId={`title-${s.id}`} className={`truncate text-[14.5px] ${run ? 'font-semibold' : 'font-medium'}`}>{s.title}</motion.span>
+          <motion.span layoutId={`title-${m.id}-${s.id}`} className={`truncate text-[14.5px] ${run ? 'font-semibold' : 'font-medium'}`}>{s.title}</motion.span>
           <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>
           {run && <span className="text-[12.5px] text-amber">Working…</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
@@ -129,7 +233,7 @@ function Row({ s, i, stagger, home, onStop, onArchive }: {
           <span className="text-xs text-muted tabular-nums">{ago(s.updated_at)}</span>
         </div>
       </motion.a>
-    </motion.div>
+    </div>
   );
 }
 

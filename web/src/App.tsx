@@ -4,6 +4,7 @@ import { Toaster } from 'sonner';
 import Home from './screens/Home';
 import NewSession from './screens/NewSession';
 import Chat from './screens/Chat';
+import Machines from './screens/Machines';
 import { spring } from './motion';
 
 // ponytail: hash routing for three screens; add a router when nested routes show up.
@@ -18,7 +19,9 @@ const useHash = () => {
   return h;
 };
 
-const depth = (h: string) => (h.startsWith('#/s/') || h === '#/new' ? 1 : 0);
+// #/m/<machine>/s/<id>, or legacy #/s/<id> on the default machine. ponytail: parent<->child hops both slide as a push.
+const CHAT = /^#\/(?:m\/([\w-]+)\/)?s\/([\w-]+)/;
+const depth = (h: string) => (CHAT.test(h) || h === '#/new' || h === '#/machines' ? 1 : 0);
 
 // Push slides in from the right over a parallaxed screen; pop reverses it.
 const screen = {
@@ -32,8 +35,8 @@ export default function App() {
   const prev = useRef(h);
   const dir = depth(h) - depth(prev.current) || (h === prev.current ? 0 : 1);
   useEffect(() => { prev.current = h; }, [h]);
-  const chat = h.match(/^#\/s\/([\w-]+)/);
-  const key = chat ? `s/${chat[1]}` : h === '#/new' ? 'new' : 'home';
+  const chat = h.match(CHAT);
+  const key = chat ? `m/${chat[1] ?? ''}/s/${chat[2]}` : h === '#/new' || h === '#/machines' ? h : 'home';
 
   return (
     <MotionConfig reducedMotion="user" transition={spring}>
@@ -42,7 +45,7 @@ export default function App() {
           <AnimatePresence initial={false} custom={dir}>
             <motion.div key={key} custom={dir} variants={screen} initial="enter" animate="center" exit="exit"
               className="absolute inset-0 bg-ivory shadow-[-12px_0_32px_rgba(20,20,19,.06)] will-change-transform">
-              {chat ? <Chat id={chat[1]} /> : h === '#/new' ? <NewSession /> : <Home />}
+              {chat ? <Chat mid={chat[1]} id={chat[2]} /> : h === '#/new' ? <NewSession /> : h === '#/machines' ? <Machines /> : <Home />}
             </motion.div>
           </AnimatePresence>
         </div>

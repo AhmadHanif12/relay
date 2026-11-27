@@ -5,7 +5,7 @@ import { buzz } from './motion';
 export type RelayEvent = { seq: number; type: string; data: any };
 
 type ChatState = {
-  sessionId: string | null;
+  sessionId: string | null; // `${base}|${id}`: identity is (machine, session)
   events: RelayEvent[];
   lastSeq: number;
   streaming: string[]; // live text deltas of the assistant message in flight (not persisted)
@@ -22,12 +22,12 @@ export const useChat = create<ChatState>(() => ({
 let ws: WebSocket | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let dropped = false;
+let wsUrl = '';
 
 function connect() {
   const { sessionId, lastSeq } = useChat.getState();
   if (!sessionId || (ws && ws.readyState <= WebSocket.OPEN)) return;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const sock = new WebSocket(`${proto}://${location.host}/ws/sessions/${sessionId}?after=${lastSeq}`);
+  const sock = new WebSocket(`${wsUrl}?after=${lastSeq}`);
   ws = sock;
   sock.onopen = () => {
     useChat.setState((s) => ({ connected: true, connects: s.connects + 1 }));
@@ -75,11 +75,14 @@ export const addPending = (text: string) => {
 
 // Owner count: during a screen transition the exiting chat unmounts after the entering one mounted.
 let owners = 0;
-export function openSession(id: string) {
+export function openSession(base: string, id: string) {
   owners++;
-  if (useChat.getState().sessionId === id) return connect();
+  const key = `${base}|${id}`;
+  if (useChat.getState().sessionId === key) return connect();
   teardown();
-  useChat.setState({ sessionId: id, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false });
+  const u = new URL(base || location.origin);
+  wsUrl = `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws/sessions/${id}`;
+  useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false });
   connect();
 }
 

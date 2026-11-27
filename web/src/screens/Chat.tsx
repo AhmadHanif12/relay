@@ -3,11 +3,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { api, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings } from '@/api';
+import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings } from '@/api';
 import { Options, PickerRow, SlashPicker, slashQuery } from '@/components/pickers';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { effortOptions } from '@/screens/NewSession';
+import { RunningRing } from '@/screens/Home';
+import { useMachine, type Machine } from '@/machines';
 import { useChat, openSession, closeSession, addPending, type RelayEvent } from '@/store';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
@@ -15,7 +17,9 @@ import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
 import * as Icon from '@/icons';
 
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean } };
-type Item = { k: 'user'; text: string } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport };
+type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
+type Item = { k: 'user'; text: string } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
+  | Child | { k: 'report'; title: string; text: string };
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -30,13 +34,25 @@ const settingsNote = (d: Settings, models: Model[]) => {
   ].filter(Boolean).join(' · ');
   return parts[0].toUpperCase() + parts.slice(1);
 };
+// The server's wrapper around a child's final message, delivered to the parent as a from=child prompt.
+const REPORT = /^\[Sub-session "(.*)" \([\w-]+\) [^\]]*\]\s*/;
 const LOCAL_OUT = /<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
 
 function toItems(events: RelayEvent[], models: Model[]): Item[] {
   const items: Item[] = [];
   const tools = new Map<string, Tool>();
+  const children = new Map<string, Child>();
   for (const { type, data } of events) {
-    if (type === 'relay_prompt') items.push({ k: 'user', text: data.text });
+    if (type === 'relay_prompt' && data.from === 'child') {
+      const m = data.text.match(REPORT);
+      items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
+    } else if (type === 'relay_prompt') items.push({ k: 'user', text: data.text });
+    else if (type === 'relay_child') {
+      // One card per child, kept where it first appeared; later events update it in place.
+      const c = children.get(data.id);
+      if (c) Object.assign(c, { title: data.title, status: data.status }, data.summary !== undefined && { summary: data.summary });
+      else { const n: Child = { k: 'child', ...data }; children.set(data.id, n); items.push(n); }
+    }
     else if (type === 'relay_partial_text') items.push({ k: 'text', text: data.text });
     else if (type === 'assistant' && !data.parent_tool_use_id) {
       for (const b of data.message.content) {
@@ -65,18 +81,31 @@ function toItems(events: RelayEvent[], models: Model[]): Item[] {
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
 const seen = new Set<string>();
 
-export default function Chat({ id }: { id: string }) {
-  const home = useHome();
-  const { data: session } = useQuery({ queryKey: ['session', id], queryFn: () => api.session(id) });
+export default function Chat({ mid, id }: { mid?: string; id: string }) {
+  const m = useMachine(mid);
+  if (!m) return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+      <p className="text-[14px] text-muted">This session is on a machine that isn't in your list.</p>
+      <a href="#/machines" className="font-medium text-rust">Manage machines</a>
+    </div>
+  );
+  return <ChatView m={m} id={id} />;
+}
+
+function ChatView({ m, id }: { m: Machine; id: string }) {
+  const base = m.url;
+  const home = useHome(base);
+  const { data: session } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id) });
+  const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
   const { events, streaming, pending, connected, connects, caughtUp, sessionId } = useChat();
-  const mine = sessionId === id;
-  const models = useModels();
+  const mine = sessionId === `${base}|${id}`;
+  const models = useModels(base);
   const items = useMemo(() => (mine ? toItems(events, models) : []), [events, mine, models]);
   const [settings, setSettings] = useState(false);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
 
-  useEffect(() => { openSession(id); return closeSession; }, [id]);
+  useEffect(() => { openSession(base, id); return closeSession; }, [base, id]);
 
   const scroller = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
@@ -106,27 +135,37 @@ export default function Chat({ id }: { id: string }) {
     <div className="relative flex h-full flex-col">
       <header className="z-10 flex items-center gap-1 border-b border-sand bg-ivory px-2 pt-3 pb-2" style={{ paddingTop: 'max(12px, env(safe-area-inset-top))' }}>
         <motion.a href="#/" aria-label="Back to sessions" {...press} className="flex size-11 shrink-0 items-center justify-center text-ink"><Icon.Back /></motion.a>
+        <div className="flex min-w-0 flex-1 flex-col">
+        <AnimatePresence initial={false}>
+          {session?.parent_id && (
+            <motion.a key="up" href={`#/m/${m.id}/s/${session.parent_id}`} {...press} initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }}
+              className="-mt-1 flex max-w-full items-center gap-1 self-start py-0.5 pr-2 text-[12px] font-medium text-rust">
+              <span aria-hidden>↑</span><span className="truncate">{parent?.title ?? 'Parent session'}</span>
+            </motion.a>
+          )}
+        </AnimatePresence>
         <motion.button {...press} onClick={() => { buzz(10); setSettings(true); }} disabled={!session} aria-label="Session settings"
-          className="flex min-w-0 flex-1 flex-col pr-2 text-left">
-          <motion.span layoutId={`title-${id}`} className="w-full truncate text-[15px] font-semibold">{session?.title ?? ' '}</motion.span>
+          className="flex min-w-0 flex-col pr-2 text-left">
+          <motion.span layoutId={`title-${m.id}-${id}`} className="w-full truncate text-[15px] font-semibold">{session?.title ?? ' '}</motion.span>
           <span className="flex w-full items-center gap-1.5 text-xs text-muted">
             <ConnDot connected={connected} connects={connects} />
             <span className="truncate">{session ? `${tilde(session.cwd, home)} · ${modelLabel(models, session.model)}${session.effort ? ` ${session.effort}` : ''} · ${modeLabel(session.permission_mode)}` : ''}</span>
             {session && <span className="shrink-0 rotate-90 scale-75"><Icon.Chevron /></span>}
           </span>
         </motion.button>
+        </div>
       </header>
 
       <div ref={scroller} onScroll={onScroll} className="no-scrollbar flex-1 overflow-y-auto overscroll-y-contain px-4 pt-4 pb-6">
         {!caughtUp && !items.length && <ChatSkeleton />}
         <div className="relative w-full" style={{ height: v.getTotalSize() }}>
           {v.getVirtualItems().map((row) => {
-            const key = `${id}:${row.index}`;
+            const key = `${base}|${id}:${row.index}`;
             const fresh = caughtUp && !seen.has(key);
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className="absolute inset-x-0 top-0 flex flex-col" style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} />
               </div>
             );
           })}
@@ -155,8 +194,8 @@ export default function Chat({ id }: { id: string }) {
         )}
       </AnimatePresence>
 
-      <Composer id={id} cwd={session?.cwd} running={running} />
-      {session && <SettingsSheet open={settings} onOpenChange={setSettings} session={session} />}
+      <Composer base={base} id={id} cwd={session?.cwd} running={running} />
+      {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} />}
     </div>
   );
 }
@@ -209,12 +248,14 @@ function Streaming({ chunks }: { chunks: string[] }) {
 }
 
 
-function ItemView({ it, fresh }: { it: Item; fresh: boolean }) {
+function ItemView({ it, fresh, mid }: { it: Item; fresh: boolean; mid: string }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
     return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-sand px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{it.text}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
+  if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
+  if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
@@ -222,8 +263,9 @@ function ItemView({ it, fresh }: { it: Item; fresh: boolean }) {
   return <motion.div {...enter}><ToolCard t={it} /></motion.div>;
 }
 
-const summary = (input: any): string =>
-  input?.command ?? input?.file_path ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description ?? input?.prompt ?? JSON.stringify(input ?? {});
+const TOOL_LABEL: Record<string, string> = { mcp__relay__start_session: 'Start sub-session', mcp__relay__message_session: 'Message sub-session' };
+const summary = (input: any): string => input?.title ??
+  input?.command ?? input?.file_path ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description ?? input?.prompt ?? input?.text ?? JSON.stringify(input ?? {});
 
 function ToolCard({ t }: { t: Tool }) {
   const [open, setOpen] = useState(false);
@@ -233,7 +275,7 @@ function ToolCard({ t }: { t: Tool }) {
     <div className="overflow-hidden rounded-[14px] border border-line bg-white">
       <motion.button whileTap={{ scale: 0.985 }} onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
         <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : <Icon.Terminal />}</span>
-        <span className="shrink-0 text-[13px] font-semibold">{t.name}</span>
+        <span className="shrink-0 text-[13px] font-semibold">{TOOL_LABEL[t.name] ?? t.name}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input)}</span>
         <AnimatePresence mode="popLayout" initial={false}>
           <motion.span key={state} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }}
@@ -258,11 +300,12 @@ function ToolCard({ t }: { t: Tool }) {
   );
 }
 
-function Composer({ id, cwd, running }: { id: string; cwd?: string; running: boolean }) {
+function Composer({ base, id, cwd, running }: { base: string; id: string; cwd?: string; running: boolean }) {
+  const api = relay(base);
   const [text, setText] = useState('');
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
-  const commands = useCommands(cwd);
+  const commands = useCommands(base, cwd);
   const q = slashQuery(text);
   const pick = (name: string) => { buzz(10); setText(`/${name} `); field.current?.focus(); };
   const toggleSlash = () => { setText(q !== null ? '' : '/'); field.current?.focus(); };
@@ -309,12 +352,13 @@ function Composer({ id, cwd, running }: { id: string; cwd?: string; running: boo
 type View = 'main' | 'model' | 'effort' | 'mode' | 'window';
 const TITLES: Record<View, string> = { main: 'Session settings', model: 'Model', effort: 'Effort', mode: 'Permissions', window: 'Auto-compact at' };
 
-function SettingsSheet({ open, onOpenChange, session }: { open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
+function SettingsSheet({ base, open, onOpenChange, session }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
   const qc = useQueryClient();
-  const models = useModels();
+  const api = relay(base);
+  const models = useModels(base);
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
-  const key = ['session', session.id];
+  const key = [base, 'session', session.id];
   // Optimistic: the sheet reflects the pick at once; a failed PATCH rolls back with a toast.
   const patch = useMutation({
     mutationFn: (b: Settings) => api.patch(session.id, b),
@@ -325,7 +369,7 @@ function SettingsSheet({ open, onOpenChange, session }: { open: boolean; onOpenC
     },
     onError: (e, _b, prev) => { qc.setQueryData(key, prev); toast.error(`Couldn't change setting: ${e.message}`); },
     onSuccess: (s) => qc.setQueryData(key, s),
-    onSettled: () => { qc.invalidateQueries({ queryKey: ['sessions'] }); qc.invalidateQueries({ queryKey: ['context', session.id] }); },
+    onSettled: () => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); qc.invalidateQueries({ queryKey: [base, 'context', session.id] }); },
   });
   const set = (b: Settings) => { buzz(10); patch.mutate(b); setView('main'); };
   const pickModel = (m: string) => {
@@ -347,7 +391,7 @@ function SettingsSheet({ open, onOpenChange, session }: { open: boolean; onOpenC
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
                 <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />
               </div>
-              <ContextCard id={session.id} open={open} />
+              <ContextCard base={base} id={session.id} open={open} />
             </div>
           ) : (
             <>
@@ -364,8 +408,8 @@ function SettingsSheet({ open, onOpenChange, session }: { open: boolean; onOpenC
   );
 }
 
-function ContextCard({ id, open }: { id: string; open: boolean }) {
-  const { data, error, isPending } = useQuery({ queryKey: ['context', id], queryFn: () => api.context(id), enabled: open, retry: false, staleTime: 0 });
+function ContextCard({ base, id, open }: { base: string; id: string; open: boolean }) {
+  const { data, error, isPending } = useQuery({ queryKey: [base, 'context', id], queryFn: () => relay(base).context(id), enabled: open, retry: false, staleTime: 0 });
   const notRunning = (error as { status?: number } | null)?.status === 409;
   return (
     <section className="flex flex-col gap-2">
@@ -376,5 +420,57 @@ function ContextCard({ id, open }: { id: string; open: boolean }) {
           : isPending && <div className="flex flex-col gap-2"><Skeleton className="h-4 w-1/3" /><Skeleton className="h-2.5 w-full rounded-full" /></div>}
       </div>
     </section>
+  );
+}
+
+/** Sub-session started from this chat: live status, latest summary, tap to open it. */
+function ChildCard({ c, mid }: { c: Child; mid: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="overflow-hidden rounded-[14px] border border-line bg-white">
+      <motion.a href={`#/m/${mid}/s/${c.id}`} whileTap={{ scale: 0.985 }} className="flex min-h-14 items-center gap-3 px-3 py-2.5 text-ink">
+        <span className={cn('relative flex size-9 shrink-0 items-center justify-center rounded-[10px]',
+          c.status === 'running' ? 'text-rust' : c.status === 'error' ? 'bg-[#F8E1DA] text-bad' : 'bg-[#E3EFE6] text-ok')}>
+          <AnimatePresence mode="popLayout" initial={false}>
+            <motion.span key={c.status} initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }} className="flex items-center justify-center">
+              {c.status === 'running' ? <RunningRing /> : c.status === 'error' ? <span className="text-[17px] font-bold">!</span> : <Icon.Check />}
+            </motion.span>
+          </AnimatePresence>
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[11.5px] font-medium tracking-wide text-muted uppercase">Sub-session</span>
+          <span className="truncate text-[14px] font-semibold">{c.title}</span>
+        </span>
+        <span className="text-[12px] font-medium text-muted">{c.status === 'running' ? 'Working…' : c.status === 'error' ? 'Error' : 'Done'}</span>
+        <span className="text-muted"><Icon.Chevron /></span>
+      </motion.a>
+      {c.summary && (
+        <button onClick={() => setOpen(!open)} aria-expanded={open}
+          className={cn('block w-full border-t border-sand px-3 py-2 text-left text-[13px] leading-[1.45] whitespace-pre-wrap text-body', !open && 'line-clamp-2')}>
+          {c.summary}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A child's report delivered to this session: the card already shows it, so it stays folded. */
+function ReportNote({ title, text }: { title: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex flex-col items-center gap-2">
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-h-8 items-center gap-1 px-2 text-[12.5px] text-muted">
+        Report from sub-session <span className="max-w-[45vw] truncate font-medium text-body">{title}</span>
+        <motion.span animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
+            className="w-full overflow-hidden">
+            <div className="rounded-[14px] bg-paper px-3.5 py-2.5"><Markdown text={text} /></div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }

@@ -17,3 +17,5 @@ export const File = () => <I d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002
 export const Stop = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>;
 export const Archive = () => <I d="M3 5h18v4H3zM5 9v10a1 1 0 001 1h12a1 1 0 001-1V9M10 13h4" size={18} />;
 export const Check = () => <I d="M5 12.5l4.5 4.5L19 7.5" size={18} w={2.25} />;
+export const Server = () => <I d="M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01" size={21} />;
+export const Copy = () => <I d="M9 9h10v10H9zM5 15V5h10" size={17} />;

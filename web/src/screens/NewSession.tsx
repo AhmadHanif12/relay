@@ -1,9 +1,10 @@
 import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { api, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
+import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
+import { useMachines, machineName } from '@/machines';
 import { cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring } from '@/motion';
 import * as Icon from '@/icons';
@@ -15,13 +16,19 @@ export const effortOptions = (efforts: string[]) =>
   [{ key: '', label: 'Model default', desc: 'Let the model pick' }, ...efforts.map((e) => ({ key: e, label: effortLabel(e), desc: EFFORT_DESC[e] }))];
 
 export default function NewSession() {
-  const home = useHome();
+  const machines = useMachines((s) => s.machines);
+  const [mid, setMid] = useState(machines[0].id);
+  const machine = machines.find((m) => m.id === mid) ?? machines[0];
+  const base = machine.url;
+  const api = relay(base);
+  const name = machineName(machine);
+  const home = useHome(base);
   const qc = useQueryClient();
-  const recentQ = useQuery({ queryKey: ['recent-folders'], queryFn: api.recentFolders });
+  const recentQ = useQuery({ queryKey: [base, 'recent-folders'], queryFn: api.recentFolders });
   const recent = recentQ.data ?? [];
   const [cwd, setCwd] = useState<string | null>(null);
-  const [sheet, setSheet] = useState<'folder' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
-  const models = useModels();
+  const [sheet, setSheet] = useState<'machine' | 'folder' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
+  const models = useModels(base);
   const [model, setModel] = useState('opus');
   const [mode, setMode] = useState('acceptEdits');
   const [effort, setEffort] = useState<string | null>(null);
@@ -32,7 +39,7 @@ export default function NewSession() {
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
-  const commands = useCommands(folder);
+  const commands = useCommands(base, folder);
   const skills = commands.filter((c) => !c.builtin);
   const q = slashQuery(prompt);
   // Replace any leading /command so chips swap rather than stack.
@@ -43,7 +50,7 @@ export default function NewSession() {
 
   const start = useMutation({
     mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt, effort, compact_window: win }),
-    onSuccess: (s) => { qc.invalidateQueries({ queryKey: ['sessions'] }); location.hash = `#/s/${s.id}`; },
+    onSuccess: (s) => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 
   return (
@@ -54,6 +61,11 @@ export default function NewSession() {
       </header>
 
       <main className="no-scrollbar flex flex-1 flex-col gap-5 overflow-y-auto px-5 pt-2 pb-32 [&>*]:shrink-0">
+        {machines.length > 1 && (
+          <div className="overflow-hidden rounded-2xl border border-line bg-white">
+            <PickerRow label="Machine" value={name} onClick={() => setSheet('machine')} />
+          </div>
+        )}
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Project folder</h2>
           <motion.div layout className="overflow-hidden rounded-2xl border border-line bg-white">
@@ -73,7 +85,7 @@ export default function NewSession() {
               ))}
             </AnimatePresence>
             <motion.button {...press} onClick={() => setSheet('folder')} className="flex min-h-12 w-full items-center gap-3 px-3.5 py-2 text-left font-medium text-rust">
-              <Icon.Plus size={18} />Browse folders on Alienware
+              <Icon.Plus size={18} />Browse folders on {name}
             </motion.button>
           </motion.div>
         </section>
@@ -122,12 +134,16 @@ export default function NewSession() {
         <Button size="lg" className="w-full" disabled={!folder || !prompt.trim() || start.isPending} onClick={() => start.mutate()}>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span key={start.isPending ? 'p' : 'i'} initial={{ y: 14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -14, opacity: 0 }} className="flex items-center gap-2">
-              {start.isPending ? 'Starting…' : <>Start on Alienware<Icon.Arrow /></>}
+              {start.isPending ? 'Starting…' : <>Start on {name}<Icon.Arrow /></>}
             </motion.span>
           </AnimatePresence>
         </Button>
       </div>
 
+      <Sheet open={sheet === 'machine'} onOpenChange={close} title="Machine">
+        <Options options={machines.map((m) => ({ key: m.id, label: machineName(m), desc: new URL(m.url).host }))} value={machine.id}
+          onPick={(k) => { if (k !== mid) { setMid(k); setCwd(null); } setSheet(null); }} />
+      </Sheet>
       <Sheet open={sheet === 'model'} onOpenChange={close} title="Model">
         <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={model}
           onPick={(k) => { setModel(k); if (effort && !models.find((m) => m.value === k)?.efforts.includes(effort)) setEffort(null); setSheet(null); }} />
@@ -146,7 +162,7 @@ export default function NewSession() {
       </Sheet>
       {/* handleOnly: the list's own pull-to-refresh owns downward drags; the handle dismisses. */}
       <Sheet open={sheet === 'folder'} onOpenChange={close} title="Choose folder" tall handleOnly>
-        <Browser start={folder ?? undefined} onPick={(p) => { setCwd(p); setSheet(null); }} />
+        <Browser base={base} start={folder ?? undefined} onPick={(p) => { setCwd(p); setSheet(null); }} />
       </Sheet>
     </div>
   );
@@ -159,12 +175,12 @@ const FolderSkeleton = () => (
   </div>
 );
 
-function Browser({ start, onPick }: { start?: string; onPick: (p: string) => void }) {
-  const home = useHome();
+function Browser({ base, start, onPick }: { base: string; start?: string; onPick: (p: string) => void }) {
+  const home = useHome(base);
   const [path, setPath] = useState(start);
   const [hidden, setHidden] = useState(false);
   const [dir, setDir] = useState(1);
-  const { data, isError, isPending, refetch } = useQuery({ queryKey: ['fs', path ?? ''], queryFn: () => api.fs(path) });
+  const { data, isError, isPending, refetch } = useQuery({ queryKey: [base, 'fs', path ?? ''], queryFn: () => relay(base).fs(path) });
   const dirs = (data?.dirs ?? []).filter((d) => hidden || !d.startsWith('.'));
   const go = (p: string, d: number) => { setDir(d); setPath(p); };
 

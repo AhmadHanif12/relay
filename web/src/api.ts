@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 export type Session = {
   id: string; cwd: string; title: string; model: string; permission_mode: string;
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
-  effort: string | null; compact_window: string | null;
+  effort: string | null; compact_window: string | null; parent_id: string | null;
 };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
@@ -20,40 +20,44 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
   return j as T;
 }
 
-export const api = {
-  sessions: () => req<Session[]>('/api/sessions'),
-  session: (id: string) => req<Session>(`/api/sessions/${id}`),
-  fs: (path?: string) => req<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
-  recentFolders: () => req<string[]>('/api/recent-folders'),
-  create: (b: { cwd: string; model: string; permission_mode: string; prompt: string } & Settings) => req<Session>('/api/sessions', b),
-  patch: (id: string, b: Settings) => req<Session>(`/api/sessions/${id}`, b, 'PATCH'),
-  context: (id: string) => req<Context>(`/api/sessions/${id}/context`),
-  commands: (cwd: string) => req<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
-  models: () => req<Model[]>('/api/models'),
-  prompt: (id: string, text: string) => req(`/api/sessions/${id}/prompt`, { text }),
-  interrupt: (id: string) => req(`/api/sessions/${id}/interrupt`, {}),
-  archive: (id: string) => req(`/api/sessions/${id}/archive`, {}),
+/** API client for one machine; base is its origin ("" or location.origin = same origin). */
+export const relay = (base: string) => {
+  const r = <T>(path: string, body?: unknown, method?: string) => req<T>(base + path, body, method);
+  return {
+    sessions: () => r<Session[]>('/api/sessions'),
+    session: (id: string) => r<Session>(`/api/sessions/${id}`),
+    fs: (path?: string) => r<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+    recentFolders: () => r<string[]>('/api/recent-folders'),
+    create: (b: { cwd: string; model: string; permission_mode: string; prompt: string } & Settings) => r<Session>('/api/sessions', b),
+    patch: (id: string, b: Settings) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
+    context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
+    commands: (cwd: string) => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
+    models: () => r<Model[]>('/api/models'),
+    prompt: (id: string, text: string) => r(`/api/sessions/${id}/prompt`, { text }),
+    interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
+    archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
+  };
 };
+export type Api = ReturnType<typeof relay>;
 
 /** $HOME, for showing paths as ~/… */
-export const useHome = () => useQuery({ queryKey: ['fs', ''], queryFn: () => api.fs(), staleTime: Infinity }).data?.path;
+export const useHome = (base: string) => useQuery({ queryKey: [base, 'fs', ''], queryFn: () => relay(base).fs(), staleTime: Infinity }).data?.path;
 
 const FALLBACK_MODELS: Model[] = [
   { value: 'opus', displayName: 'Opus', description: 'Most capable, for hard multi-step work', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'sonnet', displayName: 'Sonnet', description: 'Fast and strong for everyday coding', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'haiku', displayName: 'Haiku', description: 'Quickest, for small tasks', efforts: [] },
 ];
-const modelsQ = { queryKey: ['models'], queryFn: api.models, staleTime: Infinity };
-export const useModels = () => {
-  const { data } = useQuery(modelsQ);
+export const useModels = (base: string) => {
+  const { data } = useQuery({ queryKey: [base, 'models'], queryFn: () => relay(base).models(), staleTime: Infinity });
   return data?.length ? data : FALLBACK_MODELS; // ponytail: fallback doubles as the loading placeholder
 };
 export const modelLabel = (models: Model[], k: string) => {
   const n = models.find((m) => m.value === k)?.displayName ?? k;
   return n.replace(/ \(.*\)$/, ''); // "Default (recommended)" -> "Default"
 };
-export const useCommands = (cwd?: string | null) =>
-  useQuery({ queryKey: ['commands', cwd], queryFn: () => api.commands(cwd!), enabled: !!cwd, staleTime: 5 * 60_000 }).data ?? [];
+export const useCommands = (base: string, cwd?: string | null) =>
+  useQuery({ queryKey: [base, 'commands', cwd], queryFn: () => relay(base).commands(cwd!), enabled: !!cwd, staleTime: 5 * 60_000 }).data ?? [];
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const effortLabel = (e: string | null) => (e ? e[0].toUpperCase() + e.slice(1) : 'Model default');
