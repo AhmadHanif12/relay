@@ -73,9 +73,14 @@ fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClic
         .clickable(interactionSource = src, indication = null, enabled = enabled, role = role, onClick = onClick)
 }
 
-/** White rounded card with hairline border, as in the mock. */
+/** Surface rounded card with hairline border, as in the mock. */
 fun Modifier.card(radius: Dp = 16.dp) =
-    clip(RoundedCornerShape(radius)).background(Color.White).border(1.dp, Relay.Line, RoundedCornerShape(radius))
+    clip(RoundedCornerShape(radius)).background(Relay.Surface).border(1.dp, Relay.Line, RoundedCornerShape(radius))
+
+/** Code/terminal block: dark in both themes; in dark it sits below the page tone, so it gets a hairline. */
+fun Modifier.codeBox(radius: Dp) = RoundedCornerShape(radius).let { sh ->
+    clip(sh).background(Relay.Code).then(if (Relay.dark) Modifier.border(1.dp, Relay.Line, sh) else Modifier)
+}
 
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) =
@@ -89,7 +94,7 @@ fun Skeleton(modifier: Modifier, radius: Dp = 8.dp) {
     Box(modifier.clip(RoundedCornerShape(radius)).drawBehind {
         drawRect(Relay.Sand)
         drawRect(Brush.linearGradient(
-            listOf(Color.Transparent, Color.White.copy(alpha = 0.55f), Color.Transparent),
+            listOf(Color.Transparent, (if (Relay.dark) Color.White.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.55f)), Color.Transparent),
             start = Offset(size.width * x - size.width, 0f), end = Offset(size.width * x, size.height)))
     })
 }
@@ -180,7 +185,7 @@ fun PickerRow(label: String, value: String, hint: String?, onClick: () -> Unit) 
 @Composable
 fun Radio(on: Boolean) {
     val s by animateFloatAsState(if (on) 1f else 0f, Motion.bouncy(), label = "radio")
-    Box(Modifier.size(22.dp).border(1.5.dp, Color(0xFFC9C6BB), CircleShape)) {
+    Box(Modifier.size(22.dp).border(1.5.dp, Relay.Faint, CircleShape)) {
         Box(Modifier.matchParentSize().graphicsLayer { scaleX = s; scaleY = s; alpha = s.coerceIn(0f, 1f) }
             .border(7.dp, Relay.Rust, CircleShape))
     }
@@ -206,7 +211,7 @@ fun OptionSheet(title: String, options: List<Option>, value: String, onDismiss: 
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
         Text(title, style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {

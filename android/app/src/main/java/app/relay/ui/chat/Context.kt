@@ -41,8 +41,8 @@ import app.relay.ui.theme.Serif
 import app.relay.ui.theme.Type
 
 /** Warm ramp for "used" categories, in order; buffer and free have fixed colors. */
-private val USED = listOf(Relay.Rust, Relay.Clay, Color(0xFFE8A587), Relay.Amber, Color(0xFFC98A5A), Color(0xFF7A6A5C), Color(0xFFD9B99B))
-private val BUFFER = Color(0xFFC9C6BB)
+private val USED get() = listOf(Relay.Rust, Relay.Clay, Color(0xFFE8A587), Relay.Amber, Color(0xFFC98A5A), Color(0xFF7A6A5C), Color(0xFFD9B99B))
+private val BUFFER get() = Relay.Faint
 
 private fun colorsFor(cats: List<ContextCategory>): Map<ContextCategory, Color> {
     var i = 0

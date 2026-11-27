@@ -264,7 +264,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                     textStyle = Type.body.copy(fontSize = 15.sp, lineHeight = 21.75.sp),
                     cursorBrush = SolidColor(Relay.Clay), minLines = 4,
                     modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
-                        .clip(shape).background(Color.White).border(if (focused) 1.5.dp else 1.dp, border, shape)
+                        .clip(shape).background(Relay.Surface).border(if (focused) 1.5.dp else 1.dp, border, shape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     decorationBox = { inner ->
                         Box {
@@ -330,7 +330,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
 /** Rounded mono pill; skill chips in the new-session screen. */
 @Composable
 private fun Chip(text: String, mono: Boolean = true, onClick: () -> Unit) {
-    Text(text, Modifier.clip(CircleShape).background(Color.White).border(1.dp, Relay.Line, CircleShape).pressable(onClick = onClick)
+    Text(text, Modifier.clip(CircleShape).background(Relay.Surface).border(1.dp, Relay.Line, CircleShape).pressable(onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 7.dp),
         style = if (mono) Type.code.copy(fontSize = 12.5.sp, color = Relay.Ink) else Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust),
         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -410,7 +410,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
     // On a failed open we still let the user climb out.
     val up = dir?.parent ?: path?.takeIf { failed && it != home }?.substringBeforeLast('/')?.ifEmpty { "/" }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.88f)) {
             Text("Choose folder", style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp))
@@ -418,7 +418,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
             Row(Modifier.padding(start = 20.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val upAlpha by animateFloatAsState(if (up != null) 1f else 0.4f, Motion.snappy(), label = "up")
-                Row(Modifier.height(44.dp).graphicsLayer { alpha = upAlpha }.clip(RoundedCornerShape(12.dp)).background(Color.White)
+                Row(Modifier.height(44.dp).graphicsLayer { alpha = upAlpha }.clip(RoundedCornerShape(12.dp)).background(Relay.Surface)
                     .border(1.dp, Relay.Line, RoundedCornerShape(12.dp))
                     .pressable(enabled = up != null) { up?.let { go(it, fwd = false) } }.padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -430,7 +430,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
                 Row(Modifier.height(44.dp).clip(RoundedCornerShape(12.dp)).pressable(role = Role.Checkbox) { hidden = !hidden },
                     verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = hidden, onCheckedChange = { hidden = it },
-                        colors = CheckboxDefaults.colors(checkedColor = Relay.Rust, uncheckedColor = Color(0xFFC9C6BB)))
+                        colors = CheckboxDefaults.colors(checkedColor = Relay.Rust, uncheckedColor = Relay.Faint))
                     Text("Hidden", style = Type.body.copy(fontSize = 13.sp, color = Relay.Body), modifier = Modifier.padding(end = 8.dp))
                 }
             }

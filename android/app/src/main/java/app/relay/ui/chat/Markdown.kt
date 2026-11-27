@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.style.TextOverflow
 import app.relay.data.isTableStart
 import app.relay.data.tableCells
+import app.relay.ui.codeBox
 import app.relay.ui.theme.Inter
 import app.relay.ui.theme.Mono
 import app.relay.ui.theme.Relay
@@ -169,22 +170,22 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
             if (i > 0) Spacer(Modifier.height(if (b.k == K.LI && blocks[i - 1].k == K.LI) 4.dp else 10.dp))
             val f = fade?.takeIf { it.from < b.at + b.text.length }
             when (b.k) {
-                K.P -> Text(remember(b, f) { inline(b.text, b.at, f) }, style = Type.prose)
-                K.H -> Text(remember(b, f) { inline(b.text, b.at, f) }, style = headingStyle(b.n))
+                K.P -> Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = Type.prose)
+                K.H -> Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = headingStyle(b.n))
                 K.LI -> Row(Modifier.padding(start = 16.dp * b.n)) {
                     val num = b.marker[0].isDigit()
                     Text(if (num) b.marker else "•", Modifier.width(if (num) 26.dp else 16.dp), style = Type.prose.copy(color = Relay.Muted))
-                    Text(remember(b, f) { inline(b.text, b.at, f) }, style = Type.prose)
+                    Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = Type.prose)
                 }
                 K.TABLE -> {
                     val (header, rows) = remember(b) { b.text.lines().let { l -> tableCells(l[0]) to l.drop(2).map(::tableCells) } }
                     GfmTable(header, rows)
                 }
                 K.CODE -> Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Code)
+                    Modifier.fillMaxWidth().codeBox(10.dp)
                         .horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Text(remember(b, f) { plain(b.text, b.at, f, Relay.Line) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.Line), softWrap = false)
+                    Text(remember(b, f) { plain(b.text, b.at, f, Relay.CodeText) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.CodeText), softWrap = false)
                 }
             }
         }
@@ -201,7 +202,7 @@ private val NUMERIC = Regex("^[~<>\\s]*[\\d.,]+\\s*[kKmM%]?$")
 fun GfmTable(header: List<String>, rows: List<List<String>>, modifier: Modifier = Modifier) {
     val cols = maxOf(header.size, rows.maxOfOrNull { it.size } ?: 0)
     val shape = RoundedCornerShape(10.dp)
-    Row(modifier.clip(shape).border(1.dp, Relay.Line, shape).background(Color.White).horizontalScroll(rememberScrollState())) {
+    Row(modifier.clip(shape).border(1.dp, Relay.Line, shape).background(Relay.Surface).horizontalScroll(rememberScrollState())) {
         for (c in 0 until cols) {
             val body = rows.map { it.getOrElse(c) { "" } }
             val numeric = body.isNotEmpty() && body.all { it.isEmpty() || NUMERIC.matches(it) }
@@ -215,7 +216,7 @@ fun GfmTable(header: List<String>, rows: List<List<String>>, modifier: Modifier 
                         contentAlignment = if (numeric) Alignment.CenterEnd else Alignment.CenterStart,
                     ) {
                         Text(
-                            remember(cell) { inline(cell, 0, null) }, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+                            remember(cell, Relay.dark) { inline(cell, 0, null) }, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
                             style = when {
                                 r == 0 -> Type.small.copy(fontFamily = Inter, fontWeight = FontWeight.SemiBold, color = Relay.Ink)
                                 numeric -> Type.code.copy(fontSize = 12.sp, color = Relay.Body)

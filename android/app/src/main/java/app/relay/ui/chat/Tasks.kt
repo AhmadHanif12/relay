@@ -40,6 +40,7 @@ import app.relay.ui.Glyph
 import app.relay.ui.Skeleton
 import app.relay.ui.Spark
 import app.relay.ui.card
+import app.relay.ui.codeBox
 import app.relay.ui.pressable
 import app.relay.ui.rememberHaptics
 import app.relay.ui.theme.Inter
@@ -65,7 +66,7 @@ fun BackgroundChip(tasks: List<BgTask>, onClick: () -> Unit) {
     ) {
         if (running > 0) { PulseDot(); Spacer(Modifier.width(6.dp)) }
         AnimatedContent(if (running > 0) "$running running" else if (tasks.size == 1) "1 task" else "${tasks.size} tasks", label = "chip") { t ->
-            Text(t, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = if (running > 0) Relay.Rust else Relay.Muted, maxLines = 1)
+            Text(t, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = if (running > 0) Relay.RustText else Relay.Muted, maxLines = 1)
         }
     }
 }
@@ -99,7 +100,7 @@ fun TasksSheet(api: RelayApi, sessionId: String, tasks: List<BgTask>, initial: S
         }
     }
     BackHandler(open != null) { open = null }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
         val task = tasks.find { it.id == open }
         AnimatedContent(task?.id, label = "tasks", transitionSpec = {
@@ -156,7 +157,7 @@ fun TaskPill(t: BgTask) {
         (scaleIn(Motion.bouncy(), 0.6f) + fadeIn(Motion.snappy())) togetherWith (scaleOut(Motion.snappy(), 0.6f) + fadeOut(Motion.snappy())) using SizeTransform(clip = false)
     }) { s ->
         val (bg, fg) = when (s) {
-            "running", "pending", "paused" -> Relay.RustTint to Relay.Rust
+            "running", "pending", "paused" -> Relay.RustTint to Relay.RustText
             "completed" -> Relay.OkTint to Relay.Ok
             else -> Relay.BadTint to Relay.Bad
         }
@@ -235,8 +236,8 @@ private fun ShellOutput(o: TaskOutput) {
     Column(Modifier.fillMaxSize()) {
         if (o.truncated) Text("Showing last 200KB", Modifier.padding(bottom = 6.dp), style = Type.small)
         Text(o.text.ifEmpty { "(no output)" },
-            Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(Relay.Code).verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
-            style = Type.code.copy(color = Relay.Line))
+            Modifier.fillMaxSize().codeBox(12.dp).verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
+            style = Type.code.copy(color = Relay.CodeText))
     }
 }
 
@@ -285,7 +286,7 @@ private fun Entry(e: TaskEntry) {
             Column(Modifier.fillMaxWidth().animateContentSize(Motion.snappy())) {
                 Text((if (open) "▾ " else "▸ ") + "Result · " + e.text.lines().size.let { if (it == 1) "1 line" else "$it lines" }, Modifier.pressable { open = !open }.padding(vertical = 2.dp), style = Type.small)
                 if (open) Text(e.text.take(20_000), Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(max = 300.dp).clip(RoundedCornerShape(10.dp))
-                    .background(Relay.Code).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp), style = Type.code.copy(color = Relay.Line))
+                    .background(Relay.Code).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp), style = Type.code.copy(color = Relay.CodeText))
             }
         }
     }

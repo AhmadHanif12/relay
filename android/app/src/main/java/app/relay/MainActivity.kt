@@ -10,6 +10,9 @@ import app.relay.notify.Notices
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
+import androidx.compose.runtime.DisposableEffect
+import app.relay.ui.theme.Appearance
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -50,6 +53,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Machines.init(applicationContext)
+        Appearance.init(applicationContext)
         Notices.channels(this)
         if (savedInstanceState == null) openFrom(intent)
         val prefs = getSharedPreferences("relay", MODE_PRIVATE)
@@ -59,6 +63,12 @@ class MainActivity : ComponentActivity() {
         } else Notices.sync(this)
         setContent {
             RelayTheme {
+                val dark = Relay.dark
+                DisposableEffect(dark) {
+                    val bar = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark }
+                    enableEdgeToEdge(bar, bar)
+                    onDispose {}
+                }
                 val nav = rememberNavController()
                 val open by Notices.open.collectAsState()
                 LaunchedEffect(open) {

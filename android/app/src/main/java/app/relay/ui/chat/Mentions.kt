@@ -49,7 +49,7 @@ fun insertMention(tf: TextFieldValue, at: Int, query: String, title: String): Te
 /** Prompt text with `@[Title](session:id)` tokens drawn as clay chips that open the session. */
 fun mentionText(text: String, onOpen: (String) -> Unit): AnnotatedString = buildAnnotatedString {
     var last = 0
-    val chip = TextLinkStyles(SpanStyle(color = Relay.Rust, background = Relay.RustTint, fontWeight = FontWeight.Medium))
+    val chip = TextLinkStyles(SpanStyle(color = Relay.RustText, background = Relay.RustTint, fontWeight = FontWeight.Medium))
     for (m in MENTION.findAll(text)) {
         append(text.substring(last, m.range.first))
         val id = m.groupValues[2]

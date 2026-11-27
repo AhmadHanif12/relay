@@ -80,7 +80,7 @@ fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, mod
         when (p) {
             0 -> {
                 val shape = RoundedCornerShape(14.dp)
-                Column(Modifier.fillMaxWidth().clip(shape).background(Color.White).border(1.dp, Relay.Amber.copy(alpha = 0.35f), shape)
+                Column(Modifier.fillMaxWidth().clip(shape).background(Relay.Surface).border(1.dp, Relay.Amber.copy(alpha = 0.35f), shape)
                     .padding(12.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (a.tool) {
                         "AskUserQuestion" -> QuestionBody(a, onAnswer)
@@ -267,7 +267,7 @@ private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) ->
 
 @Composable
 private fun Choice(text: String, on: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (on) Relay.Ink else Color.White, Motion.soft(), label = "choice")
+    val bg by animateColorAsState(if (on) Relay.Ink else Relay.Surface, Motion.soft(), label = "choice")
     Text(text, Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
         .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
         style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body), maxLines = 1)
@@ -326,7 +326,7 @@ private fun Btn(text: String, primary: Boolean = false, danger: Boolean = false,
         .then(if (primary || danger) Modifier else Modifier.border(1.dp, Relay.Line, shape))
         .combinedClickable(interactionSource = src, indication = null, enabled = enabled, onLongClick = onLong, onClick = onClick)
         .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = if (primary || danger) Color.White else Relay.Ink, fontFamily = Inter, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
+        Text(text, color = if (primary) Color.White else if (danger) Relay.Ivory else Relay.Ink, fontFamily = Inter, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -337,7 +337,7 @@ private fun Field(value: String, hint: String, autofocus: Boolean = false, onCha
     if (autofocus) LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val shape = RoundedCornerShape(12.dp)
     val style = Type.body.copy(fontSize = 14.sp)
-    BasicTextField(value, onChange, Modifier.fillMaxWidth().focusRequester(focus).clip(shape).background(Color.White)
+    BasicTextField(value, onChange, Modifier.fillMaxWidth().focusRequester(focus).clip(shape).background(Relay.Surface)
         .border(1.dp, Relay.Clay, shape).padding(horizontal = 12.dp, vertical = 10.dp),
         textStyle = style, cursorBrush = SolidColor(Relay.Clay), maxLines = 5,
         decorationBox = { inner -> Box { if (value.isEmpty()) Text(hint, style = style.copy(color = Relay.Muted)); inner() } })

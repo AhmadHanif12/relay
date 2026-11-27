@@ -376,7 +376,7 @@ private fun SettingsSheet(
         }
     }
     val info = models.find { it.value == s.model }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -564,7 +564,7 @@ private fun UserBubble(text: String, onOpen: (String) -> Unit, modifier: Modifie
     val shown = remember(text) { mentionText(text) { open(it) } }
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Box(Modifier.fillMaxWidth(0.82f), contentAlignment = Alignment.CenterEnd) {
-            Text(shown, Modifier.clip(BubbleShape).background(Relay.Sand).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
+            Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
         }
     }
 }
@@ -674,7 +674,7 @@ private fun ToolCard(t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, 
                         r.text.ifEmpty { "(no output)" }.take(20_000),
                         Modifier.fillMaxWidth().heightIn(max = 380.dp).background(Relay.Code)
                             .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
-                        style = Type.code.copy(color = Relay.Line),
+                        style = Type.code.copy(color = Relay.CodeText),
                     )
                 }
             }
@@ -693,7 +693,7 @@ private fun StatusPill(status: Int) {
         label = "pill",
     ) { s ->
         val (bg, fg, label) = when (s) {
-            0 -> Triple(Relay.RustTint, Relay.Rust, "running")
+            0 -> Triple(Relay.RustTint, Relay.RustText, "running")
             2 -> Triple(Relay.BadTint, Relay.Bad, "error")
             3 -> Triple(Relay.BadTint, Relay.Bad, "stopped")
             else -> Triple(Relay.OkTint, Relay.Ok, "done")
@@ -789,7 +789,7 @@ private fun Composer(
             }
         }
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White)
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Relay.Surface)
                 .border(1.dp, border, RoundedCornerShape(22.dp)).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -837,7 +837,7 @@ private fun Composer(
                         }
                     }.size(40.dp).clip(CircleShape).background(Relay.Ink).semantics { contentDescription = "Stop Claude" },
                     contentAlignment = Alignment.Center,
-                ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Color.White)) }
+                ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Relay.Ivory)) }
             }
             Box(
                 Modifier.pressable(enabled = !empty) { send() }

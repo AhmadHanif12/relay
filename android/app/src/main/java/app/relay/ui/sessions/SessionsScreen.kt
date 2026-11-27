@@ -236,7 +236,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                                 scaleX = 0.6f + 0.4f * f.coerceAtMost(1f); scaleY = scaleX
                                 rotationZ = f * 270f + spin.value
                             }
-                            .size(40.dp).shadow(6.dp, CircleShape).background(Color.White, CircleShape),
+                            .size(40.dp).shadow(6.dp, CircleShape).background(Relay.Surface, CircleShape).border(1.dp, Relay.Line, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) { Spark(20.dp) }
                 },
@@ -373,7 +373,7 @@ private fun FilterChips(machines: List<Machine>, selected: String?, onSelect: (S
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         (listOf<Machine?>(null) + machines).forEach { m ->
             val on = selected == m?.id
-            val bg by animateColorAsState(if (on) Relay.Ink else Color.White, Motion.soft(), label = "chip")
+            val bg by animateColorAsState(if (on) Relay.Ink else Relay.Surface, Motion.soft(), label = "chip")
             Text(m?.name ?: "All", Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
                 .pressable { haptic(HapticFeedbackType.TextHandleMove); onSelect(m?.id) }.padding(horizontal = 14.dp, vertical = 7.dp),
                 style = Type.small.copy(fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body), maxLines = 1)
@@ -552,7 +552,7 @@ private fun SessionRow(
                     onDragStopped = { v -> snap(when { v < -1000f -> true; v > 1000f -> false; else -> x < -wPx * 0.35f }, v) },
                 )
                 .pressable { if (open) snap(false) else onOpen() }
-                .background(Color.White)
+                .background(Relay.Surface)
                 .treeLine(depth)
                 .heightIn(min = 64.dp)
                 .padding(start = 14.dp + INDENT * depth, top = 14.dp, end = 14.dp, bottom = 14.dp),
@@ -618,7 +618,7 @@ private fun Modifier.cardSlice(first: Boolean, last: Boolean): Modifier {
         topStart = if (first) r else 0.dp, topEnd = if (first) r else 0.dp,
         bottomStart = if (last) r else 0.dp, bottomEnd = if (last) r else 0.dp,
     )
-    return clip(shape).background(Color.White).drawWithContent {
+    return clip(shape).background(Relay.Surface).drawWithContent {
         drawContent()
         val sw = 1.dp.toPx()
         val ext = 24.dp.toPx() // push the unwanted top/bottom edges out of the clip
@@ -656,7 +656,7 @@ private fun SkeletonCard(rows: Int, modifier: Modifier) {
 private fun ErrorBanner(name: String, message: String, modifier: Modifier) {
     val shape = RoundedCornerShape(16.dp)
     Column(
-        modifier.fillMaxWidth().clip(shape).background(Color.White).border(1.dp, Color(0xFFF0C9B4), shape).padding(16.dp),
+        modifier.fillMaxWidth().clip(shape).background(Relay.Surface).border(1.dp, Relay.RustLine, shape).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text("Can't reach $name.", style = Type.body.copy(fontSize = 13.sp, color = Relay.Bad, fontWeight = FontWeight.Medium))

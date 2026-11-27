@@ -1,6 +1,8 @@
 package app.relay.ui.machines
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
@@ -148,6 +150,7 @@ fun MachinesScreen(onBack: () -> Unit) {
                 }
             }
 
+            AppearanceSettings()
             NotificationSettings()
 
             SectionLabel("Add a machine", Modifier.padding(top = 16.dp))
@@ -160,13 +163,13 @@ fun MachinesScreen(onBack: () -> Unit) {
             SectionLabel("Set up a new machine", Modifier.padding(top = 16.dp))
             Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Run this on the machine (needs gh and tailscale), then add it above.", style = Type.small)
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Code).padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                Row(Modifier.fillMaxWidth().codeBox(10.dp).padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(INSTALL, Modifier.weight(1f).padding(vertical = 6.dp), style = Type.code.copy(color = Relay.Line))
+                    Text(INSTALL, Modifier.weight(1f).padding(vertical = 6.dp), style = Type.code.copy(color = Relay.CodeText))
                     Box(Modifier.size(40.dp).clip(CircleShape).pressable {
                         clipboard.setText(AnnotatedString(INSTALL)); haptic(HapticFeedbackType.TextHandleMove)
                         copied = true; scope.launch { delay(1500); copied = false }
-                    }, contentAlignment = Alignment.Center) { Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else Relay.Line, 18.dp) }
+                    }, contentAlignment = Alignment.Center) { Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else Relay.CodeText, 18.dp) }
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -187,7 +190,7 @@ private fun EditSheet(m: Machine, canRemove: Boolean, onDismiss: () -> Unit) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     fun save() { if (name.isNotBlank()) Machines.rename(m.id, name.trim()); scope.hideThen(state, onDismiss) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).navigationBarsPadding().imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(m.name, style = Type.sheetTitle, color = Relay.Ink)
@@ -212,11 +215,27 @@ private fun Field(value: TextFieldValue, onChange: (TextFieldValue) -> Unit, pla
         textStyle = Type.body.copy(fontSize = 15.sp), cursorBrush = SolidColor(Relay.Clay),
         keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { onDone() }),
-        modifier = modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.clip(shape).background(Color.White)
+        modifier = modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.clip(shape).background(Relay.Surface)
             .border(if (focused) 1.5.dp else 1.dp, border, shape).padding(horizontal = 14.dp, vertical = 14.dp),
         decorationBox = { inner ->
             Box { if (value.text.isEmpty()) Text(placeholder, style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f))); inner() }
         })
+}
+
+/** System / Light / Dark segmented control. */
+@Composable
+private fun AppearanceSettings() {
+    SectionLabel("Appearance", Modifier.padding(top = 16.dp))
+    Row(Modifier.fillMaxWidth().card(14.dp).padding(4.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Appearance.options.forEach { o ->
+            val on = Appearance.mode == o
+            val bg by animateColorAsState(if (on) Relay.Ink else Color.Transparent, Motion.soft(), label = "seg")
+            Box(Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(10.dp)).background(bg)
+                .selectable(on, role = Role.RadioButton) { Appearance.set(o) }, contentAlignment = Alignment.Center) {
+                Text(o, style = Type.small.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body))
+            }
+        }
+    }
 }
 
 @Composable
