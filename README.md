@@ -23,3 +23,14 @@ and `tailscale serve --bg 8787`.
 Dev: `npm run dev -w web` (Vite on :5173, proxies to :8787 and adds the owner header).
 
 Data: `~/.local/share/relay/relay.db` (`sessions`, append-only `events`).
+
+## Android app
+
+Native Kotlin + Jetpack Compose client in `android/` (same API).
+
+```bash
+cd android && ./gradlew :app:assembleRelease   # needs JDK 17+, ANDROID_HOME=~/Android/Sdk
+```
+
+The server serves the latest release build at https://alienware.tail26f3eb.ts.net/relay.apk,
+so the phone (on the tailnet) can download and sideload it directly.
