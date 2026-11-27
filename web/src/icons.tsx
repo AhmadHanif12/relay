@@ -1,0 +1,17 @@
+// Stroke icons from the approved mock.
+const I = ({ d, size = 20, w = 1.75 }: { d: string; size?: number; w?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={w}
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+);
+export const Spark = (p: { size?: number }) => <I d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4" w={2} {...p} />;
+export const Plus = (p: { size?: number }) => <I d="M12 5v14M5 12h14" w={2} {...p} />;
+export const Back = () => <I d="M15 6l-6 6 6 6" size={22} />;
+export const Close = () => <I d="M6 6l12 12M18 6L6 18" size={22} />;
+export const Chat = () => <I d="M4 6a2 2 0 012-2h12a2 2 0 012 2v9a2 2 0 01-2 2H9l-5 4z" size={18} />;
+export const Folder = () => <I d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z" size={18} />;
+export const Up = () => <I d="M12 19V5M5 12l7-7 7 7" size={18} w={2.25} />;
+export const Arrow = () => <I d="M5 12h14M13 6l6 6-6 6" size={18} w={2} />;
+export const Chevron = () => <I d="M9 6l6 6-6 6" size={16} w={2} />;
+export const Terminal = () => <I d="M4 17l6-5-6-5M12 19h8" size={15} w={2} />;
+export const File = () => <I d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5" size={15} w={2} />;
+export const Stop = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>;
