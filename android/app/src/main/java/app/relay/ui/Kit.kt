@@ -35,6 +35,33 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetState
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.text.font.FontWeight
+import app.relay.data.FALLBACK_MODELS
+import app.relay.data.ModelInfo
+import app.relay.data.Option
+import app.relay.data.RelayApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import app.relay.ui.theme.*
 
 /** Clickable with a 0.97 spring press-scale and no ripple. Use on every tappable thing. */
@@ -126,3 +153,105 @@ fun Modifier.sharedTitle(sessionId: String): Modifier {
             boundsTransform = { _, _ -> Motion.snappy() }, resizeMode = SharedTransitionScope.ResizeMode.ScaleToBounds())
     }
 }
+
+// ---- Settings pickers (shared by New session and Chat) ----
+
+@Composable
+fun PickerRow(label: String, value: String, hint: String?, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = Type.rowTitle)
+            if (hint != null) AnimatedContent(hint, transitionSpec = { fadeIn(Motion.soft()) togetherWith fadeOut(Motion.soft()) }, label = "hint") {
+                Text(it, style = Type.small)
+            }
+        }
+        AnimatedContent(value, label = "value", transitionSpec = {
+            (slideInHorizontally(Motion.snappy()) { it / 2 } + fadeIn(Motion.snappy())) togetherWith
+                (slideOutHorizontally(Motion.snappy()) { -it / 2 } + fadeOut(Motion.snappy())) using SizeTransform(clip = false)
+        }) {
+            Text(it, style = Type.body.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
+        }
+        Glyph(G.CHEVRON, size = 16.dp)
+    }
+}
+
+/** Radio with a rust ring that springs in/out. */
+@Composable
+fun Radio(on: Boolean) {
+    val s by animateFloatAsState(if (on) 1f else 0f, Motion.bouncy(), label = "radio")
+    Box(Modifier.size(22.dp).border(1.5.dp, Color(0xFFC9C6BB), CircleShape)) {
+        Box(Modifier.matchParentSize().graphicsLayer { scaleX = s; scaleY = s; alpha = s.coerceIn(0f, 1f) }
+            .border(7.dp, Relay.Rust, CircleShape))
+    }
+}
+
+/** Staggered rise-and-fade entrance for the first dozen items; later (scrolled-in) items appear instantly. */
+@Composable
+fun Modifier.stagger(index: Int): Modifier {
+    val a = remember { Animatable(if (index < 12) 0f else 1f) }
+    LaunchedEffect(Unit) { if (a.value < 1f) { delay(40L + index * 35L); a.animateTo(1f, Motion.snappy()) } }
+    return graphicsLayer { alpha = a.value.coerceIn(0f, 1f); translationY = (1f - a.value) * 10.dp.toPx() }
+}
+
+/** Animate the sheet away, then drop it from composition. */
+@OptIn(ExperimentalMaterial3Api::class)
+fun CoroutineScope.hideThen(state: SheetState, done: () -> Unit) {
+    launch { state.hide() }.invokeOnCompletion { done() }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OptionSheet(title: String, options: List<Option>, value: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val haptic = rememberHaptics()
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Text(title, style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {
+            options.forEachIndexed { i, o ->
+                if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).stagger(i)
+                    .pressable(role = Role.RadioButton) {
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        onPick(o.key)
+                        scope.hideThen(state, onDismiss)
+                    }.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(o.label, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
+                        if (o.desc.isNotEmpty()) Text(o.desc, style = Type.small)
+                    }
+                    Radio(o.key == value)
+                }
+            }
+        }
+    }
+}
+
+// ---- Stroke icons on a 24-unit grid (no material-icons dependency) ----
+
+object G {
+    const val X = "M18 6L6 18M6 6L18 18"
+    const val FOLDER = "M3 6.5C3 5.67 3.67 5 4.5 5H9L11 7.5H19.5C20.33 7.5 21 8.17 21 9V17.5C21 18.33 20.33 19 19.5 19H4.5C3.67 19 3 18.33 3 17.5Z"
+    const val CHEVRON = "M9 6L15 12L9 18"
+    const val UP = "M12 19V5M5 12L12 5L19 12"
+    const val PLUS = "M12 5V19M5 12H19"
+    const val ARROW = "M5 12H19M12 5L19 12L12 19"
+}
+
+@Composable
+fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float = 1.8f) {
+    val path = remember(d) { PathParser().parsePathString(d).toPath() }
+    Canvas(Modifier.size(size)) {
+        scale(this.size.minDimension / 24f, pivot = Offset.Zero) {
+            drawPath(path, color, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    }
+}
+
+/** /api/models, with the hardcoded fallback until (or if never) it answers. */
+@Composable
+fun rememberModels(): List<ModelInfo> =
+    produceState(RelayApi.cachedModels ?: FALLBACK_MODELS) { runCatching { RelayApi.models() }.getOrNull()?.let { value = it } }.value

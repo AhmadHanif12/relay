@@ -29,4 +29,83 @@ class ReducerTest {
             ChatItem.Note("bad", bad = true),
         ), items)
     }
+
+    @Test fun reducesSettingsAndLocalCommands() {
+        val items = toItems(listOf(
+            ev(1, "relay_settings", """{"model":"sonnet","effort":"high"}"""),
+            ev(2, "relay_settings", """{"permission_mode":"plan","effort":null,"compact_window":"200000"}"""),
+            ev(3, "relay_settings", """{}"""),
+            ev(4, "user", """{"message":{"content":"<local-command-stdout>  Total cost: $0.01\n</local-command-stdout>"}}"""),
+            ev(5, "user", """{"message":{"content":"<local-command-stderr>nope</local-command-stderr>"}}"""),
+            ev(6, "user", """{"message":{"content":"plain echo"}}"""),
+            ev(7, "assistant", """{"message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}"""),
+        ))
+        assertEquals(listOf(
+            ChatItem.Note("Switched to Sonnet · effort high"),
+            ChatItem.Note("Plan mode · effort default · auto-compact 200K"),
+            ChatItem.Note("Total cost: $0.01", mono = true),
+            ChatItem.Note("nope", bad = true, mono = true),
+            ChatItem.Text("No response requested."),
+        ), items)
+    }
+
+    @Test fun formatsTokens() {
+        assertEquals(listOf("999", "1K", "32.1K", "200K", "1M", "1.5M"), listOf(999L, 1000L, 32146L, 200_000L, 1_000_000L, 1_500_000L).map(::tokens))
+    }
+
+    private val contextMd = """## Context Usage
+
+**Model:** claude-sonnet-5-5  
+**Tokens:** 30.4k / 200k (15%)
+
+### Estimated usage by category
+
+| Category | Tokens | Percentage |
+|----------|--------|------------|
+| System prompt | 3.4k | 1.7% |
+| MCP tools (deferred) | 13.2k | 6.6% |
+| Messages | 15.1k | 7.6% |
+| Free space | 136.3k | 68.2% |
+| Autocompact buffer | 33k | 16.5% |
+
+### MCP Tools
+
+| Tool | Server | Tokens |
+|------|--------|--------|
+| mcp__relay__message_session | relay | 116 |
+| mcp__relay__start_session | relay | 297 |
+
+### Skills
+
+| Skill | Source | Tokens |
+|-------|--------|--------|
+| ckm:brand | User | ~70 |
+| xlsx | claude.ai sync | < 20 |
+"""
+
+    @Test fun parsesContextOutput() {
+        val r = parseContext(contextMd)!!
+        assertEquals(30_400L, r.usage.totalTokens)
+        assertEquals(200_000L, r.usage.maxTokens)
+        assertEquals(15.0, r.usage.percentage, 0.0)
+        assertEquals("claude-sonnet-5-5", r.usage.model)
+        assertEquals(listOf(
+            ContextCategory("System prompt", 3_400, "used"),
+            ContextCategory("MCP tools (deferred)", 13_200, "deferred"),
+            ContextCategory("Messages", 15_100, "used"),
+            ContextCategory("Free space", 136_300, "free"),
+            ContextCategory("Autocompact buffer", 33_000, "buffer"),
+        ), r.usage.categories)
+        assertEquals(listOf("MCP Tools", "Skills"), r.details.map { it.title })
+        assertEquals(listOf("Tool", "Server", "Tokens"), r.details[0].header)
+        assertEquals(listOf("xlsx", "claude.ai sync", "< 20"), r.details[1].rows[1])
+        assertEquals(null, parseContext("## Something else"))
+        // Synthetic assistant message with /context markdown becomes a card, not prose.
+        val items = toItems(listOf(ev(1, "assistant", buildString {
+            append("""{"message":{"model":"<synthetic>","content":[{"type":"text","text":""")
+            append(Json.encodeToString(kotlinx.serialization.json.JsonPrimitive.serializer(), kotlinx.serialization.json.JsonPrimitive(contextMd)))
+            append("}]}}")
+        })))
+        assertEquals(listOf(ChatItem.Context(r)), items)
+    }
 }

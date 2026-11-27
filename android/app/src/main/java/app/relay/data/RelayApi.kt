@@ -25,9 +25,10 @@ import java.util.concurrent.TimeUnit
  *
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
- * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive.
+ * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
+ * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running).
  */
-class RelayException(message: String) : Exception(message)
+class RelayException(message: String, val code: Int = 0) : Exception(message)
 
 object RelayApi {
     internal val json = Json { ignoreUnknownKeys = true }
@@ -43,10 +44,19 @@ object RelayApi {
     suspend fun fs(path: String? = null): Dir =
         get("/api/fs" + (path?.let { "?path=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") } ?: ""))
     suspend fun recentFolders(): List<String> = get("/api/recent-folders")
-    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String): Session =
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?): Session =
         json.decodeFromString(call("/api/sessions", buildJsonObject {
             put("cwd", cwd); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
+            put("effort", effort); put("compact_window", compactWindow)
         }))
+    /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
+    suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
+    suspend fun commands(cwd: String): List<Command> = get("/api/commands?cwd=" + URLEncoder.encode(cwd, "UTF-8").replace("+", "%20"))
+    suspend fun context(id: String): ContextUsage = get("/api/sessions/$id/context")
+    /** Last successful /api/models, for labels. */
+    @Volatile var cachedModels: List<ModelInfo>? = null
+        private set
+    suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it }
     suspend fun prompt(id: String, text: String) { call("/api/sessions/$id/prompt", buildJsonObject { put("text", text) }) }
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
@@ -55,16 +65,16 @@ object RelayApi {
 
     private suspend inline fun <reified T> get(path: String): T = json.decodeFromString(call(path, null))
 
-    /** GET when [body] is null, else POST it as JSON. Returns the raw response body. */
+    /** GET when [body] is null, else [method] (POST) it as JSON. Returns the raw response body. */
     // ponytail: blocking execute() on IO, not cancellable mid-flight; switch to enqueue if that matters.
-    private suspend fun call(path: String, body: JsonElement?): String = withContext(Dispatchers.IO) {
+    private suspend fun call(path: String, body: JsonElement?, method: String = "POST"): String = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(BuildConfig.BASE_URL + path)
-        if (body != null) req.post(body.toString().toRequestBody(jsonType))
+        if (body != null) req.method(method, body.toString().toRequestBody(jsonType))
         http.newCall(req.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
                 val err = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull()
-                throw RelayException(err ?: r.message.ifEmpty { "HTTP ${r.code}" })
+                throw RelayException(err ?: r.message.ifEmpty { "HTTP ${r.code}" }, r.code)
             }
             text
         }

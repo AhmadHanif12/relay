@@ -203,6 +203,78 @@ private fun blockText(c: JsonElement?): String = when (c) {
     else -> c?.toString().orEmpty()
 }
 
+private val LOCAL_OUT = Regex("<local-command-(stdout|stderr)>(.*?)</local-command-\\1>", RegexOption.DOT_MATCHES_ALL)
+
+/** {model?, permission_mode?, effort?, compact_window?} -> "Switched to Sonnet · effort high". A present null = model default. */
+private fun settingsNote(d: JsonObject?): String? {
+    d ?: return null
+    val parts = listOfNotNull(
+        d.str("model")?.let { "switched to ${modelLabel(it)}" },
+        d.str("permission_mode")?.let { "${modeLabel(it)} mode" },
+        if ("effort" in d) "effort ${d.str("effort") ?: "default"}" else null,
+        if ("compact_window" in d) "auto-compact ${windowLabel(d.str("compact_window"))}" else null,
+    )
+    return parts.joinToString(" · ").replaceFirstChar(Char::uppercase).ifEmpty { null }
+}
+
+// ---- GFM tables and /context output ----
+
+private val TABLE_SEP = Regex("^\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
+/** "| a | b |" -> [a, b]. */
+internal fun tableCells(line: String): List<String> = line.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
+/** True if lines[i] is a table header (followed by a |---| separator). */
+internal fun isTableStart(lines: List<String>, i: Int) =
+    lines[i].trimStart().startsWith("|") && i + 1 < lines.size && TABLE_SEP.matches(lines[i + 1].trim())
+
+/** "30.7k" / "1m" / "~180" / "< 20" -> tokens. */
+private fun parseTok(s: String): Long {
+    val m = Regex("([\\d.]+)\\s*([kKmM]?)").find(s) ?: return 0
+    val v = m.groupValues[1].toDoubleOrNull() ?: return 0
+    return (v * when (m.groupValues[2].lowercase()) { "k" -> 1e3; "m" -> 1e6; else -> 1.0 }).toLong()
+}
+
+private val CTX_TOKENS = Regex("\\*\\*Tokens:\\*\\*\\s*([^/]+)/\\s*(\\S+)\\s*\\(([\\d.]+)%\\)")
+private val CTX_MODEL = Regex("\\*\\*Model:\\*\\*\\s*(\\S+)")
+
+/** Markdown from `/context` -> report, or null if [md] isn't one. */
+internal fun parseContext(md: String): ContextReport? {
+    if (!md.trimStart().startsWith("## Context Usage")) return null
+    val tok = CTX_TOKENS.find(md) ?: return null
+    val lines = md.lines()
+    val tables = mutableListOf<Table>()
+    var title = ""
+    var i = 0
+    while (i < lines.size) {
+        val l = lines[i].trim()
+        if (l.startsWith("#")) title = l.trimStart('#').trim()
+        if (isTableStart(lines, i)) {
+            val header = tableCells(lines[i])
+            i += 2
+            val rows = mutableListOf<List<String>>()
+            while (i < lines.size && lines[i].trimStart().startsWith("|")) rows += tableCells(lines[i++])
+            tables += Table(title, header, rows)
+            continue
+        }
+        i++
+    }
+    val cats = tables.firstOrNull { it.header.firstOrNull() == "Category" }
+    val categories = cats?.rows.orEmpty().filter { it.size >= 2 }.map { r ->
+        val n = r[0].trim('*', '_', ' ')
+        val kind = when {
+            "deferred" in n.lowercase() -> "deferred"
+            n.equals("Free space", true) -> "free"
+            "buffer" in n.lowercase() -> "buffer"
+            else -> "used"
+        }
+        ContextCategory(n, parseTok(r[1]), kind)
+    }
+    return ContextReport(
+        ContextUsage(parseTok(tok.groupValues[1]), parseTok(tok.groupValues[2]), tok.groupValues[3].toDouble(),
+            CTX_MODEL.find(md)?.groupValues?.get(1).orEmpty(), categories),
+        tables.filter { it !== cats },
+    )
+}
+
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
 internal fun toItems(events: List<Event>): List<ChatItem> {
     val items = mutableListOf<ChatItem>()
@@ -218,7 +290,9 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                 for (b in content) {
                     val o = b.obj ?: continue
                     when (o.str("type")) {
-                        "text" -> o.str("text")?.takeIf { it.isNotBlank() }?.let { items += ChatItem.Text(it) }
+                        "text" -> o.str("text")?.takeIf { it.isNotBlank() }?.let { t ->
+                            items += parseContext(t)?.let { ChatItem.Context(it) } ?: ChatItem.Text(t)
+                        }
                         "tool_use" -> {
                             val id = o.str("id").orEmpty()
                             val input = o["input"] ?: JsonObject(emptyMap())
@@ -230,7 +304,16 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                 }
             }
             "user" -> {
-                val content = d?.get("message").obj?.get("content") as? JsonArray ?: continue
+                val raw = d?.get("message").obj?.get("content")
+                if (raw is JsonPrimitive) {
+                    // Slash command output; other string contents echo the prompt (shown via relay_prompt).
+                    LOCAL_OUT.findAll(raw.contentOrNull.orEmpty()).forEach { m ->
+                        val t = m.groupValues[2].trim()
+                        if (t.isNotEmpty()) items += parseContext(t)?.let { ChatItem.Context(it) } ?: ChatItem.Note(t, bad = m.groupValues[1] == "stderr", mono = true)
+                    }
+                    continue
+                }
+                val content = raw as? JsonArray ?: continue
                 for (b in content) {
                     val o = b.obj ?: continue
                     if (o.str("type") != "tool_result") continue
@@ -246,6 +329,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                     items += ChatItem.Note(d.str("result")?.ifEmpty { null } ?: "Error", bad = true)
             }
             "relay_error" -> items += ChatItem.Note(d.str("message") ?: "Error", bad = true)
+            "relay_settings" -> settingsNote(d)?.let { items += ChatItem.Note(it) }
         }
     }
     return items

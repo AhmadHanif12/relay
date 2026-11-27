@@ -21,6 +21,14 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.border
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.style.TextOverflow
+import app.relay.data.isTableStart
+import app.relay.data.tableCells
+import app.relay.ui.theme.Inter
 import app.relay.ui.theme.Mono
 import app.relay.ui.theme.Relay
 import app.relay.ui.theme.Type
@@ -28,7 +36,7 @@ import app.relay.ui.theme.Type
 /** Source text at offset >= [from] is drawn at [alpha] (streaming tail fade-in). */
 data class Fade(val from: Int, val alpha: Float)
 
-private enum class K { P, H, CODE, LI }
+private enum class K { P, H, CODE, LI, TABLE }
 
 /** [at] = offset of [text] in the source; [n] = heading level or list indent. */
 private data class Block(val k: K, val text: String, val at: Int, val n: Int = 0, val marker: String = "")
@@ -36,7 +44,7 @@ private data class Block(val k: K, val text: String, val at: Int, val n: Int = 0
 private val HEADING = Regex("^(#{1,3})\\s+(.*)$")
 private val LIST = Regex("^([-*+]|\\d{1,3}[.)])\\s+(.*)$")
 
-// ponytail: headings, fences, lists, bold/italic/code only. Tables, quotes, links render as plain text.
+// ponytail: headings, fences, lists, GFM tables, bold/italic/code only. Quotes, links render as plain text.
 private fun parse(src: String): List<Block> {
     val out = mutableListOf<Block>()
     val lines = src.split('\n')
@@ -62,6 +70,16 @@ private fun parse(src: String): List<Block> {
             out += Block(K.CODE, if (codeStart <= end) src.substring(codeStart, end) else "", codeStart)
             pos = p + if (j < lines.size) lines[j].length + 1 else 0
             i = j + 1
+            continue
+        }
+        if (isTableStart(lines, i)) {
+            flushPara()
+            var j = i + 2
+            while (j < lines.size && lines[j].trimStart().startsWith("|")) j++
+            val text = lines.subList(i, j).joinToString("\n")
+            out += Block(K.TABLE, text, pos)
+            pos += text.length + 1
+            i = j
             continue
         }
         val h = HEADING.find(t)
@@ -158,11 +176,53 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
                     Text(if (num) b.marker else "•", Modifier.width(if (num) 26.dp else 16.dp), style = Type.prose.copy(color = Relay.Muted))
                     Text(remember(b, f) { inline(b.text, b.at, f) }, style = Type.prose)
                 }
+                K.TABLE -> {
+                    val (header, rows) = remember(b) { b.text.lines().let { l -> tableCells(l[0]) to l.drop(2).map(::tableCells) } }
+                    GfmTable(header, rows)
+                }
                 K.CODE -> Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Code)
                         .horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Text(remember(b, f) { plain(b.text, b.at, f, Relay.Line) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.Line), softWrap = false)
+                }
+            }
+        }
+    }
+}
+
+private val NUMERIC = Regex("^[~<>\\s]*[\\d.,]+\\s*[kKmM%]?$")
+
+/**
+ * GFM table: bold header, hairline row dividers, numeric columns mono and right-aligned, scrolls sideways when wide.
+ * Laid out column by column (single-line cells of a fixed height keep rows aligned without measuring).
+ */
+@Composable
+fun GfmTable(header: List<String>, rows: List<List<String>>, modifier: Modifier = Modifier) {
+    val cols = maxOf(header.size, rows.maxOfOrNull { it.size } ?: 0)
+    val shape = RoundedCornerShape(10.dp)
+    Row(modifier.clip(shape).border(1.dp, Relay.Line, shape).background(Color.White).horizontalScroll(rememberScrollState())) {
+        for (c in 0 until cols) {
+            val body = rows.map { it.getOrElse(c) { "" } }
+            val numeric = body.isNotEmpty() && body.all { it.isEmpty() || NUMERIC.matches(it) }
+            Column(Modifier.width(IntrinsicSize.Max)) {
+                (listOf(header.getOrElse(c) { "" }) + body).forEachIndexed { r, cell ->
+                    val last = r == rows.size
+                    Box(
+                        Modifier.fillMaxWidth().height(32.dp).background(if (r == 0) Relay.Paper else Color.Transparent)
+                            .drawBehind { if (!last) drawLine(Relay.LineSoft, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx()) }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = if (numeric) Alignment.CenterEnd else Alignment.CenterStart,
+                    ) {
+                        Text(
+                            remember(cell) { inline(cell, 0, null) }, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+                            style = when {
+                                r == 0 -> Type.small.copy(fontFamily = Inter, fontWeight = FontWeight.SemiBold, color = Relay.Ink)
+                                numeric -> Type.code.copy(fontSize = 12.sp, color = Relay.Body)
+                                else -> Type.small.copy(color = Relay.Body)
+                            },
+                        )
+                    }
                 }
             }
         }

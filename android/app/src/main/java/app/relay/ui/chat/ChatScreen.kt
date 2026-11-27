@@ -48,6 +48,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import app.relay.data.Command
+import app.relay.data.ContextUsage
+import app.relay.data.MODES
+import app.relay.data.ModelInfo
+import app.relay.data.RelayException
+import app.relay.data.WINDOWS
+import app.relay.data.effortLabel
+import app.relay.data.effortOptions
+import app.relay.data.modelOptions
+import app.relay.data.windowLabel
+import app.relay.data.withCommand
+import app.relay.ui.OptionSheet
+import app.relay.ui.PickerRow
+import app.relay.ui.SectionLabel
+import app.relay.ui.rememberModels
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.relay.data.ChatItem
 import app.relay.data.ChatStore
 import app.relay.data.RelayApi
@@ -80,7 +109,12 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     DisposableEffect(store) { store.start(); onDispose { store.stop() } }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.poke() }
     val state by store.state.collectAsState()
-    val session by produceState<Session?>(null, sessionId) { value = runCatching { RelayApi.session(sessionId) }.getOrNull() }
+    var session by remember(sessionId) { mutableStateOf<Session?>(null) }
+    LaunchedEffect(sessionId) { runCatching { RelayApi.session(sessionId) }.getOrNull()?.let { session = it } }
+    val cwd = session?.cwd
+    val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { RelayApi.commands(cwd) }.getOrNull() ?: emptyList() }
+    val models = rememberModels()
+    var settingsOpen by remember { mutableStateOf(false) }
     val home by produceState<String?>(null) { value = runCatching { RelayApi.home() }.getOrNull() }
 
     val haptic = rememberHaptics()
@@ -145,8 +179,24 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         }
     }
 
+    fun flash(msg: String) {
+        scope.launch { toastText = msg; toastOn = true; delay(2500); if (toastText == msg) toastOn = false }
+    }
+
+    /** Optimistic PATCH: show [optimistic] now, settle on the server's row, roll back + toast on error. */
+    fun change(optimistic: (Session) -> Session, body: JsonObjectBuilder.() -> Unit) {
+        val before = session ?: return
+        session = optimistic(before)
+        haptic(HapticFeedbackType.TextHandleMove)
+        scope.launch {
+            try { session = RelayApi.patch(sessionId, buildJsonObject(body)) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { session = before; flash(e.message ?: "Couldn't change settings") }
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header(sessionId, session, home, state.connected, state.connects, onBack)
+        Header(sessionId, session, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -186,7 +236,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                             .clip(CircleShape).background(Relay.Ink).padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(7.dp).background(if (t == "Back online") Relay.Live else Relay.Offline, CircleShape))
+                        Box(Modifier.size(7.dp).background(when (t) { "Back online" -> Relay.Live; "Reconnecting…" -> Relay.Offline; else -> Relay.Bad }, CircleShape))
                         Spacer(Modifier.width(8.dp))
                         Text(t, color = Relay.Ivory, fontFamily = Inter, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
@@ -213,16 +263,81 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         }
         Composer(
             running = state.running,
+            commands = commands,
             onSend = { store.send(it) },
             onStop = { store.interrupt() },
         )
+    }
+
+    val s = session
+    if (settingsOpen && s != null) SettingsSheet(s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
+        val info = models.find { it.value == m }
+        val drop = s.effort != null && info != null && s.effort !in info.efforts
+        change({ it.copy(model = m, effort = if (drop) null else it.effort) }) { put("model", m); if (drop) put("effort", JsonNull) }
+    }, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
+        onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) } },
+        onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } })
+}
+
+// ---------------------------------------------------------------- session settings
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsSheet(
+    s: Session, models: List<ModelInfo>, onDismiss: () -> Unit,
+    onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
+) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var sub by remember { mutableStateOf<String?>(null) }
+    var ctx by remember { mutableStateOf<ContextUsage?>(null) }
+    var ctxMsg by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        try { ctx = RelayApi.context(s.id) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            ctxMsg = if ((e as? RelayException)?.code == 409) "Send a message to load context" else e.message ?: "Couldn't load context"
+        }
+    }
+    val info = models.find { it.value == s.model }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Session settings", style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(bottom = 4.dp))
+            Column(Modifier.fillMaxWidth().card()) {
+                PickerRow("Model", info?.displayName ?: modelLabel(s.model), null) { sub = "model" }
+                HorizontalDivider(color = Relay.LineSoft)
+                PickerRow("Effort", effortLabel(s.effort), null) { sub = "effort" }
+                HorizontalDivider(color = Relay.LineSoft)
+                PickerRow("Permissions", modeLabel(s.permissionMode), null) { sub = "mode" }
+                HorizontalDivider(color = Relay.LineSoft)
+                PickerRow("Auto-compact at", windowLabel(s.compactWindow), null) { sub = "window" }
+            }
+            SectionLabel("Context", Modifier.padding(top = 10.dp))
+            Box(Modifier.fillMaxWidth().card().padding(14.dp).animateContentSize(Motion.snappy())) {
+                val c = ctx
+                when {
+                    c != null -> ContextSummary(c)
+                    ctxMsg != null -> Text(ctxMsg!!, style = Type.small)
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Skeleton(Modifier.fillMaxWidth(0.4f).height(20.dp))
+                        Skeleton(Modifier.fillMaxWidth().height(10.dp), 5.dp)
+                        Skeleton(Modifier.fillMaxWidth(0.7f).height(14.dp))
+                    }
+                }
+            }
+        }
+    }
+    when (sub) {
+        "model" -> OptionSheet("Model", modelOptions(models), s.model, onDismiss = { sub = null }, onPick = onModel)
+        "effort" -> OptionSheet("Effort", effortOptions(info), s.effort.orEmpty(), onDismiss = { sub = null }) { onEffort(it.ifEmpty { null }) }
+        "mode" -> OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
+        "window" -> OptionSheet("Auto-compact at", WINDOWS, s.compactWindow ?: "auto", onDismiss = { sub = null }, onPick = onWindow)
     }
 }
 
 // ---------------------------------------------------------------- header
 
 @Composable
-private fun Header(sessionId: String, session: Session?, home: String?, connected: Boolean, connects: Int, onBack: () -> Unit) {
+private fun Header(sessionId: String, session: Session?, modelName: String?, home: String?, connected: Boolean, connects: Int, onBack: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -233,7 +348,7 @@ private fun Header(sessionId: String, session: Session?, home: String?, connecte
             Modifier.pressable(onClick = onBack).size(44.dp).semantics { contentDescription = "Back to sessions" },
             contentAlignment = Alignment.Center,
         ) { Glyph(BACK, 22.dp, Relay.Ink) }
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).pressable(onClick = onSettings).semantics { contentDescription = "Session settings" }) {
             Text(
                 session?.title ?: " ", Modifier.sharedTitle(sessionId),
                 style = TextStyle(fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Relay.Ink),
@@ -243,7 +358,9 @@ private fun Header(sessionId: String, session: Session?, home: String?, connecte
                 ConnDot(connected, connects)
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    session?.let { "${tilde(it.cwd, home)} · ${modelLabel(it.model)} · ${modeLabel(it.permissionMode)}" } ?: "",
+                    session?.let { s ->
+                        listOfNotNull(tilde(s.cwd, home), modelName ?: modelLabel(s.model), s.effort, modeLabel(s.permissionMode)).joinToString(" · ")
+                    } ?: "",
                     style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -294,10 +411,15 @@ private fun ItemView(it: ChatItem, fresh: Boolean, modifier: Modifier) {
         is ChatItem.User -> UserBubble(it.text, modifier)
         is ChatItem.Text -> Markdown(it.text, modifier)
         is ChatItem.Tool -> ToolCard(it, modifier.entrance(fresh))
-        is ChatItem.Note -> Text(
+        is ChatItem.Note -> if (it.mono) Text(
+            it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            style = Type.code.copy(fontSize = 12.sp, color = if (it.bad) Relay.Bad else Relay.Body),
+        ) else Text(
             it.text, modifier.fillMaxWidth().entrance(fresh), textAlign = TextAlign.Center,
             style = Type.small.copy(color = if (it.bad) Relay.Bad else Relay.Muted),
         )
+        is ChatItem.Context -> ContextCard(it.report, modifier.entrance(fresh))
     }
 }
 
@@ -445,8 +567,16 @@ private fun StatusPill(status: Int) {
 // ---------------------------------------------------------------- composer
 
 @Composable
-private fun Composer(running: Boolean, onSend: suspend (String) -> Unit, onStop: suspend () -> Unit) {
-    var text by rememberSaveable { mutableStateOf("") }
+private fun Composer(running: Boolean, commands: List<Command>?, onSend: suspend (String) -> Unit, onStop: suspend () -> Unit) {
+    var tf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val text = tf.text
+    fun setText(s: String) { tf = TextFieldValue(s, TextRange(s.length)) }
+    var forced by remember { mutableStateOf(false) }  // opened with the "/" button over non-slash text
+    var hidden by remember { mutableStateOf(false) }  // dismissed with back until the text changes
+    val slashing = text.startsWith("/") && text.none { it.isWhitespace() }
+    val picking = (slashing || forced) && !hidden
+    val focus = remember { FocusRequester() }
+    BackHandler(picking) { forced = false; hidden = true }
     var err by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -460,11 +590,11 @@ private fun Composer(running: Boolean, onSend: suspend (String) -> Unit, onStop:
     fun send() {
         val t = text.trim()
         if (t.isEmpty()) return
-        text = ""; err = null
+        setText(""); err = null; forced = false
         haptic(HapticFeedbackType.TextHandleMove)
         scope.launch {
             try { onSend(t) } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                if (text.isEmpty()) text = t
+                if (tf.text.isEmpty()) setText(t)
                 err = e.message ?: "Couldn't send"
             }
         }
@@ -478,16 +608,37 @@ private fun Composer(running: Boolean, onSend: suspend (String) -> Unit, onStop:
         AnimatedVisibility(err != null, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
             Text(err ?: "", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp), style = Type.small.copy(color = Relay.Bad))
         }
+        AnimatedVisibility(
+            picking,
+            enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
+            exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + fadeOut(Motion.snappy()),
+        ) {
+            SkillPicker(commands, if (slashing) text.drop(1) else "") { c ->
+                haptic(HapticFeedbackType.TextHandleMove)
+                setText(withCommand(text, c.name)); forced = false
+                focus.requestFocus()
+            }
+        }
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Color.White)
-                .border(1.dp, border, RoundedCornerShape(22.dp)).padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                .border(1.dp, border, RoundedCornerShape(22.dp)).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val slashBg by animateColorAsState(if (picking) Relay.RustTint else Relay.Paper, Motion.soft(), label = "slash")
+            Box(
+                Modifier.pressable {
+                    haptic(HapticFeedbackType.TextHandleMove)
+                    hidden = false
+                    if (text.isEmpty()) setText("/") else forced = !forced
+                    focus.requestFocus()
+                }.size(40.dp).clip(CircleShape).background(slashBg).semantics { contentDescription = "Skills and commands" },
+                contentAlignment = Alignment.Center,
+            ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
             BasicTextField(
-                value = text,
-                onValueChange = { text = it; if (err != null) err = null },
-                modifier = Modifier.weight(1f).heightIn(min = 40.dp).onFocusChanged { focused = it.isFocused },
+                value = tf,
+                onValueChange = { if (it.text != tf.text) hidden = false; tf = it; if (err != null) err = null },
+                modifier = Modifier.weight(1f).heightIn(min = 40.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused },
                 textStyle = field,
                 maxLines = 6,
                 cursorBrush = SolidColor(Relay.Clay),
@@ -521,6 +672,51 @@ private fun Composer(running: Boolean, onSend: suspend (String) -> Unit, onStop:
                 contentAlignment = Alignment.Center,
             ) { Glyph(UP, 18.dp, Color.White) }
         }
+    }
+}
+
+/** Commands for this cwd, filtered by [query] (name prefix, then name, then description); skills before built-ins. */
+@Composable
+private fun SkillPicker(commands: List<Command>?, query: String, onPick: (Command) -> Unit) {
+    val q = query.lowercase()
+    val ranked = remember(commands, q) {
+        commands.orEmpty().mapNotNull { c ->
+            val n = c.name.lowercase()
+            when { n.startsWith(q) -> 0; q in n -> 1; q in c.description.lowercase() -> 2; else -> null }?.let { c to it }
+        }.sortedBy { it.second }.map { it.first } // stable: keeps server order within a rank
+    }
+    val skills = ranked.filter { !it.builtin }
+    val builtins = ranked.filter { it.builtin }
+    LazyColumn(Modifier.padding(bottom = 8.dp).fillMaxWidth().heightIn(max = 300.dp).card(16.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
+        when {
+            commands == null -> items(3) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Skeleton(Modifier.fillMaxWidth(0.35f).height(14.dp)); Skeleton(Modifier.fillMaxWidth(0.8f).height(12.dp))
+                }
+            }
+            ranked.isEmpty() -> item { Text("No matching commands", Modifier.padding(horizontal = 14.dp, vertical = 12.dp), style = Type.small) }
+            else -> {
+                if (skills.isNotEmpty()) item { SectionLabel("Skills", Modifier.padding(start = 14.dp, top = 6.dp, bottom = 2.dp)) }
+                items(skills) { CommandRow(it, onPick) }
+                if (builtins.isNotEmpty()) item { SectionLabel("Built-in", Modifier.padding(start = 14.dp, top = 10.dp, bottom = 2.dp)) }
+                items(builtins) { CommandRow(it, onPick) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommandRow(c: Command, onPick: (Command) -> Unit) {
+    Column(Modifier.fillMaxWidth().pressable { onPick(c) }.heightIn(min = 44.dp).padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("/${c.name}", style = Type.code.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Relay.Ink), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (c.argumentHint.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Text(c.argumentHint, style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (c.description.isNotEmpty()) Text(c.description, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

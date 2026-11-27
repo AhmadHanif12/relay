@@ -84,7 +84,24 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.relay.data.Dir
-import app.relay.data.MODELS
+import app.relay.data.Command
+import app.relay.data.WINDOWS
+import app.relay.data.effortLabel
+import app.relay.data.effortOptions
+import app.relay.data.modelLabel
+import app.relay.data.modelOptions
+import app.relay.data.windowLabel
+import app.relay.data.withCommand
+import app.relay.ui.G
+import app.relay.ui.Glyph
+import app.relay.ui.OptionSheet
+import app.relay.ui.PickerRow
+import app.relay.ui.Radio
+import app.relay.ui.hideThen
+import app.relay.ui.rememberModels
+import app.relay.ui.stagger
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import app.relay.data.MODES
 import app.relay.data.Option
 import app.relay.data.RelayApi
@@ -104,9 +121,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class SheetKind { Model, Mode, Folder }
+private enum class SheetKind { Model, Effort, Window, Mode, Folder }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -126,6 +143,9 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
     var browsed by rememberSaveable { mutableStateOf<String?>(null) }  // folder chosen in the browser, shown first
     var model by rememberSaveable { mutableStateOf("opus") }
     var mode by rememberSaveable { mutableStateOf("acceptEdits") }     // never default to bypass
+    var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
+    var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
+    val models = rememberModels()
     var prompt by rememberSaveable { mutableStateOf("") }
     var sheet by remember { mutableStateOf<SheetKind?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -134,6 +154,13 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
     val folder = picked ?: recent.firstOrNull() ?: home
     val folders = (listOfNotNull(browsed) + recent + listOfNotNull(home)).distinct()
     val canStart = folder != null && prompt.isNotBlank() && !busy
+    val modelInfo = models.find { it.value == model }
+    // Drop an effort the newly picked model doesn't support.
+    LaunchedEffect(modelInfo) { if (effort != null && modelInfo != null && effort !in modelInfo.efforts) effort = null }
+
+    var skills by remember { mutableStateOf<List<Command>?>(null) }
+    var allSkills by remember { mutableStateOf(false) }
+    LaunchedEffect(folder) { skills = null; skills = folder?.let { f -> attempt { RelayApi.commands(f) } }?.filter { !it.builtin } }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory).imePadding()) {
         // Header
@@ -172,11 +199,29 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
 
             Section("Setup") {
                 Column(Modifier.fillMaxWidth().card()) {
-                    val m = MODELS.first { it.key == model }
                     val p = MODES.first { it.key == mode }
-                    PickerRow("Model", m.label, null) { sheet = SheetKind.Model }
+                    PickerRow("Model", modelInfo?.displayName ?: modelLabel(model), null) { sheet = SheetKind.Model }
+                    HorizontalDivider(color = Relay.LineSoft)
+                    PickerRow("Effort", effortLabel(effort), null) { sheet = SheetKind.Effort }
+                    HorizontalDivider(color = Relay.LineSoft)
+                    PickerRow("Context", windowLabel(window), "Auto-compact at") { sheet = SheetKind.Window }
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Permissions", p.label, p.desc) { sheet = SheetKind.Mode }
+                }
+            }
+
+            val sk = skills
+            AnimatedVisibility(!sk.isNullOrEmpty(), enter = fadeIn(Motion.snappy()) + expandVertically(Motion.snappy()),
+                exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy())) {
+                Section("Skills") {
+                    val shown = if (allSkills) sk.orEmpty() else sk.orEmpty().take(8)
+                    FlowRow(Modifier.fillMaxWidth().animateContentSize(Motion.snappy()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        shown.forEach { c ->
+                            Chip("/${c.name}") { haptic(HapticFeedbackType.TextHandleMove); prompt = withCommand(prompt, c.name) }
+                        }
+                        if (!allSkills && sk.orEmpty().size > 8) Chip("More", mono = false) { allSkills = true }
+                    }
                 }
             }
 
@@ -218,7 +263,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(RelayApi.create(cwd, model, mode, prompt.trim()).id)
+                        onStarted(RelayApi.create(cwd, model, mode, prompt.trim(), effort, window).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false
@@ -229,11 +274,22 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
     }
 
     when (sheet) {
-        SheetKind.Model -> OptionSheet("Model", MODELS, model, onDismiss = { sheet = null }) { model = it }
+        SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { model = it }
+        SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { effort = it.ifEmpty { null } }
+        SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }
         SheetKind.Mode -> OptionSheet("Permissions", MODES, mode, onDismiss = { sheet = null }) { mode = it }
         SheetKind.Folder -> FolderSheet(start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }
         null -> {}
     }
+}
+
+/** Rounded mono pill; skill chips in the new-session screen. */
+@Composable
+private fun Chip(text: String, mono: Boolean = true, onClick: () -> Unit) {
+    Text(text, Modifier.clip(CircleShape).background(Color.White).border(1.dp, Relay.Line, CircleShape).pressable(onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 7.dp),
+        style = if (mono) Type.code.copy(fontSize = 12.5.sp, color = Relay.Ink) else Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust),
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -267,26 +323,6 @@ private fun FolderSkeleton() {
     }
 }
 
-@Composable
-private fun PickerRow(label: String, value: String, hint: String?, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, style = Type.rowTitle)
-            if (hint != null) AnimatedContent(hint, transitionSpec = { fadeIn(Motion.soft()) togetherWith fadeOut(Motion.soft()) }, label = "hint") {
-                Text(it, style = Type.small)
-            }
-        }
-        AnimatedContent(value, label = "value", transitionSpec = {
-            (slideInHorizontally(Motion.snappy()) { it / 2 } + fadeIn(Motion.snappy())) togetherWith
-                (slideOutHorizontally(Motion.snappy()) { -it / 2 } + fadeOut(Motion.snappy())) using SizeTransform(clip = false)
-        }) {
-            Text(it, style = Type.body.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
-        }
-        Glyph(G.CHEVRON, size = 16.dp)
-    }
-}
-
 /** Rust button like [PrimaryButton] but with a crossfading label (idle ↔ "Starting…"). */
 @Composable
 private fun StartButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
@@ -300,60 +336,6 @@ private fun StartButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (b) "Starting…" else "Start on Alienware", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 if (!b) Glyph(G.ARROW, Color.White, 18.dp, stroke = 2f)
-            }
-        }
-    }
-}
-
-/** Radio with a rust ring that springs in/out. */
-@Composable
-private fun Radio(on: Boolean) {
-    val s by animateFloatAsState(if (on) 1f else 0f, Motion.bouncy(), label = "radio")
-    Box(Modifier.size(22.dp).border(1.5.dp, Color(0xFFC9C6BB), CircleShape)) {
-        Box(Modifier.matchParentSize().graphicsLayer { scaleX = s; scaleY = s; alpha = s.coerceIn(0f, 1f) }
-            .border(7.dp, Relay.Rust, CircleShape))
-    }
-}
-
-/** Staggered rise-and-fade entrance for the first dozen items; later (scrolled-in) items appear instantly. */
-@Composable
-private fun Modifier.stagger(index: Int): Modifier {
-    val a = remember { Animatable(if (index < 12) 0f else 1f) }
-    LaunchedEffect(Unit) { if (a.value < 1f) { delay(40L + index * 35L); a.animateTo(1f, Motion.snappy()) } }
-    return graphicsLayer { alpha = a.value.coerceIn(0f, 1f); translationY = (1f - a.value) * 10.dp.toPx() }
-}
-
-/** Animate the sheet away, then drop it from composition. */
-@OptIn(ExperimentalMaterial3Api::class)
-private fun CoroutineScope.hideThen(state: SheetState, done: () -> Unit) {
-    launch { state.hide() }.invokeOnCompletion { done() }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun OptionSheet(title: String, options: List<Option>, value: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-    val haptic = rememberHaptics()
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
-        Text(title, style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {
-            options.forEachIndexed { i, o ->
-                if (i > 0) HorizontalDivider(color = Relay.LineSoft)
-                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).stagger(i)
-                    .pressable(role = Role.RadioButton) {
-                        haptic(HapticFeedbackType.TextHandleMove)
-                        onPick(o.key)
-                        scope.hideThen(state, onDismiss)
-                    }.padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(o.label, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
-                        Text(o.desc, style = Type.small)
-                    }
-                    Radio(o.key == value)
-                }
             }
         }
     }
@@ -462,23 +444,3 @@ private data class BrowserView(val key: String, val dir: Dir?, val failed: Boole
 private suspend fun <T> attempt(block: suspend () -> T): T? =
     try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
 
-// ---- Stroke icons on a 24-unit grid (no material-icons dependency) ----
-
-private object G {
-    const val X = "M18 6L6 18M6 6L18 18"
-    const val FOLDER = "M3 6.5C3 5.67 3.67 5 4.5 5H9L11 7.5H19.5C20.33 7.5 21 8.17 21 9V17.5C21 18.33 20.33 19 19.5 19H4.5C3.67 19 3 18.33 3 17.5Z"
-    const val CHEVRON = "M9 6L15 12L9 18"
-    const val UP = "M12 19V5M5 12L12 5L19 12"
-    const val PLUS = "M12 5V19M5 12H19"
-    const val ARROW = "M5 12H19M12 5L19 12L12 19"
-}
-
-@Composable
-private fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float = 1.8f) {
-    val path = remember(d) { PathParser().parsePathString(d).toPath() }
-    Canvas(Modifier.size(size)) {
-        scale(this.size.minDimension / 24f, pivot = Offset.Zero) {
-            drawPath(path, color, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
-        }
-    }
-}
