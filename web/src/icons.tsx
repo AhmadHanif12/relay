@@ -15,3 +15,5 @@ export const Chevron = () => <I d="M9 6l6 6-6 6" size={16} w={2} />;
 export const Terminal = () => <I d="M4 17l6-5-6-5M12 19h8" size={15} w={2} />;
 export const File = () => <I d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5" size={15} w={2} />;
 export const Stop = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>;
+export const Archive = () => <I d="M3 5h18v4H3zM5 9v10a1 1 0 001 1h12a1 1 0 001-1V9M10 13h4" size={18} />;
+export const Check = () => <I d="M5 12.5l4.5 4.5L19 7.5" size={18} w={2.25} />;

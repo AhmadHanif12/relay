@@ -23,7 +23,7 @@
 }
 
 html, body, #root { height: 100%; }
-body { margin: 0; background: var(--color-ivory); color: var(--color-ink); font-family: var(--font-sans); font-size: 14px; -webkit-tap-highlight-color: transparent; }
+body { margin: 0; overscroll-behavior-y: contain; background: var(--color-ivory); color: var(--color-ink); font-family: var(--font-sans); font-size: 14px; -webkit-tap-highlight-color: transparent; }
 button { cursor: pointer; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { scrollbar-width: none; }

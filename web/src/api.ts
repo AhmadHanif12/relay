@@ -23,6 +23,7 @@ export const api = {
   create: (b: { cwd: string; model: string; permission_mode: string; prompt: string }) => req<Session>('/api/sessions', b),
   prompt: (id: string, text: string) => req(`/api/sessions/${id}/prompt`, { text }),
   interrupt: (id: string) => req(`/api/sessions/${id}/interrupt`, {}),
+  archive: (id: string) => req(`/api/sessions/${id}/archive`, {}),
 };
 
 /** $HOME, for showing paths as ~/… */

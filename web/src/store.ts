@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { toast } from 'sonner';
+import { buzz } from './motion';
 
 export type RelayEvent = { seq: number; type: string; data: any };
 
@@ -6,17 +8,20 @@ type ChatState = {
   sessionId: string | null;
   events: RelayEvent[];
   lastSeq: number;
-  streaming: string; // live text deltas of the assistant message in flight (not persisted)
+  streaming: string[]; // live text deltas of the assistant message in flight (not persisted)
+  pending: { id: number; text: string }[]; // optimistic user bubbles awaiting their relay_prompt event
   connected: boolean;
+  connects: number; // bumps on every (re)connect so the header dot can pulse
   caughtUp: boolean;
 };
 
 export const useChat = create<ChatState>(() => ({
-  sessionId: null, events: [], lastSeq: 0, streaming: '', connected: false, caughtUp: false,
+  sessionId: null, events: [], lastSeq: 0, streaming: [], pending: [], connected: false, connects: 0, caughtUp: false,
 }));
 
 let ws: WebSocket | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
+let dropped = false;
 
 function connect() {
   const { sessionId, lastSeq } = useChat.getState();
@@ -24,42 +29,69 @@ function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const sock = new WebSocket(`${proto}://${location.host}/ws/sessions/${sessionId}?after=${lastSeq}`);
   ws = sock;
-  sock.onopen = () => useChat.setState({ connected: true });
+  sock.onopen = () => {
+    useChat.setState((s) => ({ connected: true, connects: s.connects + 1 }));
+    if (dropped) toast.success('Back online', { id: 'conn', duration: 1800 });
+    dropped = false;
+  };
   sock.onmessage = (m) => {
     if (ws !== sock) return;
     const e = JSON.parse(m.data);
     if (e.type === 'relay_caught_up') return useChat.setState({ caughtUp: true });
     if (e.type === 'partial') {
       const ev = e.data;
-      if (ev.type === 'message_start') useChat.setState({ streaming: '' });
+      if (ev.type === 'message_start') useChat.setState({ streaming: [] });
       else if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta')
-        useChat.setState((s) => ({ streaming: s.streaming + ev.delta.text }));
+        useChat.setState((s) => ({ streaming: [...s.streaming, ev.delta.text] }));
       return;
     }
-    useChat.setState((s) => (e.seq <= s.lastSeq ? s : {
-      events: [...s.events, e], lastSeq: e.seq,
-      streaming: e.type === 'assistant' || e.type === 'result' ? '' : s.streaming,
-    }));
+    useChat.setState((s) => {
+      if (e.seq <= s.lastSeq) return s;
+      const i = e.type === 'relay_prompt' ? s.pending.findIndex((p) => p.text === e.data.text) : -1;
+      return {
+        events: [...s.events, e], lastSeq: e.seq,
+        pending: i < 0 ? s.pending : s.pending.filter((_, j) => j !== i),
+        streaming: e.type === 'assistant' || e.type === 'result' || e.type === 'relay_partial_text' ? [] : s.streaming,
+      };
+    });
+    if (useChat.getState().caughtUp && e.type === 'relay_status' && e.data.status === 'idle') buzz(25);
   };
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
-    useChat.setState({ connected: false, streaming: '' });
+    if (useChat.getState().connected) { dropped = true; toast.loading('Reconnecting…', { id: 'conn' }); }
+    useChat.setState({ connected: false, streaming: [] });
     clearTimeout(retry);
     retry = setTimeout(connect, 1500);
   };
 }
 
+let nextPending = 1;
+export const addPending = (text: string) => {
+  const id = nextPending++;
+  useChat.setState((s) => ({ pending: [...s.pending, { id, text }] }));
+  return () => useChat.setState((s) => ({ pending: s.pending.filter((p) => p.id !== id) }));
+};
+
+// Owner count: during a screen transition the exiting chat unmounts after the entering one mounted.
+let owners = 0;
 export function openSession(id: string) {
+  owners++;
   if (useChat.getState().sessionId === id) return connect();
-  closeSession();
-  useChat.setState({ sessionId: id, events: [], lastSeq: 0, streaming: '', caughtUp: false });
+  teardown();
+  useChat.setState({ sessionId: id, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false });
   connect();
 }
 
 export function closeSession() {
+  if (--owners <= 0) { owners = 0; teardown(); }
+}
+
+function teardown() {
   clearTimeout(retry);
   const s = ws; ws = null; s?.close();
+  if (dropped) toast.dismiss('conn');
+  dropped = false;
   useChat.setState({ sessionId: null, connected: false });
 }
 
