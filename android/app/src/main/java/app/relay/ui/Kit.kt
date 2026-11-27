@@ -239,6 +239,20 @@ object G {
     const val UP = "M12 19V5M5 12L12 5L19 12"
     const val PLUS = "M12 5V19M5 12H19"
     const val ARROW = "M5 12H19M12 5L19 12L12 19"
+    const val SERVER = "M4 5.5C4 4.67 4.67 4 5.5 4H18.5C19.33 4 20 4.67 20 5.5V9.5C20 10.33 19.33 11 18.5 11H5.5C4.67 11 4 10.33 4 9.5ZM4 14.5C4 13.67 4.67 13 5.5 13H18.5C19.33 13 20 13.67 20 14.5V18.5C20 19.33 19.33 20 18.5 20H5.5C4.67 20 4 19.33 4 18.5ZM7.5 7.5H8M7.5 16.5H8"
+    const val CHECK = "M5 12.5L10 17L19 7"
+    const val COPY = "M9 9H18.5C19.33 9 20 9.67 20 10.5V18.5C20 19.33 19.33 20 18.5 20H10.5C9.67 20 9 19.33 9 18.5ZM15 9V5.5C15 4.67 14.33 4 13.5 4H5.5C4.67 4 4 4.67 4 5.5V13.5C4 14.33 4.67 15 5.5 15H9"
+}
+
+/** Machine accents (index = Machine.accent mod size). */
+val ACCENTS = listOf(Color(0xFFB4532F), Color(0xFF2F6B45), Color(0xFF3B5B8C), Color(0xFF8A4B12), Color(0xFF6B4A8C), Color(0xFF2F6B6B))
+fun accent(i: Int) = ACCENTS[i.mod(ACCENTS.size)]
+
+/** Online (green) / offline (grey) / unknown (sand) dot. */
+@Composable
+fun OnlineDot(online: Boolean?, size: Dp = 7.dp) {
+    val c by animateColorAsState(when (online) { true -> Relay.Live; false -> Relay.Offline; null -> Relay.Line }, Motion.soft(), label = "online")
+    Box(Modifier.size(size).background(c, CircleShape))
 }
 
 @Composable
@@ -251,7 +265,7 @@ fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float
     }
 }
 
-/** /api/models, with the hardcoded fallback until (or if never) it answers. */
+/** [api]'s /api/models, with the hardcoded fallback until (or if never) it answers. */
 @Composable
-fun rememberModels(): List<ModelInfo> =
-    produceState(RelayApi.cachedModels ?: FALLBACK_MODELS) { runCatching { RelayApi.models() }.getOrNull()?.let { value = it } }.value
+fun rememberModels(api: RelayApi): List<ModelInfo> =
+    produceState(api.cachedModels ?: FALLBACK_MODELS, api) { value = api.cachedModels ?: FALLBACK_MODELS; runCatching { api.models() }.getOrNull()?.let { value = it } }.value

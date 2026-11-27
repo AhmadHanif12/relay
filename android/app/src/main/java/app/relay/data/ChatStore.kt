@@ -1,6 +1,5 @@
 package app.relay.data
 
-import app.relay.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +32,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 // ponytail: all mutable fields are touched on the main thread only (public calls come from UI,
 // socket callbacks hop to main via scope.launch).
-class ChatStore(val sessionId: String) {
+class ChatStore(private val api: RelayApi, val sessionId: String) {
     private val _state = MutableStateFlow(ChatState())
     val state: StateFlow<ChatState> get() = _state
 
@@ -53,7 +52,7 @@ class ChatStore(val sessionId: String) {
         if (!fetchedStatus) {
             fetchedStatus = true
             scope.launch {
-                fallbackRunning = runCatching { RelayApi.session(sessionId).running }.getOrNull()
+                fallbackRunning = runCatching { api.session(sessionId).running }.getOrNull()
                 recompute()
             }
         }
@@ -80,20 +79,20 @@ class ChatStore(val sessionId: String) {
         val p = Pending(nextPending.getAndIncrement(), text)
         _state.update { it.copy(pending = it.pending + p) }
         try {
-            RelayApi.prompt(sessionId, text)
+            api.prompt(sessionId, text)
         } catch (e: Throwable) {
             _state.update { s -> s.copy(pending = s.pending.filter { it.id != p.id }) }
             throw e
         }
     }
 
-    suspend fun interrupt(): Unit = RelayApi.interrupt(sessionId)
+    suspend fun interrupt(): Unit = api.interrupt(sessionId)
 
     private fun connect() {
         if (!started || ws != null) return
         retry?.cancel()
         // OkHttp maps https:// to wss:// for WebSocket requests.
-        val req = Request.Builder().url("${BuildConfig.BASE_URL}/ws/sessions/$sessionId?after=$lastSeq").build()
+        val req = Request.Builder().url("${api.base}/ws/sessions/$sessionId?after=$lastSeq").build()
         ws = RelayApi.http.newWebSocket(req, Listener())
     }
 
@@ -275,14 +274,30 @@ internal fun parseContext(md: String): ContextReport? {
     )
 }
 
+private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message sub-session")
+private val REPORT_TITLE = Regex("^\\[Sub-session \"(.*)\" \\(")
+
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
 internal fun toItems(events: List<Event>): List<ChatItem> {
     val items = mutableListOf<ChatItem>()
     val tools = HashMap<String, Int>() // tool_use id -> index in items
+    val children = HashMap<String, Int>() // child session id -> index of its card
     for (e in events) {
         val d = e.data.obj
         when (e.type) {
-            "relay_prompt" -> items += ChatItem.User(d.str("text").orEmpty())
+            "relay_prompt" -> {
+                val t = d.str("text").orEmpty()
+                items += if (d.str("from") == "child") ChatItem.Report(REPORT_TITLE.find(t)?.groupValues?.get(1) ?: "sub-session", t)
+                else ChatItem.User(t)
+            }
+            "relay_child" -> {
+                val id = d.str("id") ?: continue
+                val i = children[id]
+                val old = i?.let { items[it] as ChatItem.Child }
+                val c = ChatItem.Child(id, d.str("title") ?: old?.title.orEmpty(), d.str("status") ?: "running",
+                    d.str("summary")?.takeIf { it.isNotEmpty() } ?: old?.summary.orEmpty())
+                if (i == null) { children[id] = items.size; items += c } else items[i] = c
+            }
             "relay_partial_text" -> items += ChatItem.Text(d.str("text").orEmpty())
             "assistant" -> {
                 if (!d.str("parent_tool_use_id").isNullOrEmpty()) continue
@@ -296,9 +311,11 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                         "tool_use" -> {
                             val id = o.str("id").orEmpty()
                             val input = o["input"] ?: JsonObject(emptyMap())
-                            val summary = SUMMARY_KEYS.firstNotNullOfOrNull { input.obj.str(it) } ?: input.toString()
+                            val name = o.str("name").orEmpty()
+                            val keys = if (name in FRIENDLY) listOf("title", "text", "prompt") else SUMMARY_KEYS
+                            val summary = keys.firstNotNullOfOrNull { input.obj.str(it) } ?: input.toString()
                             tools[id] = items.size
-                            items += ChatItem.Tool(id, o.str("name").orEmpty(), summary, pretty.encodeToString(JsonElement.serializer(), input), null)
+                            items += ChatItem.Tool(id, FRIENDLY[name] ?: name, summary, pretty.encodeToString(JsonElement.serializer(), input), null)
                         }
                     }
                 }

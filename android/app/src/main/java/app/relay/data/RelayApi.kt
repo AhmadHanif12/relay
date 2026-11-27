@@ -1,6 +1,5 @@
 package app.relay.data
 
-import app.relay.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
@@ -26,20 +25,32 @@ import java.util.concurrent.TimeUnit
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
- * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running).
+ * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
+ * GET /api/machine, GET /api/sessions/:id/children. One instance per machine base URL ([RelayApi.at]).
  */
 class RelayException(message: String, val code: Int = 0) : Exception(message)
 
-object RelayApi {
-    internal val json = Json { ignoreUnknownKeys = true }
-    /** Shared by REST and the chat WebSocket. */
-    internal val http: OkHttpClient = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
-    private val jsonType = "application/json".toMediaType()
-    private val empty = JsonObject(emptyMap())
+class RelayApi private constructor(val base: String) {
+    companion object {
+        internal val json = Json { ignoreUnknownKeys = true }
+        /** Shared by REST and the chat WebSocket. */
+        internal val http: OkHttpClient = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+        private val probeHttp = http.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
+        private val jsonType = "application/json".toMediaType()
+        private val empty = JsonObject(emptyMap())
+        private val apis = java.util.concurrent.ConcurrentHashMap<String, RelayApi>()
+        fun at(base: String): RelayApi = apis.getOrPut(base) { RelayApi(base) }
+        /** Last /api/models any machine answered, for labels. */
+        // ponytail: one global label cache; machines run the same CLI so labels match.
+        @Volatile var lastModels: List<ModelInfo>? = null
+            internal set
+    }
     @Volatile private var homeDir: String? = null
 
     suspend fun sessions(): List<Session> = get("/api/sessions")
     suspend fun session(id: String): Session = get("/api/sessions/$id")
+    /** 3s timeout: used to validate a URL and as the online probe. */
+    suspend fun machine(): MachineInfo = json.decodeFromString(call("/api/machine", null, client = probeHttp))
     /** null path = $HOME; result.path of that call is the home dir. */
     suspend fun fs(path: String? = null): Dir =
         get("/api/fs" + (path?.let { "?path=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") } ?: ""))
@@ -56,7 +67,7 @@ object RelayApi {
     /** Last successful /api/models, for labels. */
     @Volatile var cachedModels: List<ModelInfo>? = null
         private set
-    suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it }
+    suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it; lastModels = it }
     suspend fun prompt(id: String, text: String) { call("/api/sessions/$id/prompt", buildJsonObject { put("text", text) }) }
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
@@ -67,10 +78,10 @@ object RelayApi {
 
     /** GET when [body] is null, else [method] (POST) it as JSON. Returns the raw response body. */
     // ponytail: blocking execute() on IO, not cancellable mid-flight; switch to enqueue if that matters.
-    private suspend fun call(path: String, body: JsonElement?, method: String = "POST"): String = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(BuildConfig.BASE_URL + path)
+    private suspend fun call(path: String, body: JsonElement?, method: String = "POST", client: OkHttpClient = http): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(base + path)
         if (body != null) req.method(method, body.toString().toRequestBody(jsonType))
-        http.newCall(req.build()).execute().use { r ->
+        client.newCall(req.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
                 val err = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull()

@@ -17,7 +17,15 @@ data class Session(
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
     val live: Boolean = false,
-) { val running get() = status == "running" }
+    @SerialName("parent_id") val parentId: String? = null,
+    @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
+) {
+    val running get() = status == "running"
+    val key get() = "$machineId/$id"
+}
+
+@Serializable
+data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
 
 @Serializable
 data class Dir(val path: String, val parent: String? = null, val dirs: List<String>)
@@ -83,7 +91,7 @@ val MODES = listOf(
     Option("plan", "Plan", "Read-only, proposes a plan"),
     Option("default", "Ask", "Unapproved tools are denied until approvals ship"),
 )
-fun modelLabel(k: String) = (RelayApi.cachedModels ?: FALLBACK_MODELS).find { it.value == k }?.displayName
+fun modelLabel(k: String) = (RelayApi.lastModels ?: FALLBACK_MODELS).find { it.value == k }?.displayName
     ?: FALLBACK_MODELS.find { it.value == k }?.displayName ?: k
 fun modeLabel(k: String) = MODES.find { it.key == k }?.label ?: k
 
@@ -99,6 +107,10 @@ sealed interface ChatItem {
     }
     data class Note(val text: String, val bad: Boolean = false, val mono: Boolean = false) : ChatItem
     data class Context(val report: ContextReport) : ChatItem
+    /** A sub-session this one started (relay_child); one card per child id, latest status. */
+    data class Child(val id: String, val title: String, val status: String, val summary: String) : ChatItem
+    /** Auto-delivered report from a sub-session (relay_prompt from=child). */
+    data class Report(val title: String, val text: String) : ChatItem
 }
 data class ToolResult(val text: String, val error: Boolean)
 data class Pending(val id: Long, val text: String)
@@ -118,4 +130,25 @@ data class ChatState(
 fun withCommand(text: String, name: String): String {
     val rest = if (text.startsWith("/")) text.substringAfter(' ', "") else text
     return "/$name " + rest.trimStart()
+}
+
+/** A sessions-list row: [s] at [depth], or (kids != null) the "N sub-sessions" toggle under [s]. */
+data class TreeRow(val s: Session, val depth: Int, val kids: List<Session>? = null) {
+    val key get() = if (kids != null) "t/${s.key}" else s.key
+}
+/** Sessions whose parent isn't in [all] (or that have none). */
+fun topLevel(all: List<Session>): List<Session> { val ids = all.mapTo(HashSet()) { it.id }; return all.filter { it.parentId == null || it.parentId !in ids } }
+/** [tops] with their children nested under a toggle row; a parent's children show only when [open]. */
+fun sessionTree(tops: List<Session>, all: List<Session>, open: (Session) -> Boolean): List<TreeRow> {
+    val kids = all.groupBy { it.parentId }
+    val out = mutableListOf<TreeRow>()
+    fun walk(s: Session, d: Int) {
+        out += TreeRow(s, d)
+        val c = kids[s.id].orEmpty()
+        if (c.isEmpty()) return
+        out += TreeRow(s, d + 1, c)
+        if (open(s)) c.forEach { walk(it, d + 1) }
+    }
+    tops.forEach { walk(it, 0) }
+    return out
 }

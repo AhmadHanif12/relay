@@ -105,6 +105,8 @@ import androidx.compose.foundation.layout.FlowRow
 import app.relay.data.MODES
 import app.relay.data.Option
 import app.relay.data.RelayApi
+import app.relay.data.Machines
+import androidx.compose.runtime.collectAsState
 import app.relay.data.tilde
 import app.relay.ui.PrimaryButton
 import app.relay.ui.SectionLabel
@@ -121,31 +123,39 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class SheetKind { Model, Effort, Window, Mode, Folder }
+private enum class SheetKind { Machine, Model, Effort, Window, Mode, Folder }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
+fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, sessionId: String) -> Unit) {
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
+    val machines by Machines.list.collectAsState()
+    var machineId by rememberSaveable { mutableStateOf(machines.first().id) }
+    val machine = Machines[machineId]
+    val api = machine.api
 
     var home by remember { mutableStateOf<String?>(null) }
     val recent = remember { mutableStateListOf<String>() }
     var loading by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        val h = launch { home = attempt { RelayApi.home() } }
-        attempt { RelayApi.recentFolders() }?.let { recent.addAll(it) }
+    var picked by rememberSaveable { mutableStateOf<String?>(null) }   // explicit choice (row tap or browser)
+    var browsed by rememberSaveable { mutableStateOf<String?>(null) }  // folder chosen in the browser, shown first
+    var lastMachine by rememberSaveable { mutableStateOf(machineId) }
+    LaunchedEffect(api) {
+        // Folders belong to a machine: switching drops the old choice.
+        if (lastMachine != machine.id) { lastMachine = machine.id; picked = null; browsed = null }
+        loading = true; home = null; recent.clear()
+        val h = launch { home = attempt { api.home() } }
+        attempt { api.recentFolders() }?.let { recent.addAll(it) }
         h.join()
         loading = false
     }
 
-    var picked by rememberSaveable { mutableStateOf<String?>(null) }   // explicit choice (row tap or browser)
-    var browsed by rememberSaveable { mutableStateOf<String?>(null) }  // folder chosen in the browser, shown first
     var model by rememberSaveable { mutableStateOf("opus") }
     var mode by rememberSaveable { mutableStateOf("acceptEdits") }     // never default to bypass
     var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
-    val models = rememberModels()
+    val models = rememberModels(api)
     var prompt by rememberSaveable { mutableStateOf("") }
     var sheet by remember { mutableStateOf<SheetKind?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -160,7 +170,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
 
     var skills by remember { mutableStateOf<List<Command>?>(null) }
     var allSkills by remember { mutableStateOf(false) }
-    LaunchedEffect(folder) { skills = null; skills = folder?.let { f -> attempt { RelayApi.commands(f) } }?.filter { !it.builtin } }
+    LaunchedEffect(folder, api) { skills = null; skills = folder?.let { f -> attempt { api.commands(f) } }?.filter { !it.builtin } }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory).imePadding()) {
         // Header
@@ -175,6 +185,10 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
 
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)) {
+
+            if (machines.size > 1) Section("Machine") {
+                Column(Modifier.fillMaxWidth().card()) { PickerRow("Machine", machine.name, machine.url.substringAfter("://")) { sheet = SheetKind.Machine } }
+            }
 
             Section("Project folder") {
                 Column(Modifier.fillMaxWidth().card().animateContentSize(Motion.snappy())) {
@@ -192,7 +206,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).pressable { sheet = SheetKind.Folder }.padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Glyph(G.PLUS, Relay.Rust, 18.dp)
-                        Text("Browse folders on Alienware", style = Type.rowTitle, color = Relay.Rust)
+                        Text("Browse folders on ${machine.name}", style = Type.rowTitle, color = Relay.Rust)
                     }
                 }
             }
@@ -257,13 +271,13 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
 
         // Bottom bar: imePadding above consumes IME insets, so nav bar padding collapses while typing.
         Box(Modifier.fillMaxWidth().background(Relay.Ivory).navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp)) {
-            StartButton(enabled = canStart, busy = busy) {
+            StartButton(machine.name, enabled = canStart, busy = busy) {
                 val cwd = folder ?: return@StartButton
                 haptic(HapticFeedbackType.LongPress)
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(RelayApi.create(cwd, model, mode, prompt.trim(), effort, window).id)
+                        onStarted(machine.id, api.create(cwd, model, mode, prompt.trim(), effort, window).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false
@@ -274,11 +288,12 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (String) -> Unit) {
     }
 
     when (sheet) {
+        SheetKind.Machine -> OptionSheet("Machine", machines.map { Option(it.id, it.name, it.url.substringAfter("://")) }, machine.id, onDismiss = { sheet = null }) { machineId = it }
         SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { model = it }
         SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { effort = it.ifEmpty { null } }
         SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }
         SheetKind.Mode -> OptionSheet("Permissions", MODES, mode, onDismiss = { sheet = null }) { mode = it }
-        SheetKind.Folder -> FolderSheet(start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }
+        SheetKind.Folder -> FolderSheet(api, start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }
         null -> {}
     }
 }
@@ -325,7 +340,7 @@ private fun FolderSkeleton() {
 
 /** Rust button like [PrimaryButton] but with a crossfading label (idle ↔ "Starting…"). */
 @Composable
-private fun StartButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
+private fun StartButton(machineName: String, enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
     val bg by animateColorAsState(if (enabled || busy) Relay.Rust else Relay.Rust.copy(alpha = 0.45f), label = "bg")
     Box(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(16.dp)).background(bg).pressable(enabled, onClick = onClick),
         contentAlignment = Alignment.Center) {
@@ -334,7 +349,7 @@ private fun StartButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
                 (slideOutVertically(Motion.snappy()) { -it } + fadeOut(Motion.snappy()))
         }) { b ->
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (b) "Starting…" else "Start on Alienware", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (b) "Starting…" else "Start on $machineName", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 if (!b) Glyph(G.ARROW, Color.White, 18.dp, stroke = 2f)
             }
         }
@@ -343,7 +358,7 @@ private fun StartButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FolderSheet(start: String?, home: String?, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
@@ -358,7 +373,7 @@ private fun FolderSheet(start: String?, home: String?, onDismiss: () -> Unit, on
 
     LaunchedEffect(path, reload) {
         failed = false
-        try { dir = RelayApi.fs(path) } catch (e: CancellationException) { throw e } catch (e: Exception) { failed = true }
+        try { dir = api.fs(path) } catch (e: CancellationException) { throw e } catch (e: Exception) { failed = true }
         refreshing = false
     }
     fun go(p: String, fwd: Boolean) { haptic(HapticFeedbackType.TextHandleMove); forward = fwd; dir = null; failed = false; path = p }

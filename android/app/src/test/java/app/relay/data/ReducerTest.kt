@@ -108,4 +108,43 @@ class ReducerTest {
         })))
         assertEquals(listOf(ChatItem.Context(r)), items)
     }
+
+    @Test fun reducesSubSessions() {
+        val report = "[Sub-session \"pong\" (c1) finished]\n\nPONG"
+        val items = toItems(listOf(
+            ev(1, "relay_prompt", """{"text":"go","from":"user"}"""),
+            ev(2, "assistant", """{"message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__relay__start_session","input":{"prompt":"Reply PONG","title":"pong"}}]}}"""),
+            ev(3, "relay_child", """{"id":"c1","title":"pong","status":"running"}"""),
+            ev(4, "relay_child", """{"id":"c2","title":"other","status":"running"}"""),
+            ev(5, "relay_child", """{"id":"c1","title":"pong","status":"idle","summary":"PONG"}"""),
+            ev(6, "relay_prompt", Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(),
+                kotlinx.serialization.json.buildJsonObject { put("text", kotlinx.serialization.json.JsonPrimitive(report)); put("from", kotlinx.serialization.json.JsonPrimitive("child")) })),
+            ev(7, "relay_child", """{"id":"c2","status":"error"}"""),
+        ))
+        assertEquals(listOf(
+            ChatItem.User("go"),
+            ChatItem.Tool("t1", "Start sub-session", "pong", "{\n  \"prompt\": \"Reply PONG\",\n  \"title\": \"pong\"\n}", null),
+            ChatItem.Child("c1", "pong", "idle", "PONG"),
+            ChatItem.Child("c2", "other", "error", ""),
+            ChatItem.Report("pong", report),
+        ), items)
+    }
+
+    @Test fun normalizesMachineUrls() {
+        val k = "https://alienware.tail26f3eb.ts.net"
+        assertEquals("https://box.tail26f3eb.ts.net", normalizeMachineUrl(" box ", k))
+        assertEquals("https://box.other.ts.net", normalizeMachineUrl("box.other.ts.net/", k))
+        assertEquals("http://10.0.0.2:8787", normalizeMachineUrl("http://10.0.0.2:8787/api", k))
+        assertEquals(null, normalizeMachineUrl("  ", k))
+    }
+
+    @Test fun nestsSubSessions() {
+        fun s(id: String, parent: String? = null) = Session(id, "/", id, "opus", "default", status = "idle", createdAt = 0, updatedAt = 0, parentId = parent)
+        val all = listOf(s("a"), s("b", "a"), s("c", "b"), s("d", "gone"))
+        val tops = topLevel(all)
+        assertEquals(listOf("a", "d"), tops.map { it.id })
+        assertEquals(listOf("a", "t/a"), sessionTree(tops.take(1), all) { false }.map { (if (it.kids != null) "t/" else "") + it.s.id })
+        assertEquals(listOf("a:0", "t/a:1", "b:1", "t/b:2", "c:2"),
+            sessionTree(tops.take(1), all) { true }.map { (if (it.kids != null) "t/" else "") + it.s.id + ":" + it.depth })
+    }
 }

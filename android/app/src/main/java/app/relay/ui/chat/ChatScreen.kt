@@ -80,6 +80,8 @@ import kotlinx.serialization.json.put
 import app.relay.data.ChatItem
 import app.relay.data.ChatStore
 import app.relay.data.RelayApi
+import app.relay.data.Machines
+import app.relay.ui.RunningRing
 import app.relay.data.Session
 import app.relay.data.modeLabel
 import app.relay.data.modelLabel
@@ -103,19 +105,22 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 @Composable
-fun ChatScreen(sessionId: String, onBack: () -> Unit) {
+fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen: (String) -> Unit, onParent: (String) -> Unit) {
+    val api = remember(machineId) { Machines[machineId].api }
     // ponytail: remember, not ViewModel; a config change reconnects and replays, which the store handles.
-    val store = remember(sessionId) { ChatStore(sessionId) }
+    val store = remember(api, sessionId) { ChatStore(api, sessionId) }
     DisposableEffect(store) { store.start(); onDispose { store.stop() } }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.poke() }
     val state by store.state.collectAsState()
     var session by remember(sessionId) { mutableStateOf<Session?>(null) }
-    LaunchedEffect(sessionId) { runCatching { RelayApi.session(sessionId) }.getOrNull()?.let { session = it } }
+    LaunchedEffect(sessionId) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it } }
+    val parentId = session?.parentId
+    val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
-    val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { RelayApi.commands(cwd) }.getOrNull() ?: emptyList() }
-    val models = rememberModels()
+    val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
+    val models = rememberModels(api)
     var settingsOpen by remember { mutableStateOf(false) }
-    val home by produceState<String?>(null) { value = runCatching { RelayApi.home() }.getOrNull() }
+    val home by produceState<String?>(null) { value = runCatching { api.home() }.getOrNull() }
 
     val haptic = rememberHaptics()
     val scope = rememberCoroutineScope()
@@ -189,14 +194,14 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         session = optimistic(before)
         haptic(HapticFeedbackType.TextHandleMove)
         scope.launch {
-            try { session = RelayApi.patch(sessionId, buildJsonObject(body)) }
+            try { session = api.patch(sessionId, buildJsonObject(body)) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { session = before; flash(e.message ?: "Couldn't change settings") }
         }
     }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header(sessionId, session, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
+        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.title ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -207,7 +212,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
             ) {
                 itemsIndexed(state.items, key = { i, _ -> i }, contentType = { _, it -> it::class }) { i, it ->
                     val fresh = remember { i >= baseline && animated.add(i) }
-                    ItemView(it, fresh, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
+                    ItemView(it, fresh, onOpen, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
                 }
                 items(state.pending, key = { "p${it.id}" }) {
                     UserBubble(it.text, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
@@ -270,7 +275,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     }
 
     val s = session
-    if (settingsOpen && s != null) SettingsSheet(s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
+    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
         val info = models.find { it.value == m }
         val drop = s.effort != null && info != null && s.effort !in info.efforts
         change({ it.copy(model = m, effort = if (drop) null else it.effort) }) { put("model", m); if (drop) put("effort", JsonNull) }
@@ -284,7 +289,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
-    s: Session, models: List<ModelInfo>, onDismiss: () -> Unit,
+    api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -292,7 +297,7 @@ private fun SettingsSheet(
     var ctx by remember { mutableStateOf<ContextUsage?>(null) }
     var ctxMsg by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        try { ctx = RelayApi.context(s.id) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        try { ctx = api.context(s.id) } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ctxMsg = if ((e as? RelayException)?.code == 409) "Send a message to load context" else e.message ?: "Couldn't load context"
         }
     }
@@ -337,7 +342,7 @@ private fun SettingsSheet(
 // ---------------------------------------------------------------- header
 
 @Composable
-private fun Header(sessionId: String, session: Session?, modelName: String?, home: String?, connected: Boolean, connects: Int, onBack: () -> Unit, onSettings: () -> Unit) {
+private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, onBack: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -348,9 +353,12 @@ private fun Header(sessionId: String, session: Session?, modelName: String?, hom
             Modifier.pressable(onClick = onBack).size(44.dp).semantics { contentDescription = "Back to sessions" },
             contentAlignment = Alignment.Center,
         ) { Glyph(BACK, 22.dp, Relay.Ink) }
-        Column(Modifier.weight(1f).pressable(onClick = onSettings).semantics { contentDescription = "Session settings" }) {
+        Column(Modifier.weight(1f)) {
+            if (parentTitle != null) Text("↑ $parentTitle", Modifier.pressable(enabled = onParent != null) { onParent?.invoke() }.padding(bottom = 1.dp),
+                style = Type.small.copy(fontSize = 12.sp, color = Relay.Rust, fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.fillMaxWidth().pressable(onClick = onSettings).semantics { contentDescription = "Session settings" }) {
             Text(
-                session?.title ?: " ", Modifier.sharedTitle(sessionId),
+                session?.title ?: " ", Modifier.sharedTitle(sharedKey),
                 style = TextStyle(fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Relay.Ink),
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
@@ -364,6 +372,7 @@ private fun Header(sessionId: String, session: Session?, modelName: String?, hom
                     style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
         }
     }
 }
@@ -405,7 +414,7 @@ private fun Modifier.entrance(
 }
 
 @Composable
-private fun ItemView(it: ChatItem, fresh: Boolean, modifier: Modifier) {
+private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(it.text, modifier)
@@ -420,6 +429,52 @@ private fun ItemView(it: ChatItem, fresh: Boolean, modifier: Modifier) {
             style = Type.small.copy(color = if (it.bad) Relay.Bad else Relay.Muted),
         )
         is ChatItem.Context -> ContextCard(it.report, modifier.entrance(fresh))
+        is ChatItem.Child -> ChildCard(it, modifier.entrance(fresh)) { onOpen(it.id) }
+        is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
+    }
+}
+
+/** A sub-session: status, title, 2-line summary (tap to expand); tap the header to open it. */
+@Composable
+private fun ChildCard(c: ChatItem.Child, modifier: Modifier, onOpen: () -> Unit) {
+    var open by rememberSaveable(c.id) { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().card(14.dp).animateContentSize(Motion.snappy())) {
+        Row(Modifier.pressable(onClick = onOpen).fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                AnimatedContent(c.status, label = "child", transitionSpec = { (scaleIn(Motion.bouncy(), 0.6f) + fadeIn()) togetherWith (scaleOut(Motion.snappy(), 0.6f) + fadeOut()) }) { st ->
+                    when (st) {
+                        "running" -> RunningRing(24.dp)
+                        "error" -> Box(Modifier.size(22.dp).clip(CircleShape).background(Relay.BadTint), contentAlignment = Alignment.Center) { Glyph(X_MARK, 12.dp, Relay.Bad) }
+                        else -> Box(Modifier.size(22.dp).clip(CircleShape).background(Relay.OkTint), contentAlignment = Alignment.Center) { Glyph(CHECK, 13.dp, Relay.Ok) }
+                    }
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Sub-session", style = Type.small.copy(fontSize = 11.sp))
+                Text(c.title, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = Relay.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.width(8.dp))
+            Glyph(CHEVRON, 14.dp, Relay.Muted)
+        }
+        if (c.summary.isNotEmpty()) Text(c.summary,
+            Modifier.fillMaxWidth().drawBehind { drawLine(Relay.Sand, Offset.Zero, Offset(size.width, 0f), 1.dp.toPx()) }
+                .pressable { open = !open }.padding(horizontal = 12.dp, vertical = 9.dp),
+            style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp, color = Relay.Body),
+            maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The auto-delivered child report: the card above already shows it, so collapsed by default. */
+@Composable
+private fun ReportNote(r: ChatItem.Report, modifier: Modifier) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().animateContentSize(Motion.snappy()), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text((if (open) "▾ " else "▸ ") + "Report from sub-session ${r.title}", Modifier.clip(CircleShape).pressable { open = !open }.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (open) Text(r.text, Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 12.dp, vertical = 9.dp),
+            style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp, color = Relay.Body))
     }
 }
 
@@ -727,6 +782,8 @@ private val CHEVRON = listOf(floatArrayOf(9f, 6f, 15f, 12f, 9f, 18f))
 private val UP = listOf(floatArrayOf(12f, 19f, 12f, 5f), floatArrayOf(6f, 11f, 12f, 5f, 18f, 11f))
 private val DOWN = listOf(floatArrayOf(12f, 5f, 12f, 19f), floatArrayOf(6f, 13f, 12f, 19f, 18f, 13f))
 private val TERMINAL = listOf(floatArrayOf(5f, 8f, 9f, 12f, 5f, 16f), floatArrayOf(12f, 16f, 19f, 16f))
+private val CHECK = listOf(floatArrayOf(5f, 12.5f, 10f, 17f, 19f, 7f))
+private val X_MARK = listOf(floatArrayOf(6f, 6f, 18f, 18f), floatArrayOf(18f, 6f, 6f, 18f))
 private val FILE = listOf(floatArrayOf(14f, 3f, 6f, 3f, 6f, 21f, 18f, 21f, 18f, 7f, 14f, 3f), floatArrayOf(14f, 3f, 14f, 7f, 18f, 7f))
 
 @Composable

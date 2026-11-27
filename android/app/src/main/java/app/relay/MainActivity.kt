@@ -16,7 +16,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import app.relay.ui.LocalNavScope
 import app.relay.ui.LocalSharedScope
+import app.relay.data.Machines
 import app.relay.ui.chat.ChatScreen
+import app.relay.ui.machines.MachinesScreen
 import app.relay.ui.newsession.NewSessionScreen
 import app.relay.ui.sessions.SessionsScreen
 import app.relay.ui.theme.Motion
@@ -28,6 +30,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        Machines.init(applicationContext)
         setContent {
             RelayTheme {
                 val nav = rememberNavController()
@@ -42,18 +45,24 @@ class MainActivity : ComponentActivity() {
                         ) {
                             composable("sessions") {
                                 CompositionLocalProvider(LocalNavScope provides this) {
-                                    SessionsScreen(onOpen = { nav.navigate("chat/$it") }, onNew = { nav.navigate("new") })
+                                    SessionsScreen(onOpen = { nav.navigate("chat/${it.machineId}/${it.id}") }, onNew = { nav.navigate("new") },
+                                        onMachines = { nav.navigate("machines") })
                                 }
                             }
                             composable("new") {
                                 CompositionLocalProvider(LocalNavScope provides this) {
                                     NewSessionScreen(onClose = { nav.popBackStack() },
-                                        onStarted = { id -> nav.navigate("chat/$id") { popUpTo("sessions") } })
+                                        onStarted = { m, id -> nav.navigate("chat/$m/$id") { popUpTo("sessions") } })
                                 }
                             }
-                            composable("chat/{id}") { entry ->
+                            composable("machines") { MachinesScreen(onBack = { nav.popBackStack() }) }
+                            composable("chat/{machine}/{id}") { entry ->
+                                val m = entry.arguments!!.getString("machine")!!
                                 CompositionLocalProvider(LocalNavScope provides this) {
-                                    ChatScreen(sessionId = entry.arguments!!.getString("id")!!, onBack = { nav.popBackStack() })
+                                    ChatScreen(m, entry.arguments!!.getString("id")!!, onBack = { nav.popBackStack() },
+                                        onOpen = { nav.navigate("chat/$m/$it") },
+                                        // Came from the parent's card: go back to it rather than stacking another copy.
+                                        onParent = { p -> if (nav.previousBackStackEntry?.arguments?.getString("id") == p) nav.popBackStack() else nav.navigate("chat/$m/$p") })
                                 }
                             }
                         }

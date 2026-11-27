@@ -57,8 +57,23 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import app.relay.data.RelayApi
+import app.relay.data.Machine
+import app.relay.data.Machines
 import app.relay.data.Session
+import app.relay.data.TreeRow
+import app.relay.data.sessionTree
+import app.relay.data.topLevel
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import app.relay.data.modelLabel
 import app.relay.data.tilde
 import app.relay.ui.*
@@ -75,32 +90,44 @@ import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------- state
 
+/** One machine's last load. [error] set = offline (sessions are the last good list, if any). */
+data class MachineSessions(val sessions: List<Session>?, val error: String?, val home: String?)
+
 class SessionsViewModel : ViewModel() {
-    var sessions by mutableStateOf<List<Session>?>(null); private set
-    var error by mutableStateOf<String?>(null); private set
-    var home by mutableStateOf<String?>(null); private set
+    var byMachine by mutableStateOf<Map<String, MachineSessions>>(emptyMap()); private set
+    var loaded by mutableStateOf(false); private set
     var refreshing by mutableStateOf(false); private set
+    var filter by mutableStateOf<String?>(null) // machine id, null = all
+    val expanded = mutableStateListOf<String>() // parent session keys
     val toasts = Channel<String>(Channel.BUFFERED)
 
     /** Header/FAB entrance plays once per VM, not on every return from chat. */
     var intro = true
-    /** Ids present in the first successful load get the staggered entrance; [entered] marks it done. */
+    /** Keys present in the first successful load get the staggered entrance; [entered] marks it done. */
     var staggerIds: Set<String> = emptySet(); private set
     val entered = HashSet<String>()
-    // ponytail: ids archived this session stay hidden so an in-flight poll can't resurrect them.
+    // ponytail: keys archived this session stay hidden so an in-flight poll can't resurrect them.
     private val archived = HashSet<String>()
 
+    /** All machines in parallel. */
     suspend fun load() {
-        try {
-            if (home == null) home = RelayApi.home()
-            val list = RelayApi.sessions().filter { it.id !in archived }
-            if (sessions == null) staggerIds = list.mapTo(HashSet()) { it.id }
-            sessions = list
-            error = null
+        val res = coroutineScope { Machines.list.value.map { m -> async { m.id to loadOne(m) } }.awaitAll().toMap() }
+        if (!loaded && res.values.any { it.sessions != null }) {
+            staggerIds = res.values.flatMap { it.sessions.orEmpty() }.mapTo(HashSet()) { it.key }
+            loaded = true
+        }
+        byMachine = res
+    }
+
+    private suspend fun loadOne(m: Machine): MachineSessions {
+        val prev = byMachine[m.id]
+        return try {
+            val home = prev?.home ?: m.api.home()
+            MachineSessions(m.api.sessions().map { it.copy(machineId = m.id) }.filter { it.key !in archived }, null, home)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.message ?: e.javaClass.simpleName
+            MachineSessions(prev?.sessions, e.message ?: e.javaClass.simpleName, prev?.home)
         }
     }
 
@@ -109,15 +136,15 @@ class SessionsViewModel : ViewModel() {
     }
 
     fun archive(s: Session) {
-        archived += s.id
-        sessions = sessions?.filter { it.id != s.id }
+        archived += s.key
+        byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.filter { it.key != s.key }) }
         viewModelScope.launch {
             try {
-                RelayApi.archive(s.id)
+                Machines[s.machineId].api.archive(s.id)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                archived -= s.id
+                archived -= s.key
                 toasts.trySend("Couldn't archive: ${e.message ?: "unknown error"}")
                 load()
             }
@@ -127,7 +154,7 @@ class SessionsViewModel : ViewModel() {
     fun stop(s: Session) {
         viewModelScope.launch {
             try {
-                RelayApi.interrupt(s.id)
+                Machines[s.machineId].api.interrupt(s.id)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -144,10 +171,11 @@ private val ACTIONS_W = 152.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
+fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () -> Unit) {
     val vm: SessionsViewModel = viewModel()
+    val machines by Machines.list.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle) {
+    LaunchedEffect(lifecycle, machines) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) { vm.load(); delay(4000) }
         }
@@ -163,12 +191,11 @@ fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
         if (fabIn.value < 1f) { delay(150); fabIn.animateTo(1f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow)) }
     }
 
-    val sessions = vm.sessions
-    val loading = sessions == null && vm.error == null
-    val running = sessions.orEmpty().filter { it.running }
-    val recent = sessions.orEmpty().filter { !it.running }
+    val multi = machines.size > 1
+    val filter = vm.filter?.takeIf { f -> machines.any { it.id == f } }
     var openRow by remember { mutableStateOf<String?>(null) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val isOpen: (Session) -> Boolean = { it.key in vm.expanded }
 
     val pull = rememberPullToRefreshState()
     val spin = remember { Animatable(0f) }
@@ -179,7 +206,7 @@ fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
     Box(Modifier.fillMaxSize().background(Relay.Ivory)) {
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.statusBarsPadding().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 12.dp),
+                Modifier.statusBarsPadding().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -187,8 +214,12 @@ fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
                     val v = sparkIn.value
                     rotationZ = -90f * (1f - v); scaleX = 0.6f + 0.4f * v; scaleY = scaleX
                 })
-                Text("Relay", style = Type.screenTitle, color = Relay.Ink)
+                Text("Relay", style = Type.screenTitle, color = Relay.Ink, modifier = Modifier.weight(1f))
+                Box(Modifier.size(44.dp).clip(CircleShape).pressable(onClick = onMachines).semantics { contentDescription = "Machines" },
+                    contentAlignment = Alignment.Center) { Glyph(G.SERVER, Relay.Ink, 22.dp) }
             }
+
+            if (multi) FilterChips(machines, filter) { vm.filter = it }
 
             PullToRefreshBox(
                 isRefreshing = vm.refreshing,
@@ -214,26 +245,66 @@ fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 120.dp + navBottom),
                 ) {
-                    vm.error?.let { msg ->
-                        item("error") { ErrorBanner(msg, Modifier.animateItem().padding(bottom = 20.dp)) }
-                    }
-                    item("label-running") { SectionLabel("Running", Modifier.animateItem().padding(start = 4.dp, bottom = 8.dp)) }
-                    when {
-                        loading -> item("sk-running") { SkeletonCard(1, Modifier.animateItem()) }
-                        sessions != null && running.isEmpty() -> item("empty-running") {
-                            Text("Nothing running on this machine.", style = Type.small.copy(fontSize = 13.sp),
-                                modifier = Modifier.animateItem().fillMaxWidth().card().padding(16.dp))
+                    var gi = 0 // global row index, for the stagger delay
+                    fun group(rows: List<TreeRow>, home: String?) {
+                        val base = gi; gi += rows.size
+                        itemsIndexed(rows, key = { _, r -> r.key }, contentType = { _, r -> if (r.kids != null) "toggle" else "row" }) { i, r ->
+                            val m = Modifier.animateItem()
+                            if (r.kids != null) ToggleRow(r, i == 0, i == rows.lastIndex, r.s.key in vm.expanded, m) {
+                                if (!vm.expanded.remove(r.s.key)) vm.expanded += r.s.key
+                            } else ListRow(vm, r.s, r.depth, home, i, base + i, rows.lastIndex, openRow, { openRow = it }, onOpen, m)
                         }
                     }
-                    itemsIndexed(running, key = { _, s -> s.id }, contentType = { _, _ -> "row" }) { i, s ->
-                        ListRow(vm, s, i, i, running.lastIndex, openRow, { openRow = it }, onOpen, Modifier.animateItem())
-                    }
-                    if (loading || recent.isNotEmpty()) {
-                        item("label-recent") { SectionLabel("Recent", Modifier.animateItem().padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
-                    }
-                    if (loading) item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
-                    itemsIndexed(recent, key = { _, s -> s.id }, contentType = { _, _ -> "row" }) { i, s ->
-                        ListRow(vm, s, i, running.size + i, recent.lastIndex, openRow, { openRow = it }, onOpen, Modifier.animateItem())
+                    if (!multi) {
+                        val m = machines.first()
+                        val st = vm.byMachine[m.id]
+                        val all = st?.sessions
+                        val loading = all == null && st?.error == null
+                        val tops = topLevel(all.orEmpty())
+                        val running = sessionTree(tops.filter { it.running }, all.orEmpty(), isOpen)
+                        val recent = sessionTree(tops.filter { !it.running }, all.orEmpty(), isOpen)
+                        st?.error?.let { msg ->
+                            item("error") { ErrorBanner(m.name, msg, Modifier.animateItem().padding(bottom = 20.dp)) }
+                        }
+                        item("label-running") { SectionLabel("Running", Modifier.animateItem().padding(start = 4.dp, bottom = 8.dp)) }
+                        when {
+                            loading -> item("sk-running") { SkeletonCard(1, Modifier.animateItem()) }
+                            all != null && running.isEmpty() -> item("empty-running") {
+                                Text("Nothing running on this machine.", style = Type.small.copy(fontSize = 13.sp),
+                                    modifier = Modifier.animateItem().fillMaxWidth().card().padding(16.dp))
+                            }
+                        }
+                        group(running, st?.home)
+                        if (loading || recent.isNotEmpty()) {
+                            item("label-recent") { SectionLabel("Recent", Modifier.animateItem().padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
+                        }
+                        if (loading) item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
+                        group(recent, st?.home)
+                    } else machines.filter { filter == null || it.id == filter }.forEachIndexed { mi, m ->
+                        val st = vm.byMachine[m.id]
+                        val all = st?.sessions.orEmpty()
+                        val offline = st?.error != null
+                        item("h/${m.id}") {
+                            MachineHeader(m, online = st?.let { !offline }, running = all.count { it.running },
+                                Modifier.animateItem().padding(start = 4.dp, top = if (mi == 0) 0.dp else 24.dp, bottom = 8.dp))
+                        }
+                        when {
+                            st == null -> item("sk/${m.id}") { SkeletonCard(2, Modifier.animateItem()) }
+                            offline -> item("off/${m.id}") {
+                                Column(Modifier.animateItem().fillMaxWidth().card().padding(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("Offline", style = Type.body.copy(fontSize = 13.sp, color = Relay.Muted, fontWeight = FontWeight.Medium))
+                                    Text(st.error.orEmpty(), style = Type.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            all.isEmpty() -> item("empty/${m.id}") {
+                                Text("No sessions on this machine.", style = Type.small.copy(fontSize = 13.sp),
+                                    modifier = Modifier.animateItem().fillMaxWidth().card().padding(16.dp))
+                            }
+                            else -> {
+                                val tops = topLevel(all)
+                                group(sessionTree(tops.filter { it.running } + tops.filter { !it.running }, all, isOpen), st.home)
+                            }
+                        }
                     }
                 }
             }
@@ -266,20 +337,68 @@ fun SessionsScreen(onOpen: (String) -> Unit, onNew: () -> Unit) {
     }
 }
 
+@Composable
+private fun FilterChips(machines: List<Machine>, selected: String?, onSelect: (String?) -> Unit) {
+    val haptic = rememberHaptics()
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        (listOf<Machine?>(null) + machines).forEach { m ->
+            val on = selected == m?.id
+            val bg by animateColorAsState(if (on) Relay.Ink else Color.White, Motion.soft(), label = "chip")
+            Text(m?.name ?: "All", Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
+                .pressable { haptic(HapticFeedbackType.TextHandleMove); onSelect(m?.id) }.padding(horizontal = 14.dp, vertical = 7.dp),
+                style = Type.small.copy(fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun MachineHeader(m: Machine, online: Boolean?, running: Int, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.size(8.dp).clip(RoundedCornerShape(2.dp)).background(accent(m.accent)))
+        SectionLabel(m.name)
+        OnlineDot(online)
+        if (running > 0) Text("$running running", style = Type.small.copy(fontSize = 12.sp, color = Relay.Amber))
+    }
+}
+
+/** "N sub-sessions · M running" under a parent; expands its children. */
+@Composable
+private fun ToggleRow(r: TreeRow, first: Boolean, last: Boolean, open: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val kids = r.kids.orEmpty()
+    val run = kids.count { it.running }
+    val rot by animateFloatAsState(if (open) 90f else 0f, Motion.snappy(), label = "chev")
+    Row(modifier.fillMaxWidth().cardSlice(first, last).treeLine(r.depth).pressable(onClick = onClick).heightIn(min = 40.dp)
+        .padding(start = 14.dp + INDENT * r.depth, end = 14.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("${kids.size} sub-session${if (kids.size == 1) "" else "s"}", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Body))
+        if (run > 0) Text("· $run running", style = Type.small.copy(color = Relay.Amber))
+        Spacer(Modifier.weight(1f))
+        Box(Modifier.graphicsLayer { rotationZ = rot }) { Glyph(G.CHEVRON, size = 14.dp) }
+    }
+}
+
+private val INDENT = 28.dp
+/** Thin vertical line under the parent's icon for rows at [depth] >= 1. */
+private fun Modifier.treeLine(depth: Int): Modifier = if (depth == 0) this else drawBehind {
+    val x = (32.dp + INDENT * (depth - 1)).toPx()
+    drawLine(Relay.Line, Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+}
+
 /** Glue between the list and [SessionRow]; keeps the LazyColumn DSL readable. */
 @Composable
 private fun ListRow(
-    vm: SessionsViewModel, s: Session, i: Int, globalIndex: Int, lastIndex: Int,
-    openRow: String?, setOpenRow: (String?) -> Unit, onOpen: (String) -> Unit, modifier: Modifier,
+    vm: SessionsViewModel, s: Session, depth: Int, home: String?, i: Int, globalIndex: Int, lastIndex: Int,
+    openRow: String?, setOpenRow: (String?) -> Unit, onOpen: (Session) -> Unit, modifier: Modifier,
 ) {
-    val stagger = s.id in vm.staggerIds && s.id !in vm.entered
+    val stagger = s.key in vm.staggerIds && s.key !in vm.entered
     SessionRow(
-        s = s, home = vm.home, first = i == 0, last = i == lastIndex,
+        s = s, depth = depth, home = home, first = i == 0, last = i == lastIndex,
         enterDelayMs = if (stagger) globalIndex * 45L else null,
-        onEntered = { vm.entered += s.id },
-        isOpenRow = openRow == s.id,
-        onReveal = { open -> setOpenRow(if (open) s.id else if (openRow == s.id) null else openRow) },
-        onOpen = onOpen, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) },
+        onEntered = { vm.entered += s.key },
+        isOpenRow = openRow == s.key,
+        onReveal = { open -> setOpenRow(if (open) s.key else if (openRow == s.key) null else openRow) },
+        onOpen = { onOpen(s) }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) },
         modifier = modifier,
     )
 }
@@ -288,10 +407,10 @@ private fun ListRow(
 
 @Composable
 private fun SessionRow(
-    s: Session, home: String?, first: Boolean, last: Boolean,
+    s: Session, depth: Int, home: String?, first: Boolean, last: Boolean,
     enterDelayMs: Long?, onEntered: () -> Unit,
     isOpenRow: Boolean, onReveal: (Boolean) -> Unit,
-    onOpen: (String) -> Unit, onStop: () -> Unit, onArchive: () -> Unit,
+    onOpen: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit,
     modifier: Modifier,
 ) {
     val density = LocalDensity.current
@@ -368,10 +487,11 @@ private fun SessionRow(
                     onDragStarted = { job[0]?.cancel() },
                     onDragStopped = { v -> snap(when { v < -1000f -> true; v > 1000f -> false; else -> x < -wPx * 0.35f }, v) },
                 )
-                .pressable { if (open) snap(false) else onOpen(s.id) }
+                .pressable { if (open) snap(false) else onOpen() }
                 .background(Color.White)
+                .treeLine(depth)
                 .heightIn(min = 64.dp)
-                .padding(14.dp),
+                .padding(start = 14.dp + INDENT * depth, top = 14.dp, end = 14.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -382,7 +502,7 @@ private fun SessionRow(
 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(s.title, style = Type.rowTitle.copy(fontWeight = if (run) FontWeight.SemiBold else FontWeight.Medium),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.sharedTitle(s.id))
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.sharedTitle(s.key))
                 Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (run) Text("Working…", style = Type.small.copy(color = Relay.Amber))
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))
@@ -467,13 +587,13 @@ private fun SkeletonCard(rows: Int, modifier: Modifier) {
 }
 
 @Composable
-private fun ErrorBanner(message: String, modifier: Modifier) {
+private fun ErrorBanner(name: String, message: String, modifier: Modifier) {
     val shape = RoundedCornerShape(16.dp)
     Column(
         modifier.fillMaxWidth().clip(shape).background(Color.White).border(1.dp, Color(0xFFF0C9B4), shape).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("Can't reach the Alienware.", style = Type.body.copy(fontSize = 13.sp, color = Relay.Bad, fontWeight = FontWeight.Medium))
+        Text("Can't reach $name.", style = Type.body.copy(fontSize = 13.sp, color = Relay.Bad, fontWeight = FontWeight.Medium))
         Text(message, style = Type.small, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
 }

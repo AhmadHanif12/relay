@@ -1,0 +1,202 @@
+package app.relay.ui.machines
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import app.relay.data.Machine
+import app.relay.data.Machines
+import app.relay.data.RelayApi
+import app.relay.data.normalizeMachineUrl
+import app.relay.ui.*
+import app.relay.ui.theme.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private const val INSTALL = "gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh"
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MachinesScreen(onBack: () -> Unit) {
+    val machines by Machines.list.collectAsState()
+    val online = remember { mutableStateMapOf<String, Boolean>() } // by url
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                Machines.list.value.map { it.url }.distinct().forEach { u ->
+                    launch { online[u] = try { RelayApi.at(u).machine(); true } catch (e: CancellationException) { throw e } catch (e: Exception) { false } }
+                }
+                delay(10_000)
+            }
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val haptic = rememberHaptics()
+    val clipboard = LocalClipboardManager.current
+    var editing by remember { mutableStateOf<Machine?>(null) }
+    var input by remember { mutableStateOf(TextFieldValue()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf(false) }
+
+    fun add() {
+        val url = normalizeMachineUrl(input.text, machines.firstOrNull()?.url) ?: return
+        machines.find { it.url == url }?.let { error = "Already added as ${it.name}"; return }
+        busy = true; error = null
+        scope.launch {
+            try {
+                val info = RelayApi.at(url).machine()
+                Machines.add(info.name.replaceFirstChar(Char::uppercase), url)
+                online[url] = true
+                input = TextFieldValue()
+                haptic(HapticFeedbackType.LongPress)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                error = "Couldn't reach $url: ${e.message ?: e.javaClass.simpleName}"
+            }
+            busy = false
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(Relay.Ivory).imePadding()) {
+        Row(Modifier.statusBarsPadding().padding(start = 8.dp, end = 20.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(44.dp).clip(CircleShape).pressable(onClick = onBack), contentAlignment = Alignment.Center) {
+                Glyph("M15 5L8 12L15 19", Relay.Ink, 22.dp, stroke = 2f)
+            }
+            Spacer(Modifier.width(4.dp))
+            Text("Machines", style = Type.sheetTitle, color = Relay.Ink)
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp).navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionLabel("Your machines")
+            Column(Modifier.fillMaxWidth().card().animateContentSize(Motion.snappy())) {
+                machines.forEachIndexed { i, m ->
+                    key(m.id) {
+                        if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).stagger(i).pressable { editing = m }.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(Modifier.size(32.dp).clip(RoundedCornerShape(10.dp)).background(accent(m.accent)), contentAlignment = Alignment.Center) {
+                                Text(m.name.take(1).uppercase(), color = Color.White, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(m.name, style = Type.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(m.url.substringAfter("://"), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OnlineDot(online[m.url], 8.dp)
+                            Glyph(G.CHEVRON, size = 16.dp)
+                        }
+                    }
+                }
+            }
+
+            SectionLabel("Add a machine", Modifier.padding(top = 16.dp))
+            Field(input, { input = it; error = null }, "hostname or https://host.tailnet.ts.net", onDone = ::add)
+            AnimatedVisibility(error != null, enter = fadeIn(Motion.snappy()) + expandVertically(Motion.snappy()), exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy())) {
+                Text(error.orEmpty(), style = Type.small.copy(fontSize = 13.sp, color = Relay.Bad))
+            }
+            PrimaryButton(if (busy) "Checking…" else "Add machine", enabled = input.text.isNotBlank() && !busy) { add() }
+
+            SectionLabel("Set up a new machine", Modifier.padding(top = 16.dp))
+            Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Run this on the machine (needs gh and tailscale), then add it above.", style = Type.small)
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Code).padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(INSTALL, Modifier.weight(1f).padding(vertical = 6.dp), style = Type.code.copy(color = Relay.Line))
+                    Box(Modifier.size(40.dp).clip(CircleShape).pressable {
+                        clipboard.setText(AnnotatedString(INSTALL)); haptic(HapticFeedbackType.TextHandleMove)
+                        copied = true; scope.launch { delay(1500); copied = false }
+                    }, contentAlignment = Alignment.Center) { Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else Relay.Line, 18.dp) }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    editing?.let { m -> EditSheet(m, canRemove = machines.size > 1, onDismiss = { editing = null }) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun EditSheet(m: Machine, canRemove: Boolean, onDismiss: () -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // Whole name selected, so typing replaces it.
+    var tf by remember { mutableStateOf(TextFieldValue(m.name, TextRange(0, m.name.length))) }
+    val name = tf.text
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    fun save() { if (name.isNotBlank()) Machines.rename(m.id, name.trim()); scope.hideThen(state, onDismiss) }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).navigationBarsPadding().imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(m.name, style = Type.sheetTitle, color = Relay.Ink)
+            Text(m.url, style = Type.path)
+            Field(tf, { tf = it }, "Name", KeyboardType.Text, Modifier.focusRequester(focus), onDone = ::save)
+            PrimaryButton("Save", enabled = name.isNotBlank()) { save() }
+            if (canRemove) Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(16.dp)).pressable {
+                Machines.remove(m.id); scope.hideThen(state, onDismiss)
+            }, contentAlignment = Alignment.Center) {
+                Text("Remove machine", style = Type.body.copy(fontWeight = FontWeight.Medium, color = Relay.Bad))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Field(value: TextFieldValue, onChange: (TextFieldValue) -> Unit, placeholder: String, type: KeyboardType = KeyboardType.Uri, modifier: Modifier = Modifier, onDone: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.snappy(), label = "border")
+    val shape = RoundedCornerShape(14.dp)
+    BasicTextField(value, onChange, singleLine = true,
+        textStyle = Type.body.copy(fontSize = 15.sp), cursorBrush = SolidColor(Relay.Clay),
+        keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        modifier = modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.clip(shape).background(Color.White)
+            .border(if (focused) 1.5.dp else 1.dp, border, shape).padding(horizontal = 14.dp, vertical = 14.dp),
+        decorationBox = { inner ->
+            Box { if (value.text.isEmpty()) Text(placeholder, style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f))); inner() }
+        })
+}
