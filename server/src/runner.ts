@@ -201,8 +201,14 @@ export async function applySettings(sessionId: string, p: { model?: string; perm
 
 /** Context window breakdown, only while the CLI for this session is running. */
 export async function contextUsage(sessionId: string) {
-  const q = runners.get(sessionId)?.q;
-  if (!q) return null;
+  let r = runners.get(sessionId);
+  if (!r) {
+    // Wake the CLI on the saved transcript just to measure it (no API call); it idles out like any runner.
+    if (!sessions.get(sessionId)?.sdk_session_id) return null;
+    r = start(sessionId);
+    r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
+  }
+  const q = r.q;
   const u = await q.getContextUsage({ detail: 'summary' });
   return { totalTokens: u.totalTokens, maxTokens: u.maxTokens, percentage: u.percentage, model: u.model,
     categories: u.categories.map((c) => ({ name: c.name, tokens: c.tokens, kind: c.kind })) };
