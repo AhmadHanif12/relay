@@ -12,6 +12,7 @@ import { TasksChip, TasksSheet, useTasks, taskLine, taskState } from '@/componen
 import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
+import { useAttachments, AttachButton, Thumbs, ImageGrid, uploadUrl } from '@/components/images';
 import { useChat, openSession, closeSession, addPending, arrived, type RelayEvent } from '@/store';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
@@ -20,7 +21,7 @@ import * as Icon from '@/icons';
 
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
-type Item = { k: 'user'; text: string } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
+type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
   | Child | { k: 'report'; title: string; text: string } | Approval;
 
 const blockText = (c: any): string =>
@@ -40,7 +41,7 @@ const settingsNote = (d: Settings, models: Model[]) => {
 const REPORT = /^\[Sub-session "(.*)" \([\w-]+\) [^\]]*\]\s*/;
 const LOCAL_OUT = /<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>/;
 
-function toItems(events: RelayEvent[], models: Model[]): Item[] {
+function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const items: Item[] = [];
   const tools = new Map<string, Tool>();
   const children = new Map<string, Child>();
@@ -49,7 +50,7 @@ function toItems(events: RelayEvent[], models: Model[]): Item[] {
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
-    } else if (type === 'relay_prompt') items.push({ k: 'user', text: data.text });
+    } else if (type === 'relay_prompt') items.push({ k: 'user', text: data.text, images: data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)) });
     else if (type === 'relay_child') {
       // One card per child, kept where it first appeared; later events update it in place.
       const c = children.get(data.id);
@@ -108,7 +109,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const { events, streaming, pending, connected, connects, caughtUp, sessionId } = useChat();
   const mine = sessionId === `${base}|${id}`;
   const models = useModels(base);
-  const items = useMemo(() => (mine ? toItems(events, models) : []), [events, mine, models]);
+  const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
   const [settings, setSettings] = useState(false);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
@@ -204,9 +205,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           <AnimatePresence>
             {pending.map((p) => (
               <motion.div key={p.id} layout initial={{ opacity: 0, y: 16, scale: 0.96 }} animate={{ opacity: 0.75, y: 0, scale: 1 }} exit={{ opacity: 0 }}
-                className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">
-                {withChips(p.text, m.id)}
-              </motion.div>
+                className={BUBBLE}><BubbleBody text={p.text} images={p.images} mid={m.id} /></motion.div>
             ))}
           </AnimatePresence>
           {streaming.length > 0 && <Streaming chunks={streaming} />}
@@ -291,13 +290,18 @@ function Streaming({ chunks }: { chunks: string[] }) {
 }
 
 
+const BUBBLE = 'flex max-w-[82%] origin-bottom-right flex-col gap-2 self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap';
+const BubbleBody = ({ text, images, mid }: { text: string; images?: string[]; mid: string }) => (
+  <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}{text && <div>{withChips(text, mid)}</div>}</>
+);
+
 type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean };
 
 function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
-    return <motion.div {...enter} className="max-w-[82%] origin-bottom-right self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap">{withChips(it.text, mid)}</motion.div>;
+    return <motion.div {...enter} className={BUBBLE}><BubbleBody text={it.text} images={it.images} mid={mid} /></motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
@@ -365,13 +369,25 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
   const at = useMentions(text, setText, field);
   const pick = (name: string) => { buzz(10); setText(`/${name} `); field.current?.focus(); };
   const toggleSlash = () => { setText(q !== null ? '' : '/'); field.current?.focus(); };
+  const att = useAttachments();
+  const [sending, setSending] = useState(false);
+  const canSend = (!!text.trim() || att.items.length > 0) && !sending;
   const send = async () => {
     const t = text.trim();
-    if (!t) return;
+    if (!canSend) return;
     const wire = at.encode(t);
-    setText(''); setErr('');
-    const undo = addPending(wire); // bubble shows instantly; the server echo replaces it
-    try { await api.prompt(id, wire); at.clear(); } catch (e) { undo(); setText(t); setErr((e as Error).message); }
+    const files = att.items;
+    setSending(true); setErr('');
+    let undo = () => {};
+    try {
+      const images = await att.encode(files); // send stays disabled while encoding
+      setText(''); att.clear();
+      undo = addPending(wire, files.map((a) => a.url)); // bubble shows instantly; the server echo replaces it
+      await api.prompt(id, wire, images); at.clear();
+    } catch (e) {
+      undo(); setText(t); att.restore(files); setErr((e as Error).message);
+      if (files.length) toast.error(`Couldn't send: ${(e as Error).message}`);
+    } finally { setSending(false); }
   };
   return (
     <div className="relative z-10 bg-ivory px-3 pt-2" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
@@ -390,14 +406,17 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
         )}
       </AnimatePresence>
       <AnimatePresence>{err && <motion.p initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="px-2 pb-1 text-[12.5px] text-bad">{err}</motion.p>}</AnimatePresence>
-      <motion.div layout className="flex items-end gap-2 rounded-[22px] border border-field bg-surface py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgb(var(--shadow-color)/.05)] transition-shadow focus-within:shadow-[0_0_0_2px_var(--color-clay)]">
+      {att.input}
+      <motion.div layout className="flex flex-wrap items-end gap-x-2 rounded-[22px] border border-field bg-surface py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgb(var(--shadow-color)/.05)] transition-shadow focus-within:shadow-[0_0_0_2px_var(--color-clay)]">
+        <div className="basis-full"><Thumbs items={att.items} onRemove={att.remove} className="pb-1.5" /></div>
         <motion.button {...press} onMouseDown={(e) => e.preventDefault()} onClick={toggleSlash} aria-label="Skills and commands" aria-pressed={q !== null}
           className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-rust-tint text-rust-ink' : 'text-muted')}>/</motion.button>
+        <AttachButton onClick={att.pick} />
         <label htmlFor="composer" className="sr-only">Message Claude</label>
-        <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => { setText(e.target.value); at.track(e); }} onSelect={at.track}
+        <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => { setText(e.target.value); at.track(e); }} onSelect={at.track} onPaste={att.onPaste}
           onKeyDown={(e) => { at.onKeyDown(e); if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && q !== null) setText(''); }}
           placeholder={running ? 'Queue a follow-up…' : 'Reply…'}
-          className="field-sizing-content max-h-40 min-h-10 flex-1 resize-none bg-transparent py-2 text-[15px] leading-[1.4] text-ink outline-none" />
+          className="field-sizing-content max-h-40 min-h-10 min-w-0 flex-1 resize-none bg-transparent py-2 text-[15px] leading-[1.4] text-ink outline-none" />
         <AnimatePresence initial={false}>
           {running && (
             <motion.div key="stop" initial={{ scale: 0, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0, opacity: 0 }}>
@@ -405,16 +424,16 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
             </motion.div>
           )}
         </AnimatePresence>
-        <Button size="round" aria-label="Send" disabled={!text.trim()} onClick={send}
-          animate={{ scale: text.trim() ? 1 : 0.92 }}><Icon.Up /></Button>
+        <Button size="round" aria-label="Send" disabled={!canSend} onClick={send}
+          animate={{ scale: canSend ? 1 : 0.92 }}><Icon.Up /></Button>
       </motion.div>
       {children}
     </div>
   );
 }
 
-type View = 'main' | 'model' | 'effort' | 'mode' | 'window';
-const TITLES: Record<View, string> = { main: 'Session settings', model: 'Model', effort: 'Effort', mode: 'Permissions', window: 'Auto-compact at' };
+type View = 'main' | 'rename' | 'model' | 'effort' | 'mode' | 'window';
+const TITLES: Record<View, string> = { main: 'Session settings', rename: 'Rename session', model: 'Model', effort: 'Effort', mode: 'Permissions', window: 'Auto-compact at' };
 
 // Optimistic: the UI reflects the pick at once; a failed PATCH rolls back with a toast.
 function useSessionPatch(base: string, session: Session) {
@@ -422,13 +441,13 @@ function useSessionPatch(base: string, session: Session) {
   const api = relay(base);
   const key = [base, 'session', session.id];
   return useMutation({
-    mutationFn: (b: Settings) => api.patch(session.id, b),
+    mutationFn: (b: Settings & { title?: string }) => api.patch(session.id, b),
     onMutate: (b) => {
       const prev = qc.getQueryData<Session>(key);
       qc.setQueryData<Session>(key, (s) => s && { ...s, ...b });
       return prev;
     },
-    onError: (e, _b, prev) => { qc.setQueryData(key, prev); toast.error(`Couldn't change setting: ${e.message}`); },
+    onError: (e, b, prev) => { qc.setQueryData(key, prev); toast.error(`Couldn't ${b.title !== undefined ? 'rename' : 'change setting'}: ${e.message}`); },
     onSuccess: (s) => qc.setQueryData(key, s),
     onSettled: () => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); qc.invalidateQueries({ queryKey: [base, 'context', session.id] }); },
   });
@@ -467,7 +486,7 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
   const patch = useSessionPatch(base, session);
-  const set = (b: Settings) => { buzz(10); patch.mutate(b); setView('main'); };
+  const set = (b: Settings & { title?: string }) => { buzz(10); patch.mutate(b); setView('main'); };
   const pickModel = (m: string) => {
     if (m === session.model) return setView('main');
     const ok = models.find((x) => x.value === m)?.efforts ?? [];
@@ -482,6 +501,7 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
           {view === 'main' ? (
             <div className="no-scrollbar flex min-h-0 flex-col gap-4 overflow-y-auto px-5">
               <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                <PickerRow label="Name" value={session.title.length > 22 ? `${session.title.slice(0, 21)}…` : session.title} onClick={() => setView('rename')} />
                 <PickerRow label="Model" value={modelLabel(models, session.model)} onClick={() => setView('model')} />
                 <PickerRow label="Effort" value={effortLabel(session.effort)} onClick={() => setView('effort')} />
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
@@ -492,6 +512,7 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
           ) : (
             <>
               <button onClick={() => setView('main')} className="-mt-2 flex h-9 items-center gap-1 self-start px-4 text-[13.5px] font-medium text-rust-ink"><Icon.Back />Settings</button>
+              {view === 'rename' && <RenameForm title={session.title} onSave={(t) => (t === session.title ? setView('main') : set({ title: t }))} />}
               {view === 'model' && <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={session.model} onPick={pickModel} />}
               {view === 'effort' && <Options options={effortOptions(efforts)} value={session.effort ?? ''} onPick={(k) => set({ effort: k || null })} />}
               {view === 'mode' && <Options options={MODES} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
@@ -501,6 +522,19 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
         </motion.div>
       </AnimatePresence>
     </Sheet>
+  );
+}
+
+function RenameForm({ title, onSave }: { title: string; onSave: (t: string) => void }) {
+  const [v, setV] = useState(title);
+  const t = v.replace(/\s+/g, ' ').trim();
+  return (
+    <form className="flex flex-col gap-3 px-5" onSubmit={(e) => { e.preventDefault(); if (t) onSave(t); }}>
+      <label htmlFor="rename" className="sr-only">Session name</label>
+      <input id="rename" autoFocus value={v} maxLength={120} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
+        className="h-12 w-full rounded-2xl border border-field bg-surface px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
+      <Button size="lg" type="submit" disabled={!t}>Save</Button>
+    </form>
   );
 }
 

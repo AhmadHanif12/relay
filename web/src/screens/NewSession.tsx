@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
+import { useAttachments, AttachButton, Thumbs } from '@/components/images';
 import { useMachines, machineName } from '@/machines';
 import { cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring } from '@/motion';
@@ -35,6 +36,7 @@ export default function NewSession() {
   const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
   const first = useRef<HTMLTextAreaElement>(null);
+  const att = useAttachments();
   const efforts = models.find((m) => m.value === model)?.efforts ?? [];
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
@@ -50,7 +52,7 @@ export default function NewSession() {
   };
 
   const start = useMutation({
-    mutationFn: () => api.create({ cwd: folder!, model, permission_mode: mode, prompt: at.encode(prompt.trim()), effort, compact_window: win }),
+    mutationFn: async () => api.create({ cwd: folder!, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), effort, compact_window: win }),
     onSuccess: (s) => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 
@@ -123,8 +125,13 @@ export default function NewSession() {
         </AnimatePresence>
 
         <section className="flex flex-col gap-2">
-          <label htmlFor="first" className="section-label">First message</label>
-          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} placeholder="What should Claude work on?"
+          <div className="flex items-center justify-between">
+            <label htmlFor="first" className="section-label">First message</label>
+            <span className="-my-2 -mr-2"><AttachButton onClick={att.pick} /></span>
+          </div>
+          {att.input}
+          <Thumbs items={att.items} onRemove={att.remove} />
+          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} onPaste={att.onPaste} placeholder="What should Claude work on?"
             className="w-full resize-none rounded-2xl border border-field bg-surface px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
           {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
@@ -133,7 +140,7 @@ export default function NewSession() {
       </main>
 
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-b from-ivory/0 to-ivory to-30% px-5 pt-3" style={{ paddingBottom: 'max(28px, env(safe-area-inset-bottom))' }}>
-        <Button size="lg" className="w-full" disabled={!folder || !prompt.trim() || start.isPending} onClick={() => start.mutate()}>
+        <Button size="lg" className="w-full" disabled={!folder || (!prompt.trim() && !att.items.length) || start.isPending} onClick={() => start.mutate()}>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span key={start.isPending ? 'p' : 'i'} initial={{ y: 14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -14, opacity: 0 }} className="flex items-center gap-2">
               {start.isPending ? 'Starting…' : <>Start on {name}<Icon.Arrow /></>}

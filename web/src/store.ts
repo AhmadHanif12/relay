@@ -9,7 +9,7 @@ type ChatState = {
   events: RelayEvent[];
   lastSeq: number;
   streaming: string[]; // live text deltas of the assistant message in flight (not persisted)
-  pending: { id: number; text: string }[]; // optimistic user bubbles awaiting their relay_prompt event
+  pending: { id: number; text: string; images?: string[] }[]; // optimistic user bubbles awaiting their relay_prompt event
   connected: boolean;
   connects: number; // bumps on every (re)connect so the header dot can pulse
   caughtUp: boolean;
@@ -71,9 +71,9 @@ function connect() {
 }
 
 let nextPending = 1;
-export const addPending = (text: string) => {
+export const addPending = (text: string, images?: string[]) => {
   const id = nextPending++;
-  useChat.setState((s) => ({ pending: [...s.pending, { id, text }] }));
+  useChat.setState((s) => ({ pending: [...s.pending, { id, text, images }] }));
   return () => useChat.setState((s) => ({ pending: s.pending.filter((p) => p.id !== id) }));
 };
 

@@ -18,6 +18,7 @@ export type Task = {
 };
 export type TaskOutput = { size: number; truncated: boolean } & (
   { kind: 'text'; text: string } | { kind: 'transcript'; entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] });
+export type InImage = { media_type: string; data: string }; // base64, no data: prefix
 export type Dir = { path: string; parent: string | null; dirs: string[] };
 
 async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
@@ -37,12 +38,12 @@ export const relay = (base: string) => {
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string) => r<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),
-    create: (b: { cwd: string; model: string; permission_mode: string; prompt: string } & Settings) => r<Session>('/api/sessions', b),
-    patch: (id: string, b: Settings) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
+    create: (b: { cwd: string; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
+    patch: (id: string, b: Settings & { title?: string }) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
     context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
     commands: (cwd: string) => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
     models: () => r<Model[]>('/api/models'),
-    prompt: (id: string, text: string) => r(`/api/sessions/${id}/prompt`, { text }),
+    prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
