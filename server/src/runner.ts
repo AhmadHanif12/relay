@@ -1,10 +1,11 @@
 import { query, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
-import { sessions, events, type Event } from './db.js';
+import { sessions, events, dir as dataDir, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
@@ -150,12 +151,31 @@ function stop(sessionId: string) {
   r?.q.close();
 }
 
-export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user') {
+// Pasted/picked images: saved under <data>/uploads so the event log stays small; events carry ids.
+export type Image = { id: string; media_type: string };
+const UPLOADS = join(dataDir, 'uploads');
+export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+export const uploadPath = (img: Image) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
+export function saveImages(list: { media_type: string; data: string }[]): Image[] {
+  mkdirSync(UPLOADS, { recursive: true });
+  return list.map(({ media_type, data }) => {
+    const img = { id: randomUUID(), media_type };
+    writeFileSync(uploadPath(img), Buffer.from(data, 'base64'));
+    return img;
+  });
+}
+
+export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
-  emit(sessionId, 'relay_prompt', { text, from });
+  emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
   setStatus(sessionId, 'running');
-  r.input.push({ type: 'user', message: { role: 'user', content: withMentions(text, sessionId) }, parent_tool_use_id: null });
+  const body = withMentions(text, sessionId);
+  const content = images.length
+    ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
+       ...(body ? [{ type: 'text' as const, text: body }] : [])]
+    : body;
+  r.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
 }
 
 export async function interrupt(sessionId: string) {
@@ -223,7 +243,7 @@ export function transcriptOf(id: string, turns = 6, maxChars = 6000): string {
   const out: string[] = [];
   for (const e of events.after(id, 0)) {
     const d = e.data as any;
-    if (e.type === 'relay_prompt') out.push(`User: ${d.text}`);
+    if (e.type === 'relay_prompt') out.push(`User: ${d.text}${d.images?.length ? ` [${d.images.length} image(s)]` : ''}`);
     else if (e.type === 'assistant') {
       const t = (d.message?.content ?? []).flatMap((b: any) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
       if (t) out.push(`Claude: ${t}`);

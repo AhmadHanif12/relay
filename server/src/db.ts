@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
+export const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
 mkdirSync(dir, { recursive: true });
 export const db = new Database(join(dir, 'relay.db'));
 db.pragma('journal_mode = WAL');
@@ -67,7 +67,7 @@ export const sessions = {
   archive: (id: string) => q.archive.run(id).changes > 0,
   children: (id: string) => q.children.all(id) as Session[],
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
-  update(id: string, patch: Partial<Pick<Session, 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
+  update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
     const keys = Object.keys(patch);
     db.prepare(`UPDATE sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @now WHERE id = @id`)
       .run({ ...patch, id, now: Date.now() });

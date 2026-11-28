@@ -8,7 +8,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, type Answer } from './runner.js';
+import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList } from './commands.js';
 
@@ -18,6 +18,10 @@ const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const validModel = async (m: string) => (await modelList()).some((x) => x.value === m);
 // null = model default / 'auto' window; otherwise an effort level or a token count >= 100k.
 const validEffort = (e: unknown) => e === null || (typeof e === 'string' && EFFORTS.has(e));
+type InImage = { media_type: string; data: string };
+const MAX_IMAGES = 8;
+const validImages = (l: unknown): l is InImage[] | undefined => l === undefined || (Array.isArray(l) && l.length <= MAX_IMAGES &&
+  l.every((i) => i && typeof i.data === 'string' && i.data.length < 14_000_000 && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES));
 const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 'string' && /^\d+$/.test(w) && Number(w) >= 100_000);
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
@@ -31,7 +35,7 @@ function ownerLogin(): string {
 }
 const OWNER = ownerLogin();
 
-const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1' });
+const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
 await app.register(websocket);
 
 // The web app on one machine talks to the others directly. Only *.ts.net origins (this tailnet's
@@ -71,7 +75,12 @@ app.get('/api/models', async () => modelList());
 app.patch('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
-  const b = (req.body ?? {}) as { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null };
+  const b = (req.body ?? {}) as { title?: string; model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null };
+  if (b.title !== undefined) {
+    const title = typeof b.title === 'string' ? b.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
+    sessions.update(id, { title });
+  }
   const p: Parameters<typeof applySettings>[1] = {};
   if (b.model !== undefined) { if (!(await validModel(b.model))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
   if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
@@ -111,6 +120,14 @@ app.post('/api/sessions/:id/tasks/:tid/stop', async (req, reply) => {
   return (await stopTask(id, tid)) ? { ok: true } : reply.code(409).send({ error: 'session not running' });
 });
 
+app.get('/api/uploads/:file', async (req, reply) => {
+  const m = /^([0-9a-f-]{36})\.(png|jpg|gif|webp)$/.exec((req.params as { file: string }).file);
+  const type = m && Object.keys(IMAGE_TYPES).find((t) => IMAGE_TYPES[t] === m[2]);
+  const path = m && type && uploadPath({ id: m[1], media_type: type });
+  if (!path || !existsSync(path)) return reply.code(404).send({ error: 'not found' });
+  return reply.header('content-type', type).header('cache-control', 'private, max-age=31536000, immutable').send(createReadStream(path));
+});
+
 app.get('/api/sessions/:id/children', async (req) => sessions.children((req.params as { id: string }).id).map((s) => ({ ...s, live: isLive(s.id) })));
 
 app.get('/api/sessions/:id/context', async (req, reply) => {
@@ -127,26 +144,28 @@ app.get('/api/sessions/:id', async (req, reply) => {
 });
 
 app.post('/api/sessions', async (req, reply) => {
-  const b = req.body as { cwd?: string; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null };
+  const b = req.body as { cwd?: string; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[] };
   const effort = b.effort ?? null, compact_window = b.compact_window ?? null;
   const cwd = b.cwd && insideRoot(b.cwd);
   const model = b.model ?? 'opus';
   const permission_mode = b.permission_mode ?? 'acceptEdits';
-  const prompt = b.prompt?.trim();
-  if (!cwd || !(await validModel(model)) || !MODES.has(permission_mode) || !validEffort(effort) || !validWindow(compact_window) || !prompt)
+  const prompt = b.prompt?.trim() ?? '';
+  if (!cwd || !(await validModel(model)) || !MODES.has(permission_mode) || !validEffort(effort) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length))
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) });
-  sendPrompt(id, prompt);
+  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || 'Image' });
+  sendPrompt(id, prompt, 'user', saveImages(b.images ?? []));
   return sessions.get(id);
 });
 
 app.post('/api/sessions/:id/prompt', async (req, reply) => {
   const { id } = req.params as { id: string };
-  const text = (req.body as { text?: string })?.text?.trim();
+  const b = (req.body ?? {}) as { text?: string; images?: InImage[] };
+  const text = b.text?.trim() ?? '';
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
-  if (!text) return reply.code(400).send({ error: 'empty prompt' });
-  sendPrompt(id, text);
+  if (!validImages(b.images)) return reply.code(400).send({ error: `up to ${MAX_IMAGES} png/jpeg/gif/webp images` });
+  if (!text && !b.images?.length) return reply.code(400).send({ error: 'empty prompt' });
+  sendPrompt(id, text, 'user', saveImages(b.images ?? []));
   return { ok: true };
 });
 
