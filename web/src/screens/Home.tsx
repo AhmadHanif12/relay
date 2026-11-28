@@ -5,7 +5,8 @@ import { toast } from 'sonner';
 import { relay, useHome, useModels, modelLabel, type Session } from '@/api';
 import { useMachines, useInfo, machineName, type Machine } from '@/machines';
 import { ago, cn, tilde } from '@/lib/utils';
-import { PullToRefresh, Skeleton, press, spring, soft, buzz } from '@/motion';
+import { PullToRefresh, Sheet, Skeleton, press, spring, soft, buzz } from '@/motion';
+import { RenameForm } from '@/components/pickers';
 import * as Icon from '@/icons';
 
 type Q = UseQueryResult<Session[]>;
@@ -67,7 +68,7 @@ function tree(sessions: Session[]) {
   return { roots: sessions.filter((s) => !s.parent_id || !ids.has(s.parent_id)), kids };
 }
 
-type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void; folder?: boolean };
+type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void; onRename: (s: Session) => void; folder?: boolean };
 
 function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: boolean; stagger: boolean }) {
   const home = useHome(m.url);
@@ -86,8 +87,22 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
     try { await relay(m.url).archive(s.id); toast('Archived', { description: s.title, duration: 2000 }); }
     catch (e) { toast.error((e as Error).message); qc.invalidateQueries({ queryKey: key }); }
   };
+  const [renaming, setRenaming] = useState<Session | null>(null);
+  const rename = async (s: Session, title: string) => {
+    setRenaming(null);
+    if (title === s.title) return;
+    const set = (t: string) => qc.setQueryData<Session[]>(key, (old) => old?.map((x) => (x.id === s.id ? { ...x, title: t } : x)));
+    set(title); buzz(10);
+    try { qc.setQueryData([m.url, 'session', s.id], await relay(m.url).patch(s.id, { title })); }
+    catch (e) { set(s.title); toast.error(`Couldn't rename: ${(e as Error).message}`); }
+  };
+  const renameSheet = (
+    <Sheet open={!!renaming} onOpenChange={(o) => { if (!o) setRenaming(null); }} title="Rename session">
+      {renaming && <RenameForm key={renaming.id} title={renaming.title} onSave={(t) => rename(renaming, t)} />}
+    </Sheet>
+  );
   const stop = async (s: Session) => { buzz(); await relay(m.url).interrupt(s.id).catch((e) => toast.error(e.message)); q.refetch(); };
-  const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive };
+  const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive, onRename: setRenaming };
   const rows = (list: Session[], offset = 0) => list.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={ctx} />);
 
   if (multi) {
@@ -108,6 +123,7 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
           {q.isSuccess && !roots.length && <div className="p-4 text-[13px] text-muted">No sessions yet.</div>}
         </List>
         <div className="mt-2 flex flex-col gap-4"><Folders list={recent} c={ctx} offset={running.length} /></div>
+        {renameSheet}
       </section>
     );
   }
@@ -127,6 +143,7 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
       </section>
       {q.isPending && <List><RowSkeleton /><RowSkeleton /><RowSkeleton /></List>}
       <Folders list={recent} c={ctx} offset={running.length} />
+      {renameSheet}
     </>
   );
 }
@@ -228,9 +245,9 @@ const RowSkeleton = () => (
   </div>
 );
 
-const ACTIONS_W = 152;
+const ACTIONS_W = 228;
 
-function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
+function Row({ s, c: { m, home, onStop, onArchive, onRename, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
   const models = useModels(m.url);
   const run = s.status === 'running';
   const [scope, animate] = useAnimate();
@@ -241,6 +258,10 @@ function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Sessi
   return (
     <div className="relative overflow-hidden">
       <div className="absolute inset-y-0 right-0 flex" style={{ width: ACTIONS_W }}>
+        <button onClick={() => { snap(false); onRename(s); }}
+          className="flex flex-1 flex-col items-center justify-center gap-1 bg-sand text-xs font-medium text-ink">
+          <Icon.Pencil />Rename
+        </button>
         <button onClick={() => { snap(false); onStop(s); }} disabled={!run}
           className="flex flex-1 flex-col items-center justify-center gap-1 bg-ink text-xs font-medium text-ivory disabled:opacity-40">
           <Icon.Stop />Stop
@@ -254,6 +275,8 @@ function Row({ s, c: { m, home, onStop, onArchive, folder }, child }: { s: Sessi
         onDragStart={() => { dragged.current = true; }}
         onDragEnd={(_, info) => { snap(info.offset.x < -50 || info.velocity.x < -300 ? true : info.offset.x > 30 ? false : open); setTimeout(() => (dragged.current = false)); }}
         onClick={(e) => { if (dragged.current || open) { e.preventDefault(); if (open) snap(false); } }}
+        // Long-press (touch) and right-click both raise contextmenu: reveal the row actions.
+        onContextMenu={(e) => { e.preventDefault(); buzz(15); snap(!open); }}
         whileTap={{ scale: 0.985 }}
         className={cn('relative flex touch-pan-y items-center gap-3 bg-surface p-3.5 text-ink select-none', child ? 'min-h-14 py-2.5' : 'min-h-[64px]')}>
         <span className={`relative flex size-9 shrink-0 items-center justify-center rounded-[10px] ${run ? 'text-rust-ink' : 'bg-paper text-muted'}`}>

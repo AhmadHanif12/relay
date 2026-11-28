@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { relay, type Command, type Session } from '@/api';
 import { ago, cn, tilde } from '@/lib/utils';
 import { press, spring } from '@/motion';
+import { Button } from '@/components/ui/button';
 import * as Icon from '@/icons';
 
 export function PickerRow({ label, value, hint, onClick }: { label: string; value: string; hint?: string; onClick: () => void }) {
@@ -171,4 +172,17 @@ export function withChips(text: string, mid: string) {
     at = m.index + m[0].length;
   }
   return at ? [...out, text.slice(at)] : text;
+}
+
+export function RenameForm({ title, onSave }: { title: string; onSave: (t: string) => void }) {
+  const [v, setV] = useState(title);
+  const t = v.replace(/\s+/g, ' ').trim();
+  return (
+    <form className="flex flex-col gap-3 px-5" onSubmit={(e) => { e.preventDefault(); if (t) onSave(t); }}>
+      <label htmlFor="rename" className="sr-only">Session name</label>
+      <input id="rename" autoFocus value={v} maxLength={120} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
+        className="h-12 w-full rounded-2xl border border-field bg-surface px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
+      <Button size="lg" type="submit" disabled={!t}>Save</Button>
+    </form>
+  );
 }

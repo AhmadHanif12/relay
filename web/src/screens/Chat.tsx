@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
-import { Options, PickerRow, SlashPicker, slashQuery, MentionPicker, useMentions, withChips } from '@/components/pickers';
+import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
@@ -381,7 +381,7 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
     let undo = () => {};
     try {
       const images = await att.encode(files); // send stays disabled while encoding
-      setText(''); att.clear();
+      setText(''); att.clear(false);
       undo = addPending(wire, files.map((a) => a.url)); // bubble shows instantly; the server echo replaces it
       await api.prompt(id, wire, images); at.clear();
     } catch (e) {
@@ -407,7 +407,8 @@ function Composer({ base, id, cwd, home, running, children }: { base: string; id
       </AnimatePresence>
       <AnimatePresence>{err && <motion.p initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} className="px-2 pb-1 text-[12.5px] text-bad">{err}</motion.p>}</AnimatePresence>
       {att.input}
-      <motion.div layout className="flex flex-wrap items-end gap-x-2 rounded-[22px] border border-field bg-surface py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgb(var(--shadow-color)/.05)] transition-shadow focus-within:shadow-[0_0_0_2px_var(--color-clay)]">
+      <motion.div layout {...att.drop} className={cn('flex flex-wrap items-end gap-x-2 rounded-[22px] border border-field bg-surface py-2 pr-2 pl-3.5 shadow-[0_1px_3px_rgb(var(--shadow-color)/.05)] transition-shadow focus-within:shadow-[0_0_0_2px_var(--color-clay)]',
+        att.over && 'border-clay bg-rust-tint shadow-[0_0_0_2px_var(--color-clay)]')}>
         <div className="basis-full"><Thumbs items={att.items} onRemove={att.remove} className="pb-1.5" /></div>
         <motion.button {...press} onMouseDown={(e) => e.preventDefault()} onClick={toggleSlash} aria-label="Skills and commands" aria-pressed={q !== null}
           className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-rust-tint text-rust-ink' : 'text-muted')}>/</motion.button>
@@ -522,19 +523,6 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
         </motion.div>
       </AnimatePresence>
     </Sheet>
-  );
-}
-
-function RenameForm({ title, onSave }: { title: string; onSave: (t: string) => void }) {
-  const [v, setV] = useState(title);
-  const t = v.replace(/\s+/g, ' ').trim();
-  return (
-    <form className="flex flex-col gap-3 px-5" onSubmit={(e) => { e.preventDefault(); if (t) onSave(t); }}>
-      <label htmlFor="rename" className="sr-only">Session name</label>
-      <input id="rename" autoFocus value={v} maxLength={120} onChange={(e) => setV(e.target.value)} onFocus={(e) => e.currentTarget.select()}
-        className="h-12 w-full rounded-2xl border border-field bg-surface px-3.5 text-[15px] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
-      <Button size="lg" type="submit" disabled={!t}>Save</Button>
-    </form>
   );
 }
 

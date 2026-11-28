@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { toast } from 'sonner';
 import { buzz } from './motion';
+import { freeWhenLoaded, uploadUrl } from './components/images';
 
 export type RelayEvent = { seq: number; type: string; data: any };
 
@@ -25,6 +26,7 @@ let ws: WebSocket | null = null;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let dropped = false;
 let wsUrl = '';
+let apiBase = '';
 
 function connect() {
   const { sessionId, lastSeq } = useChat.getState();
@@ -46,6 +48,10 @@ function connect() {
       else if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta')
         useChat.setState((s) => ({ streaming: [...s.streaming, ev.delta.text] }));
       return;
+    }
+    if (e.type === 'relay_prompt' && e.data.images?.length) {
+      const p = useChat.getState().pending.find((x) => x.text === e.data.text && x.images?.length);
+      if (p) freeWhenLoaded(p.images!, e.data.images.map((i: { id: string; media_type: string }) => uploadUrl(apiBase, i)));
     }
     useChat.setState((s) => {
       if (e.seq <= s.lastSeq) return s;
@@ -84,6 +90,7 @@ export function openSession(base: string, id: string) {
   const key = `${base}|${id}`;
   if (useChat.getState().sessionId === key) return connect();
   teardown();
+  apiBase = base;
   const u = new URL(base || location.origin);
   wsUrl = `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws/sessions/${id}`;
   useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false });

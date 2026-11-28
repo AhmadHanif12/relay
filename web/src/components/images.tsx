@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
@@ -33,12 +33,20 @@ async function encode(f: File): Promise<InImage> {
   return { media_type: 'image/jpeg', data: await b64(blob) };
 }
 
+/** Revoke an optimistic bubble's blob URLs once the server copies are decoded (and cached), so the swap never flashes. */
+export const freeWhenLoaded = (blobs: string[], urls: string[]) =>
+  Promise.allSettled(urls.map((u) => { const i = new Image(); i.src = u; return i.decode(); }))
+    .then(() => blobs.forEach((b) => URL.revokeObjectURL(b)));
+
+const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files');
+
 export type Attachment = { id: number; file: File; url: string };
 let nextId = 1;
 
 /** Picked/pasted images for a composer: thumbnails via object URLs, encoded only on send. */
 export function useAttachments() {
   const [items, setItems] = useState<Attachment[]>([]);
+  const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const add = (files: Iterable<File>) => {
     const imgs = [...files].filter((f) => f.type.startsWith('image/'));
@@ -54,12 +62,19 @@ export function useAttachments() {
     items,
     add,
     remove: (id: number) => setItems((cur) => cur.filter((a) => a.id !== id || (URL.revokeObjectURL(a.url), false))),
-    // ponytail: object URLs handed to an optimistic bubble aren't revoked; a few KB per sent image until reload.
-    clear: () => setItems([]),
+    /** Pass revoke=false when the URLs live on in an optimistic bubble (freed later by freeWhenLoaded). */
+    clear: (revoke = true) => setItems((cur) => { if (revoke) cur.forEach((a) => URL.revokeObjectURL(a.url)); return []; }),
     restore: (prev: Attachment[]) => setItems(prev),
     encode: (list: Attachment[]) => Promise.all(list.map((a) => encode(a.file))),
     onPaste: (e: React.ClipboardEvent) => { if (add(e.clipboardData.files)) e.preventDefault(); },
     pick: () => input.current?.click(),
+    /** Spread on a drop target; `over` is true while files hover it. */
+    over,
+    drop: {
+      onDragOver: (e: DragEvent) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setOver(true); } },
+      onDragLeave: (e: DragEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(false); },
+      onDrop: (e: DragEvent) => { setOver(false); if (hasFiles(e)) { e.preventDefault(); add(e.dataTransfer.files); } },
+    },
     input: (
       <input ref={input} type="file" accept="image/*" multiple hidden
         onChange={(e) => { add(e.target.files ?? []); e.target.value = ''; }} />
@@ -115,22 +130,64 @@ export function ImageGrid({ urls }: { urls: string[] }) {
   );
 }
 
+type Z = { s: number; x: number; y: number };
+const ONE: Z = { s: 1, x: 0, y: 0 };
+const MAX_ZOOM = 6;
+/** Scale by k about point (cx, cy), measured from the viewport centre, keeping that point still. */
+const zoomAt = (z: Z, k: number, cx: number, cy: number): Z => {
+  const s = Math.min(MAX_ZOOM, Math.max(1, z.s * k));
+  if (s === 1) return ONE;
+  const r = s / z.s;
+  return { s, x: cx - (cx - z.x) * r, y: cy - (cy - z.y) * r };
+};
+
+// ponytail: pan is unclamped (can drag the image off-screen); double-click or Esc recovers. Clamp to bounds if it annoys.
+/** Full-screen viewer: wheel/pinch zoom, drag to pan when zoomed, double-click toggles 2.5x. Tap the backdrop or Esc to close. */
 function Viewer({ url, onClose }: { url: string | null; onClose: () => void }) {
+  const [z, setZ] = useState(ONE);
+  const pts = useRef(new Map<number, { x: number; y: number }>());
+  const moved = useRef(false);
   useEffect(() => {
     if (!url) return;
+    setZ(ONE);
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     addEventListener('keydown', k);
     return () => removeEventListener('keydown', k);
   }, [url]);
-  // ponytail: no pinch zoom; the image fits the screen. Add a gesture lib if people ask.
+  const rel = (x: number, y: number) => [x - innerWidth / 2, y - innerHeight / 2] as const;
+  const onMove = (e: React.PointerEvent) => {
+    const p = pts.current;
+    const prev = p.get(e.pointerId);
+    if (!prev) return;
+    const cur = { x: e.clientX, y: e.clientY };
+    if (Math.hypot(cur.x - prev.x, cur.y - prev.y) > 2) moved.current = true;
+    if (p.size === 2) {
+      const [a, b] = [...p.entries()].map(([id, v]) => (id === e.pointerId ? cur : v));
+      const [a0, b0] = [...p.values()];
+      const k = Math.hypot(a.x - b.x, a.y - b.y) / (Math.hypot(a0.x - b0.x, a0.y - b0.y) || 1);
+      const [mx, my] = rel((a.x + b.x) / 2, (a.y + b.y) / 2);
+      const [dx, dy] = [(a.x + b.x - a0.x - b0.x) / 2, (a.y + b.y - a0.y - b0.y) / 2];
+      setZ((z) => { const n = zoomAt(z, k, mx, my); return n.s === 1 ? n : { ...n, x: n.x + dx, y: n.y + dy }; });
+    } else if (p.size === 1) setZ((z) => (z.s > 1 ? { ...z, x: z.x + cur.x - prev.x, y: z.y + cur.y - prev.y } : z));
+    p.set(e.pointerId, cur);
+  };
   return createPortal(
     <AnimatePresence>
       {url && (
-        <motion.div key="viewer" role="dialog" aria-label="Image" onClick={onClose}
+        <motion.div key="viewer" role="dialog" aria-label="Image"
           initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-3">
-          <motion.img src={url} alt="" initial={{ scale: 0.92 }} animate={{ scale: 1 }} exit={{ scale: 0.92 }} transition={spring}
-            className="max-h-full max-w-full rounded-lg object-contain" />
+          className="fixed inset-0 z-[60] flex touch-none items-center justify-center overflow-hidden bg-black/90 p-3 select-none"
+          onWheel={(e) => { const [cx, cy] = rel(e.clientX, e.clientY); setZ((z) => zoomAt(z, Math.exp(-e.deltaY * 0.002), cx, cy)); }}
+          onPointerDown={(e) => { if (!pts.current.size) moved.current = false; pts.current.set(e.pointerId, { x: e.clientX, y: e.clientY }); }}
+          onPointerMove={onMove}
+          onPointerUp={(e) => pts.current.delete(e.pointerId)} onPointerCancel={(e) => pts.current.delete(e.pointerId)}
+          onDoubleClick={(e) => { const [cx, cy] = rel(e.clientX, e.clientY); setZ((z) => (z.s > 1 ? ONE : zoomAt(z, 2.5, cx, cy))); }}
+          onClick={(e) => { if (!moved.current && (e.target as HTMLElement).tagName !== 'IMG') onClose(); }}>
+          <div className="absolute inset-3 flex items-center justify-center"
+            style={{ transform: `translate(${z.x}px, ${z.y}px) scale(${z.s})`, transition: pts.current.size ? 'none' : 'transform .18s ease-out' }}>
+            <motion.img src={url} alt="" draggable={false} initial={{ scale: 0.92 }} animate={{ scale: 1 }} exit={{ scale: 0.92 }} transition={spring}
+              className={cn('max-h-full max-w-full rounded-lg object-contain', z.s > 1 ? 'cursor-grab' : 'cursor-zoom-in')} />
+          </div>
           <button aria-label="Close image" className="absolute top-3 right-3 flex size-11 items-center justify-center rounded-full bg-white/15 text-white"
             style={{ marginTop: 'env(safe-area-inset-top)' }}><Icon.Close /></button>
         </motion.div>

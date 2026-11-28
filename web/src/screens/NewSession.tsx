@@ -53,7 +53,7 @@ export default function NewSession() {
 
   const start = useMutation({
     mutationFn: async () => api.create({ cwd: folder!, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), effort, compact_window: win }),
-    onSuccess: (s) => { qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
+    onSuccess: (s) => { att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 
   return (
@@ -131,8 +131,8 @@ export default function NewSession() {
           </div>
           {att.input}
           <Thumbs items={att.items} onRemove={att.remove} />
-          <textarea id="first" ref={first} rows={4} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} onPaste={att.onPaste} placeholder="What should Claude work on?"
-            className="w-full resize-none rounded-2xl border border-field bg-surface px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
+          <textarea id="first" ref={first} rows={4} {...att.drop} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} onPaste={att.onPaste} placeholder="What should Claude work on?"
+            className={cn('w-full resize-none rounded-2xl border border-field bg-surface px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]', att.over && 'border-clay bg-rust-tint shadow-[0_0_0_2px_var(--color-clay)]')} />
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
           {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
         </section>
