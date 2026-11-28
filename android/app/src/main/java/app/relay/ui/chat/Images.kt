@@ -1,6 +1,5 @@
 package app.relay.ui.chat
 
-import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -43,7 +42,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -67,6 +65,14 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.TransferableContent
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import kotlin.math.max
 
 // ---------------------------------------------------------------- decode / encode
@@ -93,10 +99,9 @@ private fun exifRotation(bytes: ByteArray): Int = runCatching {
     }
 }.getOrDefault(0)
 
-/** Read [uri] and make it sendable: small png/jpeg/webp and any GIF go as-is, the rest become a <=2000px JPEG q85. */
-suspend fun encodeImage(ctx: Context, uri: Uri): OutImage = withContext(Dispatchers.IO) {
-    // A stale clipboard/share URI (source app gone) throws here; the raw message is a long content:// path.
-    val bytes = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() ?: throw IOException("Couldn't read that image")
+/** Read [input] and make it sendable: small png/jpeg/webp and any GIF go as-is, the rest become a <=2000px JPEG q85. */
+suspend fun encodeImage(input: InputStream): OutImage = withContext(Dispatchers.IO) {
+    val bytes = input.use { it.readBytes() }
     val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
     val mime = o.outMimeType ?: throw IOException("Not an image")
@@ -192,10 +197,12 @@ class Attachments(private val ctx: Context, private val scope: CoroutineScope) {
         val room = MAX_IMAGES - items.size - encoding
         if (uris.size > room) error = "Up to $MAX_IMAGES images"
         uris.take(room.coerceAtLeast(0)).forEach { u ->
+            // Opened now: a keyboard's URI grant may not outlive onReceive. A stale clipboard URI (source app gone) fails here.
+            val input = runCatching { ctx.contentResolver.openInputStream(u) }.getOrNull() ?: run { error = "Couldn't read that image"; return@forEach }
             encoding++
             scope.launch {
                 try {
-                    val o = encodeImage(ctx, u)
+                    val o = encodeImage(input)
                     val t = withContext(Dispatchers.Default) { decodeSampled(o.bytes, THUMB_PX)?.asImageBitmap() } ?: throw IOException("Couldn't decode image")
                     Images.put(o.key, t)
                     items += Attached(o, t)
@@ -217,35 +224,6 @@ fun rememberAttachments(): Attachments {
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { a.add(it) }
     a.pick = { launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     return a
-}
-
-/**
- * Whether the clipboard holds an image we haven't pasted yet. Reads only the clip description (no "pasted" toast);
- * rechecked on clip change, window focus (clipboard reads need it, so not ON_RESUME) and [recheck] (pass the field's focus).
- */
-// ponytail: chip instead of Modifier.contentReceiver: that needs the TextFieldState BasicTextField (foundation 1.7),
-// and the composers use the value-based one (mention editing hooks onValueChange). Revisit when migrating.
-private var used by mutableLongStateOf(-2L) // timestamp of the clip last pasted (any composer)
-
-@Composable
-fun rememberClipImage(recheck: Any?): Pair<Boolean, () -> List<Uri>> {
-    val cm = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    var stamp by remember { mutableLongStateOf(-1L) }    // timestamp of the image clip on the clipboard, -1 = none
-    val check = {
-        val d = runCatching { cm.primaryClipDescription }.getOrNull()
-        stamp = if (d != null && (0 until d.mimeTypeCount).any { d.getMimeType(it).startsWith("image/") }) d.timestamp else -1L
-    }
-    DisposableEffect(cm) {
-        val l = ClipboardManager.OnPrimaryClipChangedListener { check() }
-        cm.addPrimaryClipChangedListener(l); check()
-        onDispose { cm.removePrimaryClipChangedListener(l) }
-    }
-    val windowFocused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(recheck, windowFocused) { check() }
-    return (stamp >= 0 && stamp != used) to {
-        used = stamp
-        runCatching { cm.primaryClip }.getOrNull()?.let { c -> (0 until c.itemCount).mapNotNull { c.getItemAt(it).uri } }.orEmpty()
-    }
 }
 
 /** 56dp thumbnails with an x, plus shimmer slots for images still encoding. */
@@ -272,17 +250,14 @@ fun AttachmentStrip(a: Attachments, modifier: Modifier = Modifier) {
     }
 }
 
-/** "Paste image" pill shown above a focused composer when the clipboard has one. */
-@Composable
-fun PasteChip(visible: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    AnimatedVisibility(visible, modifier,
-        enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + scaleIn(Motion.bouncy(), 0.9f) + fadeIn(Motion.snappy()),
-        exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + scaleOut(Motion.snappy(), 0.9f) + fadeOut(Motion.snappy())) {
-        Row(Modifier.padding(bottom = 8.dp).clip(CircleShape).background(Relay.RustTint).border(1.dp, Relay.RustLine, CircleShape)
-            .pressable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-            Glyph(G.IMAGE, Relay.RustText, 16.dp)
-            Spacer(Modifier.width(6.dp))
-            Text("Paste image", style = Type.small.copy(color = Relay.RustText, fontWeight = FontWeight.Medium))
-        }
+/** Images pasted (long-press Paste), dragged, or inserted by the keyboard (Gboard clipboard, GIFs, stickers) go to [a]; text passes through. */
+@OptIn(ExperimentalFoundationApi::class)
+fun Modifier.imageReceiver(a: Attachments) = contentReceiver(object : ReceiveContentListener {
+    override fun onReceive(transferableContent: TransferableContent): TransferableContent? {
+        if (!transferableContent.hasMediaType(MediaType.Image)) return transferableContent
+        val uris = mutableListOf<Uri>()
+        val rest = transferableContent.consume { item -> item.uri?.also { uris += it } != null }
+        a.add(uris)
+        return rest
     }
-}
+})

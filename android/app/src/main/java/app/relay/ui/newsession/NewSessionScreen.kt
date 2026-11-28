@@ -79,14 +79,16 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
-import app.relay.data.backspaceMention
 import app.relay.data.encodeMentions
 import app.relay.data.mentionQuery
 import app.relay.ui.chat.MentionPicker
 import app.relay.ui.chat.insertMention
+import app.relay.ui.chat.imageReceiver
+import app.relay.ui.chat.mentionInput
+import app.relay.ui.chat.setAll
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import app.relay.ui.chat.mentionTitle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -165,8 +167,8 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
     var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
     val models = rememberModels(api)
-    var pf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
-    val prompt = pf.text
+    val pf = rememberTextFieldState()
+    val prompt = pf.text.toString()
     val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
     val mq = if (pf.selection.collapsed) mentionQuery(prompt, pf.selection.start) else null
     var sheet by remember { mutableStateOf<SheetKind?>(null) }
@@ -246,7 +248,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                     FlowRow(Modifier.fillMaxWidth().animateContentSize(Motion.snappy()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         shown.forEach { c ->
-                            Chip("/${c.name}") { haptic(HapticFeedbackType.TextHandleMove); withCommand(prompt, c.name).let { pf = TextFieldValue(it, TextRange(it.length)) } }
+                            Chip("/${c.name}") { haptic(HapticFeedbackType.TextHandleMove); pf.setAll(withCommand(prompt, c.name)) }
                         }
                         if (!allSkills && sk.orEmpty().size > 8) Chip("More", mono = false) { allSkills = true }
                     }
@@ -255,24 +257,19 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
 
             Section("First message") {
                 var focused by remember { mutableStateOf(false) }
-                val (clipHas, clipTake) = app.relay.ui.chat.rememberClipImage(focused)
                 Column {
-                app.relay.ui.chat.PasteChip(focused && clipHas && att.items.size < app.relay.ui.chat.MAX_IMAGES) { haptic(HapticFeedbackType.TextHandleMove); att.add(clipTake()) }
                 app.relay.ui.chat.AttachmentStrip(att)
                 val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.snappy(), label = "border")
                 val shape = RoundedCornerShape(16.dp)
                 BasicTextField(
-                    value = pf, onValueChange = {
-                        val cut = backspaceMention(pf.text, it.text, mentions.keys)
-                        pf = if (cut != null) TextFieldValue(cut.first, TextRange(cut.second)) else it
-                        error = null
-                    },
+                    state = pf,
+                    inputTransformation = remember { mentionInput({ mentions.keys }) { error = null } },
                     textStyle = Type.body.copy(fontSize = 15.sp, lineHeight = 21.75.sp),
-                    cursorBrush = SolidColor(Relay.Clay), minLines = 4,
-                    modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+                    cursorBrush = SolidColor(Relay.Clay), lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4),
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.imageReceiver(att)
                         .clip(shape).background(Relay.Surface).border(if (focused) 1.5.dp else 1.dp, border, shape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    decorationBox = { inner ->
+                    decorator = { inner ->
                         Box {
                             if (prompt.isEmpty()) Text("What should Claude work on?", style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f)))
                             inner()
@@ -309,7 +306,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                         haptic(HapticFeedbackType.TextHandleMove)
                         val title = mentionTitle(s)
                         mentions[title] = s.id
-                        pf = insertMention(pf, at, q, title)
+                        pf.insertMention(at, q, title)
                     }
                 }
             }

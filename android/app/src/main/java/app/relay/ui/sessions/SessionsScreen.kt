@@ -20,6 +20,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import app.relay.ui.RenameSheet
+import app.relay.ui.hideThen
+import app.relay.ui.stagger
+import app.relay.ui.card
+import kotlinx.serialization.json.put
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -151,6 +159,21 @@ class SessionsViewModel : ViewModel() {
         }
     }
 
+    /** Optimistic; a failed PATCH toasts and reloads. */
+    fun rename(s: Session, title: String) {
+        byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.map { if (it.key == s.key) it.copy(title = title) else it }) }
+        viewModelScope.launch {
+            try {
+                Machines[s.machineId].api.patch(s.id, kotlinx.serialization.json.buildJsonObject { put("title", title) })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toasts.trySend("Couldn't rename: ${e.message ?: "unknown error"}")
+                load()
+            }
+        }
+    }
+
     fun stop(s: Session) {
         viewModelScope.launch {
             try {
@@ -194,6 +217,9 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
     val multi = machines.size > 1
     val filter = vm.filter?.takeIf { f -> machines.any { it.id == f } }
     var openRow by remember { mutableStateOf<String?>(null) }
+    var menuFor by remember { mutableStateOf<Session?>(null) }   // long-pressed row
+    var renaming by remember { mutableStateOf<Session?>(null) }
+    val onMenu: (Session) -> Unit = { menuFor = it }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val isOpen: (Session) -> Boolean = { it.key in vm.expanded }
 
@@ -252,7 +278,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             val m = Modifier.animateItem()
                             if (r.kids != null) ToggleRow(r, i == 0, i == rows.lastIndex, r.s.key in vm.expanded, m) {
                                 if (!vm.expanded.remove(r.s.key)) vm.expanded += r.s.key
-                            } else ListRow(vm, r.s, r.depth, home, i, base + i, rows.lastIndex, openRow, { openRow = it }, onOpen, m)
+                            } else ListRow(vm, r.s, r.depth, home, i, base + i, rows.lastIndex, openRow, { openRow = it }, onOpen, onMenu, m)
                         }
                     }
                     // Idle sessions grouped by working directory, newest folder first; each shows FOLDER_PREVIEW until expanded.
@@ -277,7 +303,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                                 val last = i == rows.lastIndex && !needMore
                                 if (r.kids != null) ToggleRow(r, i == 0, last, r.s.key in vm.expanded, md) {
                                     if (!vm.expanded.remove(r.s.key)) vm.expanded += r.s.key
-                                } else ListRow(vm, r.s, r.depth, FOLDER, i, base + i, if (needMore) rows.size else rows.lastIndex, openRow, { openRow = it }, onOpen, md)
+                                } else ListRow(vm, r.s, r.depth, FOLDER, i, base + i, if (needMore) rows.size else rows.lastIndex, openRow, { openRow = it }, onOpen, onMenu, md)
                             }
                             if (needMore) item("fm/$mid/$cwd") {
                                 MoreRow(hidden, Modifier.animateItem()) { if (!vm.expanded.remove(mk)) vm.expanded += mk }
@@ -359,6 +385,11 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
             Glyph(Color.White, 18.dp, plusPath)
             Text("New session", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
+
+        menuFor?.let { s ->
+            SessionMenu(s, onDismiss = { menuFor = null }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) })
+        }
+        renaming?.let { s -> RenameSheet(s.label, onDismiss = { renaming = null }) { vm.rename(s, it) } }
 
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 80.dp)) {
             Snackbar(it, containerColor = Relay.Ink, contentColor = Relay.Ivory, shape = RoundedCornerShape(14.dp))
@@ -453,7 +484,7 @@ private fun Modifier.treeLine(depth: Int): Modifier = if (depth == 0) this else 
 @Composable
 private fun ListRow(
     vm: SessionsViewModel, s: Session, depth: Int, home: String?, i: Int, globalIndex: Int, lastIndex: Int,
-    openRow: String?, setOpenRow: (String?) -> Unit, onOpen: (Session) -> Unit, modifier: Modifier,
+    openRow: String?, setOpenRow: (String?) -> Unit, onOpen: (Session) -> Unit, onMenu: (Session) -> Unit, modifier: Modifier,
 ) {
     val stagger = s.key in vm.staggerIds && s.key !in vm.entered
     SessionRow(
@@ -462,7 +493,7 @@ private fun ListRow(
         onEntered = { vm.entered += s.key },
         isOpenRow = openRow == s.key,
         onReveal = { open -> setOpenRow(if (open) s.key else if (openRow == s.key) null else openRow) },
-        onOpen = { onOpen(s) }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) },
+        onOpen = { onOpen(s) }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) }, onMenu = { onMenu(s) },
         modifier = modifier,
     )
 }
@@ -474,7 +505,7 @@ private fun SessionRow(
     s: Session, depth: Int, home: String?, first: Boolean, last: Boolean,
     enterDelayMs: Long?, onEntered: () -> Unit,
     isOpenRow: Boolean, onReveal: (Boolean) -> Unit,
-    onOpen: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit,
+    onOpen: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit, onMenu: () -> Unit,
     modifier: Modifier,
 ) {
     val density = LocalDensity.current
@@ -551,7 +582,7 @@ private fun SessionRow(
                     onDragStarted = { job[0]?.cancel() },
                     onDragStopped = { v -> snap(when { v < -1000f -> true; v > 1000f -> false; else -> x < -wPx * 0.35f }, v) },
                 )
-                .pressable { if (open) snap(false) else onOpen() }
+                .pressable(onLongClick = { if (open) snap(false); haptic(HapticFeedbackType.LongPress); onMenu() }) { if (open) snap(false) else onOpen() }
                 .background(Relay.Surface)
                 .treeLine(depth)
                 .heightIn(min = 64.dp)
@@ -578,6 +609,31 @@ private fun SessionRow(
                 Text(modelLabel(s.model), fontFamily = Inter, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Relay.Body,
                     modifier = Modifier.clip(CircleShape).background(Relay.Paper).padding(horizontal = 8.dp, vertical = 2.dp))
                 Text(ago(s.updatedAt), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
+            }
+        }
+    }
+}
+
+/** Long-press menu: Rename, Stop (when running), Archive. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val haptic = rememberHaptics()
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Text(s.label, style = Type.sheetTitle, color = Relay.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {
+            val rows = listOfNotNull("Rename" to onRename, if (s.running) "Stop" to onStop else null, "Archive" to onArchive)
+            rows.forEachIndexed { i, (label, act) ->
+                if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                Text(label, Modifier.fillMaxWidth().stagger(i).pressable {
+                    haptic(HapticFeedbackType.TextHandleMove)
+                    scope.hideThen(state) { onDismiss(); act() }
+                }.heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 15.dp),
+                    style = Type.rowTitle.copy(color = if (label == "Archive") Relay.Bad else Relay.Ink))
             }
         }
     }

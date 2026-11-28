@@ -31,7 +31,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,12 +75,13 @@ import kotlinx.coroutines.launch
 import app.relay.ui.theme.*
 
 /** Clickable with a 0.97 spring press-scale and no ripple. Use on every tappable thing. */
-fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClick: () -> Unit): Modifier = composed {
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onLongClick: (() -> Unit)? = null, onClick: () -> Unit): Modifier = composed {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val s by animateFloatAsState(if (pressed) Motion.PRESS_SCALE else 1f, Motion.bouncy(), label = "press")
     this.graphicsLayer { scaleX = s; scaleY = s }
-        .clickable(interactionSource = src, indication = null, enabled = enabled, role = role, onClick = onClick)
+        .combinedClickable(interactionSource = src, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
 }
 
 /** Surface rounded card with hairline border, as in the mock. */
@@ -275,3 +286,32 @@ fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float
 @Composable
 fun rememberModels(api: RelayApi): List<ModelInfo> =
     produceState(api.cachedModels ?: FALLBACK_MODELS, api) { value = api.cachedModels ?: FALLBACK_MODELS; runCatching { api.models() }.getOrNull()?.let { value = it } }.value
+
+/** Rename: prefilled field, Save PATCHes {title} (optimistic, via the caller). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RenameSheet(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var tf by remember { mutableStateOf(TextFieldValue(current, TextRange(0, current.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val t = tf.text.replace(Regex("\\s+"), " ").trim()
+    val ok = t.isNotEmpty() && t != current
+    fun save() { if (ok) { onSave(t.take(120)); scope.hideThen(state, onDismiss) } }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.imePadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text("Rename session", style = Type.sheetTitle, color = Relay.Ink)
+            BasicTextField(
+                tf, { tf = it.copy(text = it.text.take(120)) },
+                Modifier.fillMaxWidth().focusRequester(focus).clip(RoundedCornerShape(14.dp)).background(Relay.Surface)
+                    .border(1.5.dp, Relay.Clay, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 13.dp),
+                textStyle = Type.body.copy(fontSize = 15.sp), singleLine = true, cursorBrush = SolidColor(Relay.Clay),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { save() }),
+            )
+            PrimaryButton("Save", enabled = ok) { save() }
+        }
+    }
+}

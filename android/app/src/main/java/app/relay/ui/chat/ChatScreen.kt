@@ -14,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -74,7 +76,6 @@ import app.relay.data.effortOptions
 import app.relay.data.modelOptions
 import app.relay.data.windowLabel
 import app.relay.data.withCommand
-import app.relay.data.backspaceMention
 import app.relay.data.encodeMentions
 import app.relay.data.expired
 import app.relay.data.mentionQuery
@@ -86,6 +87,7 @@ import kotlinx.serialization.json.JsonObject
 import app.relay.ui.OptionSheet
 import app.relay.ui.PickerRow
 import app.relay.ui.PrimaryButton
+import app.relay.ui.RenameSheet
 import app.relay.ui.hideThen
 import app.relay.data.OutImage
 import app.relay.ui.SectionLabel
@@ -580,35 +582,6 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
     }
 }
 
-/** Rename: prefilled field, Save PATCHes {title} (optimistic, via the caller). */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun RenameSheet(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-    var tf by remember { mutableStateOf(TextFieldValue(current, TextRange(0, current.length))) }
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    val t = tf.text.replace(Regex("\\s+"), " ").trim()
-    val ok = t.isNotEmpty() && t != current
-    fun save() { if (ok) { onSave(t.take(120)); scope.hideThen(state, onDismiss) } }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
-        Column(Modifier.imePadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Rename session", style = Type.sheetTitle, color = Relay.Ink)
-            BasicTextField(
-                tf, { tf = it.copy(text = it.text.take(120)) },
-                Modifier.fillMaxWidth().focusRequester(focus).clip(RoundedCornerShape(14.dp)).background(Relay.Surface)
-                    .border(1.5.dp, Relay.Clay, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 13.dp),
-                textStyle = Type.body.copy(fontSize = 15.sp), singleLine = true, cursorBrush = SolidColor(Relay.Clay),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = androidx.compose.ui.text.input.ImeAction.Done),
-                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { save() }),
-            )
-            PrimaryButton("Save", enabled = ok) { save() }
-        }
-    }
-}
-
 /** Streamed prose: each new chunk fades in. Text arriving mid-fade joins it at the current alpha (never darkens back). */
 @Composable
 private fun StreamingText(text: String, modifier: Modifier) {
@@ -757,9 +730,9 @@ private fun Composer(
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
 ) {
     val att = rememberAttachments()
-    var tf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
-    val text = tf.text
-    fun setText(s: String) { tf = TextFieldValue(s, TextRange(s.length)) }
+    val tf = rememberTextFieldState()
+    val text = tf.text.toString()
+    fun setText(s: String) = tf.setAll(s)
     var forced by remember { mutableStateOf(false) }  // opened with the "/" button over non-slash text
     var hidden by remember { mutableStateOf(false) }  // dismissed with back until the text changes
     val slashing = text.startsWith("/") && text.none { it.isWhitespace() }
@@ -776,7 +749,6 @@ private fun Composer(
     val empty = text.isBlank() && att.items.isEmpty()
     var sending by remember { mutableStateOf(false) } // posting images (text-only sends stay instant)
     val blocked = empty || att.busy || sending
-    val (clipHas, clipTake) = rememberClipImage(focused)
     LaunchedEffect(att.error) { att.error?.let { err = it; att.error = null } }
     val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.soft(), label = "border")
     val sendScale by animateFloatAsState(if (blocked) 0.92f else 1f, Motion.bouncy(), label = "ss")
@@ -808,7 +780,6 @@ private fun Composer(
         AnimatedVisibility(err != null, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
             Text(err ?: "", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp), style = Type.small.copy(color = Relay.Bad))
         }
-        PasteChip(focused && clipHas && att.items.size < MAX_IMAGES && !picking && !mentioning) { haptic(HapticFeedbackType.TextHandleMove); att.add(clipTake()) }
         AttachmentStrip(att, Modifier.padding(start = 4.dp))
         AnimatedVisibility(
             picking,
@@ -833,7 +804,7 @@ private fun Composer(
                     haptic(HapticFeedbackType.TextHandleMove)
                     val title = mentionTitle(s)
                     mentions[title] = s.id
-                    tf = insertMention(tf, at, q, title)
+                    tf.insertMention(at, q, title)
                     focus.requestFocus()
                 }
             }
@@ -860,19 +831,14 @@ private fun Composer(
                 contentAlignment = Alignment.Center,
             ) { app.relay.ui.Glyph(app.relay.ui.G.IMAGE, Relay.Muted, 19.dp) }
             BasicTextField(
-                value = tf,
-                onValueChange = {
-                    if (it.text != tf.text) hidden = false
-                    val cut = backspaceMention(tf.text, it.text, mentions.keys)
-                    tf = if (cut != null) TextFieldValue(cut.first, TextRange(cut.second)) else it
-                    if (err != null) err = null
-                },
-                modifier = Modifier.weight(1f).heightIn(min = 40.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused },
+                state = tf,
+                inputTransformation = remember { mentionInput({ mentions.keys }) { changed -> if (changed) hidden = false; if (err != null) err = null } },
+                modifier = Modifier.weight(1f).heightIn(min = 40.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }.imageReceiver(att),
                 textStyle = field,
-                maxLines = 6,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
                 cursorBrush = SolidColor(Relay.Clay),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                decorationBox = { inner ->
+                decorator = { inner ->
                     Box(Modifier.padding(vertical = 9.5.dp), contentAlignment = Alignment.CenterStart) {
                         if (text.isEmpty()) Text(if (running) "Queue a follow-up…" else "Reply…", style = field.copy(color = Relay.Muted))
                         inner()

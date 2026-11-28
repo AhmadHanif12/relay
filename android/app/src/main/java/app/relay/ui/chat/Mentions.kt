@@ -15,7 +15,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldBuffer
+import androidx.compose.foundation.text.input.TextFieldState
+import app.relay.data.backspaceMention
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,11 +42,23 @@ import app.relay.ui.theme.Type
 /** Display title for a mention: no `]` or newlines (they'd break the token), capped. */
 fun mentionTitle(s: Session) = s.label.replace("]", ")").replace('\n', ' ').take(100).trim()
 
-/** Replace the `@query` at [at] in [tf] with `@Title `, cursor after it. */
-fun insertMention(tf: TextFieldValue, at: Int, query: String, title: String): TextFieldValue {
-    val t = tf.text
-    val s = t.substring(0, at) + "@$title " + t.substring((at + 1 + query.length).coerceAtMost(t.length)).trimStart(' ')
-    return TextFieldValue(s, TextRange(at + title.length + 2))
+/** Replace all text, cursor at [cursor] (default: end). */
+fun TextFieldState.setAll(s: String, cursor: Int = s.length) = edit { replace(0, length, s); selection = TextRange(cursor) }
+
+/** Replace the `@query` at [at] with `@Title `, cursor after it. */
+fun TextFieldState.insertMention(at: Int, query: String, title: String) {
+    val t = text.toString()
+    setAll(t.substring(0, at) + "@$title " + t.substring((at + 1 + query.length).coerceAtMost(t.length)).trimStart(' '), at + title.length + 2)
+}
+
+/** User edits only (programmatic [TextFieldState.edit]s skip it): a backspace inside a remembered `@Title` drops the whole mention. */
+fun mentionInput(titles: () -> Collection<String>, onEdit: (textChanged: Boolean) -> Unit = {}) = object : InputTransformation {
+    override fun TextFieldBuffer.transformInput() {
+        val old = originalText.toString()
+        val cut = backspaceMention(old, toString(), titles())
+        if (cut != null) { replace(0, length, cut.first); selection = TextRange(cut.second) }
+        onEdit(toString() != old)
+    }
 }
 
 /** Prompt text with `@[Title](session:id)` tokens drawn as clay chips that open the session. */
