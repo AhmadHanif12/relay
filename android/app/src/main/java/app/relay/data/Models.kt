@@ -113,7 +113,8 @@ fun tilde(path: String, home: String?) = if (home != null && path.startsWith(hom
 
 /** Rendered chat rows, derived from events (see ChatStore). */
 sealed interface ChatItem {
-    data class User(val text: String) : ChatItem
+    /** [images] = upload paths ("/api/uploads/<id>.<ext>"). */
+    data class User(val text: String, val images: List<String> = emptyList()) : ChatItem
     data class Text(val text: String) : ChatItem
     data class Tool(val id: String, val name: String, val summary: String, val inputJson: String, val result: ToolResult?) : ChatItem {
         val isEdit get() = name in setOf("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -132,7 +133,14 @@ sealed interface ChatItem {
 }
 data class ApprovalResult(val decision: String, val message: String?, val answers: Map<String, String>?) // allow | always | deny | cancelled
 data class ToolResult(val text: String, val error: Boolean)
-data class Pending(val id: Long, val text: String)
+/** An image ready to send; [key] doubles as its cache key for the local echo. */
+class OutImage(val mediaType: String, val bytes: ByteArray, val key: String = "local:" + java.util.UUID.randomUUID())
+data class Pending(val id: Long, val text: String, val images: List<OutImage> = emptyList())
+
+private val EXT = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/gif" to "gif", "image/webp" to "webp")
+/** relay_prompt images [{id, media_type}] -> GET paths. */
+internal fun uploadPath(id: String, mediaType: String?) = "/api/uploads/$id.${EXT[mediaType] ?: "png"}"
+
 
 data class ChatState(
     val items: List<ChatItem> = emptyList(),

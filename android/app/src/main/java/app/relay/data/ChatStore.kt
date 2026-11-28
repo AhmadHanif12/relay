@@ -77,11 +77,11 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     }
 
     /** Optimistic: adds a Pending bubble immediately, POSTs the prompt, removes the bubble on failure and rethrows. */
-    suspend fun send(text: String) {
-        val p = Pending(nextPending.getAndIncrement(), text)
+    suspend fun send(text: String, images: List<OutImage> = emptyList()) {
+        val p = Pending(nextPending.getAndIncrement(), text, images)
         _state.update { it.copy(pending = it.pending + p) }
         try {
-            api.prompt(sessionId, text)
+            api.prompt(sessionId, text, images)
         } catch (e: Throwable) {
             _state.update { s -> s.copy(pending = s.pending.filter { it.id != p.id }) }
             throw e
@@ -350,7 +350,9 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
             "relay_prompt" -> {
                 val t = d.str("text").orEmpty()
                 items += if (d.str("from") == "child") ChatItem.Report(REPORT_TITLE.find(t)?.groupValues?.get(1) ?: "sub-session", t)
-                else ChatItem.User(t)
+                else ChatItem.User(t, (d?.get("images") as? JsonArray).orEmpty().mapNotNull { i ->
+                    i.obj.str("id")?.let { uploadPath(it, i.obj.str("media_type")) }
+                })
             }
             "relay_child" -> {
                 val id = d.str("id") ?: continue

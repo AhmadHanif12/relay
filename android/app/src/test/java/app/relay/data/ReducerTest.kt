@@ -241,4 +241,9 @@ class ReducerTest {
         assertEquals("8 tool uses · 45.8K tokens · 2m 5s", taskMeta(agent.copy(tokens = 45_838, durationMs = 125_000)))
         assertEquals(listOf("b1", "a1"), sortTasks(listOf(agent.copy(status = "completed"), shell)).map { it.id })
     }
+
+    @Test fun promptImages() {
+        assertEquals(listOf(ChatItem.User("", listOf("/api/uploads/a.jpg", "/api/uploads/b.png"))), toItems(listOf(
+            ev(1, "relay_prompt", """{"text":"","images":[{"id":"a","media_type":"image/jpeg"},{"id":"b","media_type":"image/png"}]}"""))))
+    }
 }

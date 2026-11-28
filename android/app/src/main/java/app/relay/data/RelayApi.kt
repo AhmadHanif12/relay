@@ -11,6 +11,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import java.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,9 +27,9 @@ import java.util.concurrent.TimeUnit
  * [RelayException] with the server's `error` message on non-2xx.
  *
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
- * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text},
+ * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text, images?}, GET /api/uploads/<id>.<ext>,
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
- * PATCH /api/sessions/:id {model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
+ * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
  * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running). One instance per machine base URL ([RelayApi.at]).
  */
@@ -56,10 +60,10 @@ class RelayApi private constructor(val base: String) {
     suspend fun fs(path: String? = null): Dir =
         get("/api/fs" + (path?.let { "?path=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") } ?: ""))
     suspend fun recentFolders(): List<String> = get("/api/recent-folders")
-    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?): Session =
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList()): Session =
         json.decodeFromString(call("/api/sessions", buildJsonObject {
             put("cwd", cwd); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
-            put("effort", effort); put("compact_window", compactWindow)
+            put("effort", effort); put("compact_window", compactWindow); images(images)
         }))
     /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
     suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
@@ -69,7 +73,21 @@ class RelayApi private constructor(val base: String) {
     @Volatile var cachedModels: List<ModelInfo>? = null
         private set
     suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it; lastModels = it }
-    suspend fun prompt(id: String, text: String) { call("/api/sessions/$id/prompt", buildJsonObject { put("text", text) }) }
+    suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList()) {
+        call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images) })
+    }
+    private fun JsonObjectBuilder.images(images: List<OutImage>) {
+        if (images.isNotEmpty()) put("images", buildJsonArray {
+            images.forEach { i -> addJsonObject { put("media_type", i.mediaType); put("data", Base64.getEncoder().encodeToString(i.bytes)) } }
+        })
+    }
+    /** Raw bytes of an upload path (immutable; callers cache). */
+    suspend fun bytes(path: String): ByteArray = withContext(Dispatchers.IO) {
+        http.newCall(Request.Builder().url(base + path).build()).execute().use { r ->
+            if (!r.isSuccessful) throw RelayException("HTTP ${r.code}", r.code)
+            r.body!!.bytes()
+        }
+    }
     suspend fun answer(id: String, approvalId: String, body: JsonObject) { call("/api/sessions/$id/approvals/$approvalId", body) }
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }

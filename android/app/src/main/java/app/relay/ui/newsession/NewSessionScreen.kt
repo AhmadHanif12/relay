@@ -175,7 +175,9 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
 
     val folder = picked ?: recent.firstOrNull() ?: home
     val folders = (listOfNotNull(browsed) + recent + listOfNotNull(home)).distinct()
-    val canStart = folder != null && prompt.isNotBlank() && !busy
+    val att = app.relay.ui.chat.rememberAttachments()
+    LaunchedEffect(att.error) { att.error?.let { error = it; att.error = null } }
+    val canStart = folder != null && (prompt.isNotBlank() || att.items.isNotEmpty()) && !att.busy && !busy
     val modelInfo = models.find { it.value == model }
     // Drop an effort the newly picked model doesn't support.
     LaunchedEffect(modelInfo) { if (effort != null && modelInfo != null && effort !in modelInfo.efforts) effort = null }
@@ -253,6 +255,10 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
 
             Section("First message") {
                 var focused by remember { mutableStateOf(false) }
+                val (clipHas, clipTake) = app.relay.ui.chat.rememberClipImage(focused)
+                Column {
+                app.relay.ui.chat.PasteChip(focused && clipHas && att.items.size < app.relay.ui.chat.MAX_IMAGES) { haptic(HapticFeedbackType.TextHandleMove); att.add(clipTake()) }
+                app.relay.ui.chat.AttachmentStrip(att)
                 val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.snappy(), label = "border")
                 val shape = RoundedCornerShape(16.dp)
                 BasicTextField(
@@ -273,6 +279,13 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                         }
                     },
                 )
+                Row(Modifier.padding(top = 8.dp).clip(CircleShape).pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
+                    .padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Glyph(G.IMAGE, Relay.Rust, 18.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add images", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
+                }
+                }
             }
 
             // Keep the last message around so the exit animation doesn't show an empty line.
@@ -306,7 +319,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window).id)
+                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window, att.items.map { it.out }).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false

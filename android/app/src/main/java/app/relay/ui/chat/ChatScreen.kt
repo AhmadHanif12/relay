@@ -85,6 +85,9 @@ import android.os.Vibrator
 import kotlinx.serialization.json.JsonObject
 import app.relay.ui.OptionSheet
 import app.relay.ui.PickerRow
+import app.relay.ui.PrimaryButton
+import app.relay.ui.hideThen
+import app.relay.data.OutImage
 import app.relay.ui.SectionLabel
 import app.relay.ui.rememberModels
 import kotlinx.serialization.json.JsonNull
@@ -144,6 +147,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
     val models = rememberModels(api)
     var settingsOpen by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
     var tasksOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<String?>(null) } // open the sheet straight to this task
@@ -260,10 +265,10 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             ) {
                 itemsIndexed(state.items, key = { i, _ -> i }, contentType = { _, it -> it::class }) { i, it ->
                     val fresh = remember { i >= baseline && animated.add(i) }
-                    ItemView(it, fresh, onOpen, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
+                    ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
                 }
                 items(state.pending, key = { "p${it.id}" }) {
-                    UserBubble(it.text, onOpen, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+                    UserBubble(api, it.text, it.images.map { i -> i.key }, onOpen, { viewing = it }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
                         .entrance(true, alpha = 0.75f, rise = 16.dp, from = 0.96f, origin = TransformOrigin(1f, 1f)))
                 }
                 if (streaming) item(key = "stream") {
@@ -339,7 +344,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             mode = session?.permissionMode,
             onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
             onModes = { modesOpen = true },
-            onSend = { store.send(it) },
+            onSend = { t, imgs -> store.send(t, imgs) },
             onStop = { store.interrupt() },
         )
     }
@@ -349,7 +354,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         modesOpen = false; change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
     }
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) })
-    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onModel = { m ->
+    viewing?.let { ImageViewer(api, it) { viewing = null } }
+    if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
+        change({ it.copy(title = t) }) { put("title", t) }
+    }
+    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = { m ->
         val info = models.find { it.value == m }
         val drop = s.effort != null && info != null && s.effort !in info.efforts
         change({ it.copy(model = m, effort = if (drop) null else it.effort) }) { put("model", m); if (drop) put("effort", JsonNull) }
@@ -363,7 +372,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
-    api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit,
+    api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -381,6 +390,7 @@ private fun SettingsSheet(
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Session settings", style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(bottom = 4.dp))
+            Column(Modifier.fillMaxWidth().card()) { PickerRow("Name", s.label.take(28) + if (s.label.length > 28) "…" else "", null, onRename) }
             Column(Modifier.fillMaxWidth().card()) {
                 PickerRow("Model", info?.displayName ?: modelLabel(s.model), null) { sub = "model" }
                 HorizontalDivider(color = Relay.LineSoft)
@@ -491,10 +501,10 @@ private fun Modifier.entrance(
 }
 
 @Composable
-private fun ItemView(it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
+private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
-        is ChatItem.User -> UserBubble(it.text, onOpen, modifier)
+        is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
         is ChatItem.Text -> Markdown(it.text, modifier)
         is ChatItem.Tool -> ToolCard(it, taskFor(it, tasks), onTask, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
@@ -559,12 +569,42 @@ private fun ReportNote(r: ChatItem.Report, modifier: Modifier) {
 private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)
 
 @Composable
-private fun UserBubble(text: String, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier) {
     val open by rememberUpdatedState(onOpen)
     val shown = remember(text) { mentionText(text) { open(it) } }
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-        Box(Modifier.fillMaxWidth(0.82f), contentAlignment = Alignment.CenterEnd) {
-            Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
+        Column(Modifier.fillMaxWidth(0.82f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (images.isNotEmpty()) BubbleImages(api, images, onImage)
+            if (text.isNotEmpty()) Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
+        }
+    }
+}
+
+/** Rename: prefilled field, Save PATCHes {title} (optimistic, via the caller). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RenameSheet(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var tf by remember { mutableStateOf(TextFieldValue(current, TextRange(0, current.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val t = tf.text.replace(Regex("\\s+"), " ").trim()
+    val ok = t.isNotEmpty() && t != current
+    fun save() { if (ok) { onSave(t.take(120)); scope.hideThen(state, onDismiss) } }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.imePadding().padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text("Rename session", style = Type.sheetTitle, color = Relay.Ink)
+            BasicTextField(
+                tf, { tf = it.copy(text = it.text.take(120)) },
+                Modifier.fillMaxWidth().focusRequester(focus).clip(RoundedCornerShape(14.dp)).background(Relay.Surface)
+                    .border(1.5.dp, Relay.Clay, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 13.dp),
+                textStyle = Type.body.copy(fontSize = 15.sp), singleLine = true, cursorBrush = SolidColor(Relay.Clay),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = androidx.compose.ui.text.input.ImeAction.Done),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { save() }),
+            )
+            PrimaryButton("Save", enabled = ok) { save() }
         }
     }
 }
@@ -714,8 +754,9 @@ private fun StatusPill(status: Int) {
 private fun Composer(
     api: RelayApi, sessionId: String,
     running: Boolean, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
-    onSend: suspend (String) -> Unit, onStop: suspend () -> Unit,
+    onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
 ) {
+    val att = rememberAttachments()
     var tf by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     val text = tf.text
     fun setText(s: String) { tf = TextFieldValue(s, TextRange(s.length)) }
@@ -732,23 +773,30 @@ private fun Composer(
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
-    val empty = text.isBlank()
+    val empty = text.isBlank() && att.items.isEmpty()
+    var sending by remember { mutableStateOf(false) } // posting images (text-only sends stay instant)
+    val blocked = empty || att.busy || sending
+    val (clipHas, clipTake) = rememberClipImage(focused)
+    LaunchedEffect(att.error) { att.error?.let { err = it; att.error = null } }
     val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.soft(), label = "border")
-    val sendScale by animateFloatAsState(if (empty) 0.92f else 1f, Motion.bouncy(), label = "ss")
-    val sendAlpha by animateFloatAsState(if (empty) 0.45f else 1f, Motion.soft(), label = "sa")
+    val sendScale by animateFloatAsState(if (blocked) 0.92f else 1f, Motion.bouncy(), label = "ss")
+    val sendAlpha by animateFloatAsState(if (blocked) 0.45f else 1f, Motion.soft(), label = "sa")
     val field = TextStyle(fontFamily = Inter, fontSize = 15.sp, lineHeight = 21.sp, color = Relay.Ink)
 
     fun send() {
         val t = text.trim()
-        if (t.isEmpty()) return
+        if (blocked) return
         val m = mentions.toMap()
+        val imgs = att.take()
         setText(""); err = null; forced = false; mentions.clear()
         haptic(HapticFeedbackType.TextHandleMove)
+        sending = imgs.isNotEmpty()
         scope.launch {
-            try { onSend(encodeMentions(t, m)) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            try { onSend(encodeMentions(t, m), imgs.map { it.out }) } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 if (tf.text.isEmpty()) { setText(t); mentions.putAll(m) }
+                att.restore(imgs)
                 err = e.message ?: "Couldn't send"
-            }
+            } finally { sending = false }
         }
     }
 
@@ -760,6 +808,8 @@ private fun Composer(
         AnimatedVisibility(err != null, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
             Text(err ?: "", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp), style = Type.small.copy(color = Relay.Bad))
         }
+        PasteChip(focused && clipHas && att.items.size < MAX_IMAGES && !picking && !mentioning) { haptic(HapticFeedbackType.TextHandleMove); att.add(clipTake()) }
+        AttachmentStrip(att, Modifier.padding(start = 4.dp))
         AnimatedVisibility(
             picking,
             enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
@@ -804,6 +854,11 @@ private fun Composer(
                 }.size(40.dp).clip(CircleShape).background(slashBg).semantics { contentDescription = "Skills and commands" },
                 contentAlignment = Alignment.Center,
             ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
+            Box(
+                Modifier.pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
+                    .size(40.dp).clip(CircleShape).background(Relay.Paper).semantics { contentDescription = "Attach images" },
+                contentAlignment = Alignment.Center,
+            ) { app.relay.ui.Glyph(app.relay.ui.G.IMAGE, Relay.Muted, 19.dp) }
             BasicTextField(
                 value = tf,
                 onValueChange = {
@@ -840,7 +895,7 @@ private fun Composer(
                 ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Relay.Ivory)) }
             }
             Box(
-                Modifier.pressable(enabled = !empty) { send() }
+                Modifier.pressable(enabled = !blocked) { send() }
                     .graphicsLayer { scaleX = sendScale; scaleY = sendScale; alpha = sendAlpha }
                     .size(40.dp).clip(CircleShape).background(Relay.Rust).semantics { contentDescription = "Send" },
                 contentAlignment = Alignment.Center,
