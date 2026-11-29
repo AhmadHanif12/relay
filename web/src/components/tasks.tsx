@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { relay, kTokens, type Task } from '@/api';
 import { Markdown } from '@/components/markdown';
+import { addPending } from '@/store';
 import { toolLabel } from '@/components/approval';
 import { cn } from '@/lib/utils';
 import { buzz, press, soft, spring, Sheet, Skeleton } from '@/motion';
@@ -21,7 +22,19 @@ const meta = (t: Task) => [
   t.durationMs !== undefined && secs(t.durationMs),
 ].filter(Boolean).join(' · ');
 
-/** Header chip: pulsing "N running" while anything runs, else "N tasks". */
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+/** "2 agents running", "1 agent · 3 commands running"; nothing running = "N tasks". Mirrors chipLabel in Models.kt. */
+const chipLabel = (tasks: Task[]) => {
+  const run = tasks.filter(live);
+  if (!run.length) return plural(tasks.length, 'task');
+  const a = run.filter(isAgent).length;
+  return [a && plural(a, 'agent'), run.length - a && plural(run.length - a, 'command')].filter(Boolean).join(' · ') + ' running';
+};
+export const runningAgents = (tasks: Task[]) => tasks.filter((t) => isAgent(t) && live(t));
+const agentMessage = (t: Task, text: string) =>
+  `Message for background agent "${t.description}" (id ${t.id}): ${text}\n\nForward this to that agent with SendMessage (to: "${t.id}") and carry on.`;
+
+/** Header chip: pulsing dot + chipLabel while anything runs, else "N tasks". */
 export function TasksChip({ tasks, onClick }: { tasks: Task[]; onClick: () => void }) {
   const n = tasks.filter(live).length;
   return (
@@ -29,7 +42,20 @@ export function TasksChip({ tasks, onClick }: { tasks: Task[]; onClick: () => vo
       initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.8 }}
       className={cn('flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium', n ? 'bg-rust-tint text-rust-ink' : 'bg-paper text-body')}>
       {n > 0 && <motion.span className="size-1.5 rounded-full bg-clay" animate={{ scale: [1, 1.5, 1], opacity: [1, 0.5, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />}
-      {n ? `${n} running` : `${tasks.length} task${tasks.length === 1 ? '' : 's'}`}
+      {chipLabel(tasks)}
+    </motion.button>
+  );
+}
+
+/** Above the composer while subagents run: "● Explore: Speed up loading" or "● 2 agents running". */
+export function AgentsPill({ agents, onClick }: { agents: Task[]; onClick: () => void }) {
+  const one = agents.length === 1 ? agents[0] : undefined;
+  return (
+    <motion.button {...press} onClick={() => { buzz(10); onClick(); }} aria-label="Running agents"
+      initial={{ opacity: 0, y: 12, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.9 }}
+      className="z-10 mx-auto mb-1 flex h-9 max-w-[90%] items-center gap-2 rounded-full bg-rust-tint px-4 text-[13px] font-medium text-rust-ink">
+      <motion.span className="size-2 shrink-0 rounded-full bg-clay" animate={{ scale: [1, 1.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />
+      <span className="truncate">{one ? [one.subagentType, one.description].filter(Boolean).join(': ') || '1 agent running' : `${agents.length} agents running`}</span>
     </motion.button>
   );
 }
@@ -138,7 +164,37 @@ function Detail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: 
             {running && data?.kind === 'transcript' && <motion.p animate={{ opacity: [0.4, 1, 0.4] }} transition={{ repeat: Infinity, duration: 1.4 }} className="text-[12.5px] text-muted">Working…</motion.p>}
           </div>
         )}
+      {running && isAgent(t) && <MessageAgent base={base} sid={sid} t={t} />}
     </>
+  );
+}
+
+/** No direct line to a subagent: the text goes to the main session as a prompt asking it to SendMessage. */
+function MessageAgent({ base, sid, t }: { base: string; sid: string; t: Task }) {
+  const [text, setText] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const send = async () => {
+    const v = text.trim();
+    if (!v || busy) return;
+    const wire = agentMessage(t, v);
+    setBusy(true); setNote('');
+    const undo = addPending(wire);
+    try { await relay(base).prompt(sid, wire); setText(''); setNote('Sent. It shows in the chat as your message.'); }
+    catch (e) { undo(); setNote(`Couldn't send: ${(e as Error).message}`); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="shrink-0 px-4 pt-2 pb-3">
+      <div className="flex items-end gap-2">
+        <textarea rows={1} value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this agent…"
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+          className="max-h-28 min-h-10 flex-1 resize-none rounded-[20px] border border-line bg-surface px-3.5 py-2 text-[14px] text-ink outline-none placeholder:text-muted" />
+        <motion.button {...press} onClick={send} disabled={!text.trim() || busy} aria-label="Send to agent"
+          className="flex size-10 shrink-0 items-center justify-center rounded-full bg-rust text-white disabled:bg-sand disabled:text-muted"><Icon.Up /></motion.button>
+      </div>
+      <p className="mt-1.5 px-1 text-[12px] text-muted">{note || 'Delivered via the main session; queued if Claude is mid-turn.'}</p>
+    </div>
   );
 }
 

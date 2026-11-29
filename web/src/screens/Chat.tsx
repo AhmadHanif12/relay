@@ -8,7 +8,7 @@ import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, MentionPicker,
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
-import { TasksChip, TasksSheet, useTasks, taskLine, taskState } from '@/components/tasks';
+import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
 import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
@@ -128,6 +128,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
     const t = setTimeout(() => qc.invalidateQueries({ queryKey: [base, 'tasks', id] }), 300);
     return () => clearTimeout(t);
   }, [nTaskEvents, connects, mine]);
+  const agents = runningAgents(tasks);
   const byToolUse = useMemo(() => new Map(tasks.filter((t) => t.toolUseId).map((t) => [t.toolUseId!, t])), [tasks]);
 
   // Pending = no result yet and the server still holds it (or it arrived after our last look at `waiting`).
@@ -250,6 +251,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             Claude needs your approval
           </motion.button>
         )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
       <Composer base={base} id={id} cwd={session?.cwd} home={home} running={running}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}

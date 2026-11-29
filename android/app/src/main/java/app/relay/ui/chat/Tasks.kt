@@ -12,6 +12,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -19,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.contentDescription
@@ -33,6 +36,8 @@ import app.relay.data.RelayApi
 import app.relay.data.RelayException
 import app.relay.data.TaskEntry
 import app.relay.data.TaskOutput
+import app.relay.data.agentsLabel
+import app.relay.data.chipLabel
 import app.relay.data.sortTasks
 import app.relay.data.taskMeta
 import app.relay.ui.G
@@ -54,7 +59,7 @@ import kotlinx.coroutines.launch
 private const val TERMINAL_D = "M5 8L9 12L5 16M12 16H19"
 private const val BACK_D = "M15 5L8 12L15 19"
 
-/** Header chip: pulsing dot + "N running", else "N tasks". */
+/** Header chip: pulsing dot + "2 agents running" / "1 agent · 3 commands running", else "N tasks". */
 @Composable
 fun BackgroundChip(tasks: List<BgTask>, onClick: () -> Unit) {
     val running = tasks.count { it.running }
@@ -65,9 +70,24 @@ fun BackgroundChip(tasks: List<BgTask>, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (running > 0) { PulseDot(); Spacer(Modifier.width(6.dp)) }
-        AnimatedContent(if (running > 0) "$running running" else if (tasks.size == 1) "1 task" else "${tasks.size} tasks", label = "chip") { t ->
+        AnimatedContent(chipLabel(tasks), label = "chip") { t ->
             Text(t, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = if (running > 0) Relay.RustText else Relay.Muted, maxLines = 1)
         }
+    }
+}
+
+/** Above the composer while subagents run: "● Explore: Speed up loading" or "● 2 agents running". */
+@Composable
+fun AgentsPill(agents: List<BgTask>, onClick: () -> Unit) {
+    Row(
+        Modifier.padding(bottom = 6.dp).pressable(onClick = onClick).height(34.dp).clip(CircleShape).background(Relay.RustTint)
+            .padding(start = 6.dp, end = 14.dp).semantics { contentDescription = "Running agents" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PulseDot()
+        Spacer(Modifier.width(4.dp))
+        Text(agentsLabel(agents), Modifier.widthIn(max = 300.dp), fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = Relay.RustText,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -84,7 +104,7 @@ private fun PulseDot(size: Dp = 7.dp) {
 /** Tasks list, running first; tapping one pushes its detail inside the sheet. [initial] opens straight to a task. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TasksSheet(api: RelayApi, sessionId: String, tasks: List<BgTask>, initial: String?, onDismiss: () -> Unit, onStop: suspend (String) -> Unit) {
+fun TasksSheet(api: RelayApi, sessionId: String, tasks: List<BgTask>, initial: String?, onDismiss: () -> Unit, onStop: suspend (String) -> Unit, onMessage: suspend (BgTask, String) -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var open by remember { mutableStateOf(initial) }
     var err by remember { mutableStateOf<String?>(null) }
@@ -112,7 +132,7 @@ fun TasksSheet(api: RelayApi, sessionId: String, tasks: List<BgTask>, initial: S
             Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
                 AnimatedVisibility(err != null) { Text(err.orEmpty(), Modifier.padding(bottom = 8.dp), style = Type.small.copy(color = Relay.Bad)) }
                 if (t == null) TaskList(tasks, { open = it.id }, stop)
-                else TaskDetail(api, sessionId, t, onBack = { open = null }, onStop = { stop(t.id) })
+                else TaskDetail(api, sessionId, t, onBack = { open = null }, onStop = { stop(t.id) }, onMessage = { onMessage(t, it) })
             }
         }
     }
@@ -189,7 +209,7 @@ private fun StopButton(onClick: () -> Unit) {
 
 /** Shell output or subagent transcript; polls while the task runs (2s shell, 3s agent), one last fetch when it ends. */
 @Composable
-private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() -> Unit)?, onStop: () -> Unit) {
+private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() -> Unit)?, onStop: () -> Unit, onMessage: suspend (String) -> Unit) {
     var out by remember(t.id) { mutableStateOf<TaskOutput?>(null) }
     var loaded by remember(t.id) { mutableStateOf(false) }
     LaunchedEffect(t.id, t.running) {
@@ -199,7 +219,7 @@ private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() 
             delay(if (t.isAgent) 3000 else 2000)
         }
     }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.85f)) {
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.85f).imePadding()) {
         Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (onBack != null) {
                 Box(Modifier.pressable(onClick = onBack).size(36.dp).semantics { contentDescription = "Back to tasks" }, contentAlignment = Alignment.CenterStart) {
@@ -216,12 +236,48 @@ private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() 
             if (t.running) StopButton(onStop) else TaskPill(t)
         }
         val o = out
-        when {
+        Box(Modifier.weight(1f)) { when {
             !loaded -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { listOf(0.9f, 0.7f, 0.8f).forEach { Skeleton(Modifier.fillMaxWidth(it).height(14.dp)) } }
             o == null -> Text(if (t.running) "No output yet" else t.error ?: "No output", style = Type.small)
             o.kind == "text" -> ShellOutput(o)
             else -> AgentTranscript(t, o)
+        } }
+        if (t.isAgent && t.running) MessageAgent(onMessage)
+    }
+}
+
+/** There's no direct line to a subagent: the text goes to the main session as a prompt asking it to SendMessage. */
+@Composable
+private fun MessageAgent(onSend: suspend (String) -> Unit) {
+    var input by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun send() {
+        val text = input.trim()
+        if (text.isEmpty() || sending) return
+        sending = true; note = null
+        scope.launch {
+            try { onSend(text); input = ""; note = "Sent. It shows in the chat as your message." }
+            catch (e: CancellationException) { throw e } catch (e: Exception) { note = e.message ?: "Couldn't send" }
+            finally { sending = false }
         }
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                input, { input = it }, Modifier.weight(1f),
+                placeholder = { Text("Message this agent…", style = Type.bubble.copy(color = Relay.Muted)) },
+                textStyle = Type.bubble, shape = RoundedCornerShape(20.dp), maxLines = 4,
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Relay.Line, unfocusedBorderColor = Relay.Line, cursorColor = Relay.Rust),
+            )
+            Spacer(Modifier.width(8.dp))
+            val can = input.isNotBlank() && !sending
+            Box(Modifier.size(44.dp).clip(CircleShape).background(if (can) Relay.Rust else Relay.Sand)
+                .pressable(enabled = can) { send() }.semantics { contentDescription = "Send to agent" },
+                contentAlignment = Alignment.Center) { Glyph(G.UP, if (can) Color.White else Relay.Muted, 18.dp) }
+        }
+        Text(note ?: "Delivered via the main session; queued if Claude is mid-turn.", Modifier.padding(top = 6.dp, start = 4.dp), style = Type.small)
     }
 }
 
