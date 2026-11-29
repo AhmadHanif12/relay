@@ -180,12 +180,17 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     LaunchedEffect(state.caughtUp) {
         if (state.caughtUp && !everCaught) {
             baseline = state.items.size
+            list.scrollToItem(end) // before everCaught, so the older-page trigger below doesn't see index 0
             everCaught = true
-            list.scrollToItem(end)
         }
     }
     val viewportH by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
     LaunchedEffect(end, state.streaming.length, viewportH) { if (everCaught && pinned) toBottom() }
+
+    // Near the top with more history on the server: fetch the next older page.
+    LaunchedEffect(list) {
+        snapshotFlow { (everCaught && state.hasOlder && list.firstVisibleItemIndex < 5) to state.items.size }.collect { (go, _) -> if (go) store.loadOlder() }
+    }
 
     val nearBottom by remember {
         derivedStateOf {
@@ -258,7 +263,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     LaunchedEffect(state.items.size, everCaught) {
         if (!everCaught) return@LaunchedEffect
         state.items.forEachIndexed { i, it ->
-            if (it is ChatItem.Approval && seenApprovals.add(it.id) && i >= baseline && it.result == null) {
+            if (it is ChatItem.Approval && seenApprovals.add(it.id) && i - state.head >= baseline && it.result == null) {
                 haptic(HapticFeedbackType.LongPress)
                 ctx.getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 50, 90, 50), -1))
             }
@@ -275,8 +280,9 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                itemsIndexed(state.items, key = { i, _ -> i }, contentType = { _, it -> it::class }) { i, it ->
-                    val fresh = remember { i >= baseline && animated.add(i) }
+                // Keys stay put when older history is prepended (head grows), so the list holds its position.
+                itemsIndexed(state.items, key = { i, _ -> i - state.head }, contentType = { _, it -> it::class }) { i, it ->
+                    val fresh = remember { i - state.head >= baseline && animated.add(i - state.head) }
                     ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
                 }
                 items(state.pending, key = { "p${it.id}" }) {

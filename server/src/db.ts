@@ -45,6 +45,11 @@ export type Session = {
 };
 export type Event = { seq: number; type: string; data: unknown };
 
+// Event types a chat client draws (plus relay_status for the running dot). Everything else (system
+// init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
+const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
+  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
+
 const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, effort, compact_window, status, created_at, updated_at)
     VALUES (@id, @parent_id, NULL, @cwd, @title, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
@@ -56,6 +61,9 @@ const q = {
   maxSeq: db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events WHERE session_id = ?`),
   addEvent: db.prepare(`INSERT INTO events (session_id, seq, type, json) VALUES (?, ?, ?, ?)`),
   eventsAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq`),
+  shownAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? AND ${SHOWN} ORDER BY seq`),
+  tasks: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type = 'system' AND json_extract(json, '$.subtype') GLOB 'task_*' ORDER BY seq`),
+  shownBefore: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq < ? AND ${SHOWN} ORDER BY seq DESC LIMIT ?`),
 };
 
 export const sessions = {
@@ -74,6 +82,25 @@ export const sessions = {
   },
 };
 
+type Row = { seq: number; type: string; json: string };
+const row = (r: Row): Event => ({ seq: r.seq, type: r.type, data: JSON.parse(r.json) });
+
+/** Wire copy of an event for chat clients: drops what they never draw. A tool result's `tool_use_result` repeats
+ * its content, image blocks carry base64 (clients show "[image]") and thinking blocks carry signatures; together
+ * they are most of a long session's bytes. Never mutates `e` (live events are shared with other listeners). */
+export function slim(e: Event): Event {
+  const m = (e.data as any)?.message;
+  if (e.type === 'assistant' && Array.isArray(m?.content) && m.content.some((b: any) => /thinking/.test(b?.type)))
+    return { ...e, data: { ...(e.data as object), message: { ...m, content: m.content.filter((b: any) => !/thinking/.test(b?.type)) } } };
+  if (e.type !== 'user') return e;
+  const { tool_use_result: _, ...d } = e.data as any;
+  const noData = (b: any) => (b?.type === 'image' || b?.type === 'document' ? { type: b.type } : b);
+  const content = d.message?.content;
+  if (Array.isArray(content)) d.message = { ...d.message, content: content.map((b: any) =>
+    b?.type === 'tool_result' && Array.isArray(b.content) ? { ...b, content: b.content.map(noData) } : noData(b)) };
+  return { ...e, data: d };
+}
+
 export const events = {
   // ponytail: MAX(seq) per append is fine at chat volume; cache per session if it shows up in profiles.
   append(sessionId: string, type: string, data: unknown): Event {
@@ -82,7 +109,17 @@ export const events = {
     return { seq, type, data };
   },
   after(sessionId: string, seq: number): Event[] {
-    return (q.eventsAfter.all(sessionId, seq) as { seq: number; type: string; json: string }[])
-      .map((r) => ({ seq: r.seq, type: r.type, data: JSON.parse(r.json) }));
+    return (q.eventsAfter.all(sessionId, seq) as Row[]).map(row);
+  },
+  /** system task_* events (see tasks.ts), without parsing the whole log. */
+  tasks: (sessionId: string): Event[] => (q.tasks.all(sessionId) as Row[]).map(row),
+  /** Drawable events after `seq`, oldest first. */
+  shownAfter: (sessionId: string, seq: number): Event[] => (q.shownAfter.all(sessionId, seq) as Row[]).map((r) => slim(row(r))),
+  /** The `limit` newest drawable events before `seq`, oldest first; `before` is the cursor for the next older page, 0 = none left. */
+  page(sessionId: string, seq: number, limit: number): { events: Event[]; before: number } {
+    const rows = q.shownBefore.all(sessionId, seq, limit + 1) as Row[];
+    const more = rows.length > limit;
+    const page = rows.slice(0, limit).reverse().map((r) => slim(row(r)));
+    return { events: page, before: more ? page[0].seq : 0 };
   },
 };
