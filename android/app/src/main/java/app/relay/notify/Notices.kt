@@ -85,8 +85,11 @@ object Notices {
         return PendingIntent.getActivity(ctx, "$machineId/$sessionId".hashCode(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    fun connection(ctx: Context, text: String): Notification =
-        NotificationCompat.Builder(ctx, CH_CONN).setSmallIcon(R.drawable.ic_notify).setContentTitle("Relay").setContentText(text)
+    /** The ongoing notification Android requires while the service listens. Fixed text on purpose: a live
+     *  "Connecting…/Reconnecting…" state goes stale and alarms people while the app works fine. */
+    fun connection(ctx: Context): Notification =
+        NotificationCompat.Builder(ctx, CH_CONN).setSmallIcon(R.drawable.ic_notify).setContentTitle("Relay")
+            .setContentText("Listening for approvals and finished turns")
             .setOngoing(true).setSilent(true).setShowWhen(false).setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
 
@@ -141,7 +144,7 @@ class NoticeService : Service() {
         super.onCreate()
         Machines.init(applicationContext)
         Notices.channels(this)
-        ServiceCompat.startForeground(this, Notices.ID_CONN, Notices.connection(this, "Connecting…"),
+        ServiceCompat.startForeground(this, Notices.ID_CONN, Notices.connection(this),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
         scope.launch {
@@ -149,7 +152,6 @@ class NoticeService : Service() {
                 val keys = list.map { it.id to it.url }.toSet()
                 conns.keys.filter { it !in keys }.forEach { conns.remove(it)?.close() }
                 list.forEach { m -> conns.getOrPut(m.id to m.url) { Conn(m).also { it.connect() } } }
-                status()
             }
         }
     }
@@ -161,12 +163,6 @@ class NoticeService : Service() {
         conns.values.forEach { it.close() }
         scope.cancel()
         super.onDestroy()
-    }
-
-    private fun status() {
-        val n = conns.size
-        val text = if (conns.values.all { it.open }) "Watching $n machine${if (n == 1) "" else "s"}" else "Reconnecting…"
-        @Suppress("MissingPermission") if (Notices.permitted(this)) Notices.nm(this).notify(Notices.ID_CONN, Notices.connection(this, text))
     }
 
     private fun onNotice(m: Machine, n: Notice, replayed: MutableSet<String>) {
@@ -185,7 +181,6 @@ class NoticeService : Service() {
 
     private inner class Conn(val m: Machine) {
         var ws: WebSocket? = null
-        var open = false
         var closed = false
         var backoff = MIN
         var retry: Job? = null
@@ -198,7 +193,7 @@ class NoticeService : Service() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     scope.launch {
                         if (ws !== webSocket) return@launch
-                        open = true; backoff = MIN; status()
+                        backoff = MIN
                         // Pending approvals are replayed right after connect; anything we still show that
                         // wasn't replayed was answered while we were offline.
                         delay(3000)
@@ -219,7 +214,7 @@ class NoticeService : Service() {
 
         fun dropped(s: WebSocket) {
             if (ws !== s) return
-            ws = null; open = false; status()
+            ws = null
             val wait = backoff
             backoff = (backoff * 2).coerceAtMost(MAX)
             retry?.cancel()
@@ -228,7 +223,7 @@ class NoticeService : Service() {
 
         /** Network came back: retry now instead of waiting out the backoff; [force] also drops a live socket. */
         fun kick(force: Boolean) {
-            if (force) ws?.let { val s = it; ws = null; open = false; s.cancel() }
+            if (force) ws?.let { val s = it; ws = null; s.cancel() }
             if (ws == null) { backoff = MIN; connect() }
         }
 
