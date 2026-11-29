@@ -300,7 +300,7 @@ fun chipLabel(tasks: List<BgTask>): String {
 /** Pill above the composer while agents run: "Explore: Speed up loading" for one, "2 agents running" for more. */
 fun agentsLabel(agents: List<BgTask>): String = agents.singleOrNull()
     ?.let { a -> listOfNotNull(a.subagentType, a.description.ifEmpty { null }).joinToString(": ").ifEmpty { "1 agent running" } }
-    ?: "${agents.size} agents running"
+    ?: if (agents.isEmpty()) "Agent finished" else "${agents.size} agents running" // empty only while the pill animates out
 
 /** The SDK can't message a subagent directly; the main session forwards it with SendMessage. */
 fun agentMessage(t: BgTask, text: String) =

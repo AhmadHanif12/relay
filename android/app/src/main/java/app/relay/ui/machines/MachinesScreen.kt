@@ -129,7 +129,7 @@ fun MachinesScreen(onBack: () -> Unit) {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp).navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionLabel("Your machines")
+            if (machines.isNotEmpty()) SectionLabel("Your machines")
             Column(Modifier.fillMaxWidth().card().animateContentSize(Motion.snappy())) {
                 machines.forEachIndexed { i, m ->
                     key(m.id) {

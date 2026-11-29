@@ -193,7 +193,7 @@ function MessageAgent({ base, sid, t }: { base: string; sid: string; t: Task }) 
         <motion.button {...press} onClick={send} disabled={!text.trim() || busy} aria-label="Send to agent"
           className="flex size-10 shrink-0 items-center justify-center rounded-full bg-rust text-white disabled:bg-sand disabled:text-muted"><Icon.Up /></motion.button>
       </div>
-      <p className="mt-1.5 px-1 text-[12px] text-muted">{note || 'Delivered via the main session; queued if Claude is mid-turn.'}</p>
+      <p className="mt-1.5 px-1 text-[12px] text-muted">{note || 'Delivered via the main session; queued if the session is busy.'}</p>
     </div>
   );
 }

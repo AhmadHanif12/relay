@@ -277,7 +277,7 @@ private fun MessageAgent(onSend: suspend (String) -> Unit) {
                 .pressable(enabled = can) { send() }.semantics { contentDescription = "Send to agent" },
                 contentAlignment = Alignment.Center) { Glyph(G.UP, if (can) Color.White else Relay.Muted, 18.dp) }
         }
-        Text(note ?: "Delivered via the main session; queued if Claude is mid-turn.", Modifier.padding(top = 6.dp, start = 4.dp), style = Type.small)
+        Text(note ?: "Delivered via the main session; queued if the session is busy.", Modifier.padding(top = 6.dp, start = 4.dp), style = Type.small)
     }
 }
 
