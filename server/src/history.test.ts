@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-db-'));
-const { events, slim } = await import('./db.ts');
+const { events, slim, uploadPath } = await import('./db.ts');
+const { existsSync } = await import('node:fs');
 
 test('history pages walk back over drawable events only, slimmed', () => {
   const s = 's1';
@@ -34,4 +35,16 @@ test('history pages walk back over drawable events only, slimmed', () => {
   const thought = { seq: 2, type: 'assistant', data: { message: { content: [{ type: 'thinking', signature: 'x' }, { type: 'text', text: 'hi' }] } } };
   assert.deepEqual(slim(thought).data, { message: { content: [{ type: 'text', text: 'hi' }] } });
   assert.equal(thought.data.message.content.length, 2);
+});
+
+test('tool-result images become upload files named by content, reused on replay', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const img = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } };
+  const e = { seq: 3, type: 'user', data: { message: { content: [{ type: 'tool_result', tool_use_id: 't', content: [img, img, { type: 'text', text: 'shot' }] }] } } };
+  const out = (slim(e).data as any).message.content[0].content;
+  assert.match(out[0].file, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/);
+  assert.equal(out[1].file, out[0].file); // same bytes, same file
+  assert.ok(existsSync(uploadPath({ id: out[0].file.slice(0, 36), media_type: 'image/png' })));
+  assert.equal(out[2].text, 'shot');
+  assert.equal(img.source.data, png); // original untouched
 });

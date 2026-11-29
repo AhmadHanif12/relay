@@ -540,7 +540,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
-        is ChatItem.Tool -> ToolCard(it, taskFor(it, tasks), onTask, modifier.entrance(fresh))
+        is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
             it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -691,7 +691,7 @@ private val prettyJson = Json { prettyPrint = true }
 private fun pretty(s: String) = runCatching { prettyJson.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(s)) }.getOrDefault(s)
 
 @Composable
-private fun ToolCard(t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, modifier: Modifier) {
+private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier) {
     var open by rememberSaveable { mutableStateOf(false) }
     // A background task's tool_result lands at launch; its real state is the task's.
     val status = when {
@@ -720,6 +720,8 @@ private fun ToolCard(t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, 
             Text(line, Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, bottom = 9.dp).offset(y = (-4).dp),
                 style = Type.small.copy(fontSize = 12.sp, color = if (task.running) Relay.Rust else Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        // Images the tool returned (screenshots, image reads) stay visible without expanding the card.
+        t.result?.images?.takeIf { it.isNotEmpty() }?.let { BubbleImages(api, it, onImage, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp), Alignment.Start) }
         AnimatedVisibility(
             open,
             enter = expandVertically(Motion.soft()) + fadeIn(Motion.soft()),

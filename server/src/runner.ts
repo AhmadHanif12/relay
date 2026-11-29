@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
-import { sessions, events, dir as dataDir, type Event } from './db.js';
+import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -153,9 +153,7 @@ function stop(sessionId: string) {
 
 // Pasted/picked images: saved under <data>/uploads so the event log stays small; events carry ids.
 export type Image = { id: string; media_type: string };
-const UPLOADS = join(dataDir, 'uploads');
-export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
-export const uploadPath = (img: Image) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
+export { IMAGE_TYPES, uploadPath };
 export function saveImages(list: { media_type: string; data: string }[]): Image[] {
   mkdirSync(UPLOADS, { recursive: true });
   return list.map(({ media_type, data }) => {

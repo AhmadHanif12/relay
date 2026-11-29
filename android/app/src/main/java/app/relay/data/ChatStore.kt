@@ -255,10 +255,14 @@ private val SUMMARY_KEYS = listOf("command", "file_path", "pattern", "url", "que
 
 private fun blockText(c: JsonElement?): String = when (c) {
     is JsonPrimitive -> c.contentOrNull.orEmpty()
-    is JsonArray -> c.joinToString("\n") { b ->
+    is JsonArray -> c.mapNotNull { b ->
         val o = b.obj
-        if (o.str("type") == "text") o.str("text").orEmpty() else "[${o.str("type")}]"
-    }
+        when {
+            o.str("type") == "text" -> o.str("text").orEmpty()
+            o.str("type") == "image" && o.str("file") != null -> null // drawn as a thumbnail
+            else -> "[${o.str("type")}]"
+        }
+    }.joinToString("\n")
     else -> c?.toString().orEmpty()
 }
 
@@ -444,7 +448,8 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                     if (o.str("type") != "tool_result") continue
                     val i = o.str("tool_use_id")?.let { tools[it] } ?: continue
                     val err = (o["is_error"] as? JsonPrimitive)?.booleanOrNull == true
-                    items[i] = (items[i] as ChatItem.Tool).copy(result = ToolResult(blockText(o["content"]), err))
+                    val imgs = (o["content"] as? JsonArray).orEmpty().mapNotNull { c -> c.obj?.takeIf { it.str("type") == "image" }?.str("file")?.let { "/api/uploads/$it" } }
+                    items[i] = (items[i] as ChatItem.Tool).copy(result = ToolResult(blockText(o["content"]), err, imgs))
                 }
             }
             "result" -> {

@@ -152,12 +152,12 @@ fun RemoteImage(api: RelayApi, src: String, maxPx: Int, modifier: Modifier, scal
 
 // ---------------------------------------------------------------- user bubble grid + viewer
 
-/** Up to 3 per row, right-aligned above the bubble text. */
+/** Up to 3 per row; right-aligned above the bubble text by default, [align] Start for tool results. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun BubbleImages(api: RelayApi, images: List<String>, onOpen: (String) -> Unit) {
+fun BubbleImages(api: RelayApi, images: List<String>, onOpen: (String) -> Unit, modifier: Modifier = Modifier, align: Alignment.Horizontal = Alignment.End) {
     val side = when (images.size) { 1 -> 180.dp; 2 -> 120.dp; else -> 96.dp }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(6.dp), maxItemsInEachRow = 3) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp, align), verticalArrangement = Arrangement.spacedBy(6.dp), maxItemsInEachRow = 3) {
         images.forEach { src ->
             RemoteImage(api, src, THUMB_PX, Modifier.size(side).clip(RoundedCornerShape(14.dp)).background(Relay.Sand)
                 .pressable { onOpen(src) }.semantics { contentDescription = "Image" })

@@ -139,7 +139,8 @@ sealed interface ChatItem {
     ) : ChatItem
 }
 data class ApprovalResult(val decision: String, val message: String?, val answers: Map<String, String>?) // allow | always | deny | cancelled
-data class ToolResult(val text: String, val error: Boolean)
+/** [images] = upload paths of images the tool returned (screenshots, image reads). */
+data class ToolResult(val text: String, val error: Boolean, val images: List<String> = emptyList())
 /** An image ready to send; [key] doubles as its cache key for the local echo. */
 class OutImage(val mediaType: String, val bytes: ByteArray, val key: String = "local:" + java.util.UUID.randomUUID())
 data class Pending(val id: Long, val text: String, val images: List<OutImage> = emptyList())

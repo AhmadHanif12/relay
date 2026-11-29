@@ -1,11 +1,15 @@
 import Database from 'better-sqlite3';
 import { homedir } from 'node:os';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 export const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
 mkdirSync(dir, { recursive: true });
 export const db = new Database(join(dir, 'relay.db'));
+export const UPLOADS = join(dir, 'uploads');
+export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+export const uploadPath = (img: { id: string; media_type: string }) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
 db.pragma('journal_mode = WAL');
 
 db.exec(`
@@ -85,9 +89,22 @@ export const sessions = {
 type Row = { seq: number; type: string; json: string };
 const row = (r: Row): Event => ({ seq: r.seq, type: r.type, data: JSON.parse(r.json) });
 
+/** Tool-result image -> file in uploads, named by content hash so every replay reuses it. "<id>.<ext>", or null if not a known base64 image. */
+function storeImage(b: any): string | null {
+  const src = b?.source;
+  const ext = IMAGE_TYPES[src?.media_type];
+  if (src?.type !== 'base64' || !ext || typeof src.data !== 'string') return null;
+  const h = createHash('sha1').update(src.data).digest('hex');
+  const id = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; // uploads route wants a uuid shape
+  const path = uploadPath({ id, media_type: src.media_type });
+  if (!existsSync(path)) { mkdirSync(UPLOADS, { recursive: true }); writeFileSync(path, Buffer.from(src.data, 'base64')); }
+  return `${id}.${ext}`;
+}
+
 /** Wire copy of an event for chat clients: drops what they never draw. A tool result's `tool_use_result` repeats
- * its content, image blocks carry base64 (clients show "[image]") and thinking blocks carry signatures; together
- * they are most of a long session's bytes. Never mutates `e` (live events are shared with other listeners). */
+ * its content, image blocks carry base64 (tool-result images go to uploads and travel as `file`; others are dropped)
+ * and thinking blocks carry signatures; together they are most of a long session's bytes.
+ * Never mutates `e` (live events are shared with other listeners). */
 export function slim(e: Event): Event {
   const m = (e.data as any)?.message;
   if (e.type === 'assistant' && Array.isArray(m?.content) && m.content.some((b: any) => /thinking/.test(b?.type)))
@@ -97,7 +114,9 @@ export function slim(e: Event): Event {
   const noData = (b: any) => (b?.type === 'image' || b?.type === 'document' ? { type: b.type } : b);
   const content = d.message?.content;
   if (Array.isArray(content)) d.message = { ...d.message, content: content.map((b: any) =>
-    b?.type === 'tool_result' && Array.isArray(b.content) ? { ...b, content: b.content.map(noData) } : noData(b)) };
+    b?.type === 'tool_result' && Array.isArray(b.content)
+      ? { ...b, content: b.content.map((c: any) => (c?.type === 'image' ? ((f) => (f ? { type: 'image', file: f } : { type: 'image' }))(storeImage(c)) : noData(c))) }
+      : noData(b)) };
   return { ...e, data: d };
 }
 

@@ -19,13 +19,13 @@ import { cn, tilde } from '@/lib/utils';
 import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
 import * as Icon from '@/icons';
 
-type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean } };
+type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
   | Child | { k: 'report'; title: string; text: string } | Approval;
 
 const blockText = (c: any): string =>
-  typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
+  typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => !(b.type === 'image' && b.file)).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
 
 /** "Switched to Sonnet 5.5 · effort high" */
 const settingsNote = (d: Settings, models: Model[]) => {
@@ -75,7 +75,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
     } else if (type === 'user' && Array.isArray(data.message?.content)) {
       for (const b of data.message.content) {
         const t = b.type === 'tool_result' && tools.get(b.tool_use_id);
-        if (t) t.result = { text: blockText(b.content), error: !!b.is_error };
+        if (t) t.result = { text: blockText(b.content), error: !!b.is_error,
+          images: Array.isArray(b.content) ? b.content.filter((c: any) => c.type === 'image' && c.file).map((c: any) => `${base}/api/uploads/${c.file}`) : [] };
       }
     } else if (type === 'result' && data.subtype !== 'success') items.push({ k: 'note', text: data.subtype === 'error_during_execution' ? 'Stopped' : `Ended: ${data.subtype}` });
     else if (type === 'result' && data.is_error) items.push({ k: 'note', text: data.result || 'Error', bad: true });
@@ -362,6 +363,8 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
         </AnimatePresence>
         <motion.span animate={{ rotate: open ? 90 : 0 }} className="text-muted"><Icon.Chevron /></motion.span>
       </motion.button>
+      {/* Images the tool returned (screenshots, image reads) stay visible without expanding. */}
+      {t.result?.images?.length ? <div className="px-3 pb-2.5"><ImageGrid urls={t.result.images} /></div> : null}
       <AnimatePresence initial={false}>
         {open && (
           // Height spring is the one non-transform animation here; it's a single short card at a time.
