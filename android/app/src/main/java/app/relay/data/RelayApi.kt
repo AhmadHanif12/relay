@@ -31,7 +31,8 @@ import java.util.concurrent.TimeUnit
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
  * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
- * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running). One instance per machine base URL ([RelayApi.at]).
+ * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running),
+ * POST /api/sessions/:id/btw {text, history: [{q, a}]} -> {answer} (side chat, never added to the session). One instance per machine base URL ([RelayApi.at]).
  */
 class RelayException(message: String, val code: Int = 0) : Exception(message)
 
@@ -41,6 +42,8 @@ class RelayApi private constructor(val base: String) {
         /** Shared by REST and the chat WebSocket. */
         internal val http: OkHttpClient = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
         private val probeHttp = http.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
+        /** Side-chat answers can take a while; the default 10s read timeout is too short. */
+        private val slowHttp = http.newBuilder().readTimeout(3, TimeUnit.MINUTES).build()
         private val jsonType = "application/json".toMediaType()
         private val empty = JsonObject(emptyMap())
         private val apis = java.util.concurrent.ConcurrentHashMap<String, RelayApi>()
@@ -89,6 +92,12 @@ class RelayApi private constructor(val base: String) {
         }
     }
     suspend fun answer(id: String, approvalId: String, body: JsonObject) { call("/api/sessions/$id/approvals/$approvalId", body) }
+    /** Side question answered from a fork of the transcript; [history] = earlier (question, answer) pairs. */
+    suspend fun btw(id: String, text: String, history: List<Pair<String, String>>): String =
+        json.parseToJsonElement(call("/api/sessions/$id/btw", buildJsonObject {
+            put("text", text)
+            put("history", buildJsonArray { history.forEach { (q, a) -> addJsonObject { put("q", q); put("a", a) } } })
+        }, client = slowHttp)).jsonObject["answer"]?.jsonPrimitive?.contentOrNull.orEmpty()
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
     suspend fun tasks(id: String): List<BgTask> = get("/api/sessions/$id/tasks")

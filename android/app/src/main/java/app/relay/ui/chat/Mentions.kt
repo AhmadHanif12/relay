@@ -66,12 +66,12 @@ fun mentionText(text: String, onOpen: (String) -> Unit): AnnotatedString = build
     var last = 0
     val chip = TextLinkStyles(SpanStyle(color = Relay.RustText, background = Relay.RustTint, fontWeight = FontWeight.Medium))
     for (m in MENTION.findAll(text)) {
-        append(text.substring(last, m.range.first))
+        appendLinked(text.substring(last, m.range.first))
         val id = m.groupValues[2]
         withLink(LinkAnnotation.Clickable("s:$id", chip) { onOpen(id) }) { append(" @${m.groupValues[1]} ") }
         last = m.range.last + 1
     }
-    append(text.substring(last))
+    appendLinked(text.substring(last))
 }
 
 /** Sessions on [api]'s machine (minus [exclude]) filtered by [query] on title and cwd; running first, then recent. */

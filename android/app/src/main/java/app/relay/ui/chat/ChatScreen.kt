@@ -12,6 +12,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import app.relay.ui.G
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -153,6 +157,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
     var modelsOpen by remember { mutableStateOf(false) }
+    var btwOpen by remember { mutableStateOf(false) }
+    val btwTurns = remember(sessionId) { mutableStateListOf<BtwTurn>() }
     var tasksOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<String?>(null) } // open the sheet straight to this task
     val openTask: (String?) -> Unit = { taskId = it; tasksOpen = true }
@@ -160,6 +166,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 
     val haptic = rememberHaptics()
     val scope = rememberCoroutineScope()
+    fun btw(q: String) { scope.launch { askBtw(api, sessionId, btwTurns, q) } }
     val list = rememberLazyListState()
     val thresh = with(LocalDensity.current) { 120.dp.toPx() }
 
@@ -266,7 +273,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, state.tasks, { openTask(null) }, onBack) { if (session != null) settingsOpen = true }
+        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, state.tasks, { openTask(null) }, { btwOpen = true }, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -358,7 +365,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             onModes = { modesOpen = true },
             model = session?.let { s -> models.find { it.value == s.model }?.displayName ?: modelLabel(s.model) },
             onModels = { modelsOpen = true },
-            onSend = { t, imgs -> store.send(t, imgs) },
+            onSend = { t, imgs ->
+                // `/btw question` goes to the side chat, not the session.
+                val q = t.trim().takeIf { imgs.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
+                if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
+            },
             onStop = { store.interrupt() },
         )
     }
@@ -370,6 +381,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (modelsOpen && s != null) OptionSheet("Model", modelOptions(models), s.model, onDismiss = { modelsOpen = false }) { m ->
         modelsOpen = false; pickModel(m)
     }
+    if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
     if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
@@ -439,7 +451,7 @@ private fun SettingsSheet(
 // ---------------------------------------------------------------- header
 
 @Composable
-private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, tasks: List<BgTask>, onTasks: () -> Unit, onBack: () -> Unit, onSettings: () -> Unit) {
+private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, tasks: List<BgTask>, onTasks: () -> Unit, onBtw: () -> Unit, onBack: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -474,6 +486,9 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
         AnimatedVisibility(tasks.isNotEmpty(), enter = scaleIn(Motion.bouncy(), 0.6f) + fadeIn(Motion.snappy()), exit = scaleOut(Motion.snappy(), 0.6f) + fadeOut(Motion.snappy())) {
             Box(Modifier.padding(start = 8.dp)) { BackgroundChip(tasks, onTasks) }
         }
+        Text("btw", Modifier.padding(start = 8.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
+            .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
+            fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
     }
 }
 
@@ -518,7 +533,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
-        is ChatItem.Text -> Markdown(it.text, modifier)
+        is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
         is ChatItem.Tool -> ToolCard(it, taskFor(it, tasks), onTask, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
             it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
@@ -588,9 +603,28 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Column(Modifier.fillMaxWidth(0.82f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (images.isNotEmpty()) BubbleImages(api, images, onImage)
-            if (text.isNotEmpty()) Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble)
+            if (text.isNotEmpty()) {
+                SelectionContainer { Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble) }
+                CopyButton(shown.text, Modifier.offset(x = 8.dp, y = (-4).dp))
+            }
         }
     }
+}
+
+/** Copies the whole message; long-press the text itself to select part of it. */
+@Composable
+internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
+    val clipboard = LocalClipboardManager.current
+    val haptic = rememberHaptics()
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    Box(
+        modifier.size(32.dp).clip(CircleShape).pressable {
+            clipboard.setText(AnnotatedString(text)); haptic(HapticFeedbackType.TextHandleMove)
+            copied = true; scope.launch { delay(1500); copied = false }
+        }.semantics { contentDescription = if (copied) "Copied" else "Copy message" },
+        contentAlignment = Alignment.Center,
+    ) { app.relay.ui.Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else Relay.Muted, 15.dp) }
 }
 
 /** Streamed prose: each new chunk fades in. Text arriving mid-fade joins it at the current alpha (never darkens back). */

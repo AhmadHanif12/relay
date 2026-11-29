@@ -12,6 +12,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
@@ -45,7 +49,7 @@ private data class Block(val k: K, val text: String, val at: Int, val n: Int = 0
 private val HEADING = Regex("^(#{1,3})\\s+(.*)$")
 private val LIST = Regex("^([-*+]|\\d{1,3}[.)])\\s+(.*)$")
 
-// ponytail: headings, fences, lists, GFM tables, bold/italic/code only. Quotes, links render as plain text.
+// ponytail: headings, fences, lists, GFM tables, bold/italic/code, links only. Quotes render as plain text.
 private fun parse(src: String): List<Block> {
     val out = mutableListOf<Block>()
     val lines = src.split('\n')
@@ -109,6 +113,27 @@ private fun parse(src: String): List<Block> {
     return out
 }
 
+private val MD_LINK = Regex("""\[([^\]\n]+)\]\((https?://[^)\s]+)\)""")
+// ponytail: no parens in bare URLs (so "(see https://x)" works); wiki-style URLs with ")" get cut short.
+private val WEB_URL = Regex("""https?://[^\s<>"'`*()\[\]]+""")
+private fun webUrl(s: String, at: Int) = WEB_URL.matchAt(s, at)?.value?.trimEnd { it in ".,;:!?" }
+
+/** Tappable link style; opens in the browser via the default UriHandler. */
+fun linkStyles() = TextLinkStyles(SpanStyle(color = Relay.RustText, textDecoration = TextDecoration.Underline))
+
+/** Append [t] with bare http(s) URLs as tappable links. */
+fun AnnotatedString.Builder.appendLinked(t: String) {
+    var last = 0
+    for (m in WEB_URL.findAll(t)) {
+        if (m.range.first < last) continue
+        val u = m.value.trimEnd { it in ".,;:!?" }
+        append(t.substring(last, m.range.first))
+        withLink(LinkAnnotation.Url(u, linkStyles())) { append(u) }
+        last = m.range.first + u.length
+    }
+    append(t.substring(last))
+}
+
 private fun inline(s: String, at: Int, fade: Fade?): AnnotatedString = buildAnnotatedString {
     var bold = false
     var italic = false
@@ -139,9 +164,19 @@ private fun inline(s: String, at: Int, fade: Fade?): AnnotatedString = buildAnno
             }
             s.startsWith("**", i) && (bold || s.indexOf("**", i + 2) > i + 2) -> { bold = !bold; i += 2 }
             c == '*' && (italic || (i + 1 < s.length && s[i + 1] != ' ' && s.indexOf('*', i + 2) > i + 1)) -> { italic = !italic; i++ }
+            c == '[' && MD_LINK.matchAt(s, i) != null -> {
+                val m = MD_LINK.matchAt(s, i)!!
+                withLink(LinkAnnotation.Url(m.groupValues[2], linkStyles())) { run(m.groupValues[1], i + 1) }
+                i = m.range.last + 1
+            }
+            c == 'h' && webUrl(s, i) != null -> {
+                val u = webUrl(s, i)!!
+                withLink(LinkAnnotation.Url(u, linkStyles())) { run(u, i) }
+                i += u.length
+            }
             else -> {
                 var j = i + 1
-                while (j < s.length && s[j] != '`' && s[j] != '*') j++
+                while (j < s.length && s[j] != '`' && s[j] != '*' && s[j] != '[' && !s.startsWith("http", j)) j++
                 run(s.substring(i, j), i)
                 i = j
             }

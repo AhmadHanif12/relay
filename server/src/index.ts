@@ -8,7 +8,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer } from './runner.js';
+import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList } from './commands.js';
 
@@ -167,6 +167,22 @@ app.post('/api/sessions/:id/prompt', async (req, reply) => {
   if (!text && !b.images?.length) return reply.code(400).send({ error: 'empty prompt' });
   sendPrompt(id, text, 'user', saveImages(b.images ?? []));
   return { ok: true };
+});
+
+// Side chat: answered from a fork of the transcript, never added to the session.
+app.post('/api/sessions/:id/btw', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const s = sessions.get(id);
+  if (!s) return reply.code(404).send({ error: 'not found' });
+  const b = (req.body ?? {}) as { text?: unknown; history?: unknown };
+  const text = typeof b.text === 'string' ? b.text.trim() : '';
+  if (!text || text.length > 20_000) return reply.code(400).send({ error: 'need a question' });
+  const history: BtwTurn[] = (Array.isArray(b.history) ? b.history : [])
+    .filter((h): h is BtwTurn => typeof h?.q === 'string' && typeof h?.a === 'string')
+    .slice(-10).map((h) => ({ q: h.q.slice(0, 20_000), a: h.a.slice(0, 20_000) }));
+  if (!s.sdk_session_id) return reply.code(409).send({ error: 'Send a message first' });
+  try { return { answer: await btw(id, text, history) }; }
+  catch (e) { req.log.warn({ err: e }, 'btw failed'); return reply.code(502).send({ error: (e as Error).message }); }
 });
 
 app.post('/api/sessions/:id/interrupt', async (req) => {

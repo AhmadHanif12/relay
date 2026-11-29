@@ -346,6 +346,41 @@ export async function applySettings(sessionId: string, p: { model?: string; perm
   emit(sessionId, 'relay_settings', p);
 }
 
+export type BtwTurn = { q: string; a: string };
+
+/**
+ * Side question ("by the way"): a throwaway fork of the transcript. No tools, no hooks/plugins, nothing saved,
+ * so the session itself (running or not) never sees it. Earlier side Q&A is replayed in the prompt.
+ */
+export async function btw(sessionId: string, text: string, history: BtwTurn[]): Promise<string> {
+  const s = sessions.get(sessionId)!;
+  const prior = history.map((h) => `Earlier side question: ${h.q}\nYour answer: ${h.a}`).join('\n\n');
+  const q = query({
+    prompt: (prior ? `${prior}\n\nNew side question: ` : '') + text,
+    options: {
+      cwd: s.cwd,
+      model: s.model,
+      ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
+      pathToClaudeCodeExecutable: CLAUDE,
+      resume: s.sdk_session_id!,
+      forkSession: true,
+      persistSession: false,
+      tools: [],
+      settingSources: [],
+      maxTurns: 1,
+      systemPrompt: { type: 'preset', preset: 'claude_code', append:
+        'The user is asking a quick side question while the main work carries on separately. ' +
+        'Answer it directly and concisely from the conversation so far. You have no tools here, so do not offer to run or change anything.' },
+    },
+  });
+  for await (const m of q as AsyncIterable<SDKMessage>) {
+    if (m.type !== 'result') continue;
+    if (m.subtype !== 'success' || m.is_error) throw new Error('side chat failed');
+    return m.result;
+  }
+  throw new Error('side chat ended without an answer');
+}
+
 /** Context window breakdown, only while the CLI for this session is running. */
 export async function contextUsage(sessionId: string) {
   let r = runners.get(sessionId);
