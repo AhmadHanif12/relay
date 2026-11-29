@@ -26,6 +26,8 @@ Data: `~/.local/share/relay/relay.db` (`sessions`, append-only `events`).
 
 ## Android app
 
+**Download the latest APK:** https://github.com/AhmadHanif12/relay/releases/latest/download/relay.apk
+
 Native Kotlin + Jetpack Compose client in `android/` (same API).
 
 ```bash

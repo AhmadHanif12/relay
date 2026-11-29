@@ -12,8 +12,8 @@ android {
         applicationId = "app.relay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         // ponytail: single machine for now; a settings screen can override this when a second one exists.
         buildConfigField("String", "BASE_URL", "\"https://alienware.tail26f3eb.ts.net\"")
     }

@@ -152,6 +152,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     var renaming by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
+    var modelsOpen by remember { mutableStateOf(false) }
     var tasksOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<String?>(null) } // open the sheet straight to this task
     val openTask: (String?) -> Unit = { taskId = it; tasksOpen = true }
@@ -233,6 +234,15 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { session = before; flash(e.message ?: "Couldn't change settings") }
         }
+    }
+
+    /** Switch model; drop an effort level the new model doesn't support. Applies mid-turn too. */
+    fun pickModel(m: String) {
+        val s = session ?: return
+        if (m == s.model) return
+        val info = models.find { it.value == m }
+        val drop = s.effort != null && info != null && s.effort !in info.efforts
+        change({ it.copy(model = m, effort = if (drop) null else it.effort) }) { put("model", m); if (drop) put("effort", JsonNull) }
     }
 
     /** POST an approval answer; false (and a toast) on failure. 410 = it expired, so refetch what's still waiting. */
@@ -346,6 +356,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             mode = session?.permissionMode,
             onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
             onModes = { modesOpen = true },
+            model = session?.let { s -> models.find { it.value == s.model }?.displayName ?: modelLabel(s.model) },
+            onModels = { modelsOpen = true },
             onSend = { t, imgs -> store.send(t, imgs) },
             onStop = { store.interrupt() },
         )
@@ -355,16 +367,15 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (modesOpen && s != null) OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { modesOpen = false }) { m ->
         modesOpen = false; change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
     }
+    if (modelsOpen && s != null) OptionSheet("Model", modelOptions(models), s.model, onDismiss = { modelsOpen = false }) { m ->
+        modelsOpen = false; pickModel(m)
+    }
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
     if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
         change({ it.copy(title = t) }) { put("title", t) }
     }
-    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = { m ->
-        val info = models.find { it.value == m }
-        val drop = s.effort != null && info != null && s.effort !in info.efforts
-        change({ it.copy(model = m, effort = if (drop) null else it.effort) }) { put("model", m); if (drop) put("effort", JsonNull) }
-    }, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
+    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
         onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) } },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } })
 }
@@ -727,6 +738,7 @@ private fun StatusPill(status: Int) {
 private fun Composer(
     api: RelayApi, sessionId: String,
     running: Boolean, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
+    model: String?, onModels: () -> Unit,
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
 ) {
     val att = rememberAttachments()
@@ -867,13 +879,13 @@ private fun Composer(
                 contentAlignment = Alignment.Center,
             ) { Glyph(UP, 18.dp, Color.White) }
         }
-        if (mode != null) ModeStrip(mode, onMode, onModes)
+        if (mode != null) ModeStrip(mode, model, onMode, onModes, onModels)
     }
 }
 
-/** Under the composer: current permission mode (tap for all modes) and a one-tap bypass switch. */
+/** Under the composer: model and permission mode (tap either for the list) and a one-tap bypass switch. */
 @Composable
-private fun ModeStrip(mode: String, onMode: (String) -> Unit, onModes: () -> Unit) {
+private fun ModeStrip(mode: String, model: String?, onMode: (String) -> Unit, onModes: () -> Unit, onModels: () -> Unit) {
     val bypass = mode == "bypassPermissions"
     var lastSafe by rememberSaveable { mutableStateOf("acceptEdits") }
     LaunchedEffect(mode) { if (!bypass) lastSafe = mode }
@@ -887,6 +899,15 @@ private fun ModeStrip(mode: String, onMode: (String) -> Unit, onModes: () -> Uni
             Text(modeLabel(mode), style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted, fontWeight = FontWeight.Medium))
             Spacer(Modifier.width(4.dp))
             Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, if (bypass) Relay.Bad else Relay.Muted)
+        }
+        if (model != null) Row(
+            Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModels).padding(horizontal = 6.dp, vertical = 6.dp)
+                .semantics { contentDescription = "Model" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(model, style = Type.small.copy(color = Relay.Muted, fontWeight = FontWeight.Medium), maxLines = 1)
+            Spacer(Modifier.width(4.dp))
+            Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, Relay.Muted)
         }
         Spacer(Modifier.weight(1f))
         val toggle = { on: Boolean -> haptic(HapticFeedbackType.LongPress); onMode(if (on) "bypassPermissions" else lastSafe) }
