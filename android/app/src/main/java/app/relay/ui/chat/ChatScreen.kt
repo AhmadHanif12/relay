@@ -104,6 +104,7 @@ import app.relay.data.ChatItem
 import app.relay.data.BgTask
 import app.relay.data.taskFor
 import app.relay.data.taskLine
+import app.relay.data.agentMessage
 import app.relay.data.ChatStore
 import app.relay.data.RelayApi
 import app.relay.data.Machines
@@ -362,6 +363,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 }
             }
         }
+        val agents = state.tasks.filter { it.isAgent && it.running }
+        AnimatedVisibility(agents.isNotEmpty(), Modifier.fillMaxWidth(), enter = expandVertically(Motion.snappy()) + fadeIn(Motion.snappy()),
+            exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy())) {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
+        }
         Composer(
             api = api, sessionId = sessionId,
             running = state.running,
@@ -388,7 +394,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         modelsOpen = false; pickModel(m)
     }
     if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
-    if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) })
+    if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) }, onMessage = { t, text -> store.send(agentMessage(t, text)) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
     if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
         change({ it.copy(title = t) }) { put("title", t) }

@@ -284,3 +284,23 @@ fun taskFor(tool: ChatItem.Tool, tasks: List<BgTask>) = tasks.find { it.toolUseI
 
 /** Running first, then newest (server order). */
 fun sortTasks(tasks: List<BgTask>) = tasks.sortedBy { if (it.running) 0 else 1 }
+
+private fun plural(n: Int, w: String) = if (n == 1) "1 $w" else "$n ${w}s"
+
+/** Header chip: "2 agents running", "1 agent · 3 commands running"; nothing running = "N tasks". */
+fun chipLabel(tasks: List<BgTask>): String {
+    val run = tasks.filter { it.running }
+    if (run.isEmpty()) return plural(tasks.size, "task")
+    val agents = run.count { it.isAgent }
+    return listOf(agents to "agent", run.size - agents to "command").filter { it.first > 0 }
+        .joinToString(" · ") { plural(it.first, it.second) } + " running"
+}
+
+/** Pill above the composer while agents run: "Explore: Speed up loading" for one, "2 agents running" for more. */
+fun agentsLabel(agents: List<BgTask>): String = agents.singleOrNull()
+    ?.let { a -> listOfNotNull(a.subagentType, a.description.ifEmpty { null }).joinToString(": ").ifEmpty { "1 agent running" } }
+    ?: "${agents.size} agents running"
+
+/** The SDK can't message a subagent directly; the main session forwards it with SendMessage. */
+fun agentMessage(t: BgTask, text: String) =
+    "Message for background agent \"${t.description}\" (id ${t.id}): $text\n\nForward this to that agent with SendMessage (to: \"${t.id}\") and carry on."
