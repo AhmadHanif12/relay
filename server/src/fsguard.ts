@@ -1,6 +1,6 @@
 import { realpathSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, isAbsolute } from 'node:path';
 
 export const HOME = realpathSync(homedir());
 
@@ -8,7 +8,9 @@ export const HOME = realpathSync(homedir());
 export function insideRoot(p: string, root = HOME): string | null {
   let real: string;
   try { real = realpathSync(p); } catch { return null; }
-  return real === root || real.startsWith(root + '/') ? real : null;
+  // relative() handles both separators and Windows' case-insensitive drive paths.
+  const rel = relative(root, real);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)) ? real : null;
 }
 
 export function listDirs(p: string) {

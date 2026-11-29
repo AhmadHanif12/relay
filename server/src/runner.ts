@@ -8,7 +8,7 @@ import { insideRoot } from './fsguard.js';
 import { sessions, events, dir as dataDir, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
-export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local/bin/claude');
+export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
 const IDLE_CLOSE_MS = 30 * 60_000;
 const MAX_DEPTH = 3;        // root -> child -> grandchild -> great-grandchild
 const MAX_CHILDREN = 10;    // per parent, so a confused model can't fork-bomb the box

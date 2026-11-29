@@ -83,6 +83,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import app.relay.data.modelLabel
+import app.relay.data.baseName
 import app.relay.data.tilde
 import app.relay.ui.*
 import app.relay.ui.theme.*
@@ -451,7 +452,7 @@ private fun FolderHeader(cwd: String, home: String?, count: Int, running: Int, o
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Glyph(Relay.Muted, 16.dp, folderPath)
         Column(Modifier.weight(1f)) {
-            Text(cwd.trimEnd('/').substringAfterLast('/').ifEmpty { "/" }, style = Type.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            Text(baseName(cwd), style = Type.rowTitle.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(tilde(cwd, home), style = Type.path.copy(fontSize = 11.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

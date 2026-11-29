@@ -109,6 +109,9 @@ fun modelLabel(k: String) = (RelayApi.lastModels ?: FALLBACK_MODELS).find { it.v
 fun modeLabel(k: String) = MODES.find { it.key == k }?.label ?: k
 
 /** Show paths under $HOME as ~/… */
+/** Last path segment; handles Windows `\\` paths from a Windows machine too. */
+fun baseName(p: String) = p.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { p }
+
 fun tilde(path: String, home: String?) = if (home != null && path.startsWith(home)) "~" + path.removePrefix(home) else path
 
 /** Rendered chat rows, derived from events (see ChatStore). */

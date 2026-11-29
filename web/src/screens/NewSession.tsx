@@ -6,7 +6,7 @@ import { Options, PickerRow, Radio, SlashPicker, slashQuery, MentionPicker, useM
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
 import { useMachines, machineName } from '@/machines';
-import { cn, tilde } from '@/lib/utils';
+import { baseName, cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring } from '@/motion';
 import * as Icon from '@/icons';
 
@@ -80,7 +80,7 @@ export default function NewSession() {
                   className="flex min-h-14 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left text-ink">
                   <span className="text-muted"><Icon.Folder /></span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="text-[14.5px] font-medium">{f === home ? 'Home folder' : f.split('/').pop()}</span>
+                    <span className="text-[14.5px] font-medium">{f === home ? 'Home folder' : baseName(f)}</span>
                     <span className="truncate font-mono text-[11.5px] text-muted">{tilde(f, home)}</span>
                   </span>
                   <Radio on={f === folder} />
@@ -228,7 +228,7 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
       </PullToRefresh>
       <div className="px-5 pt-3">
         <Button size="lg" className="w-full" disabled={!data} onClick={() => onPick(data!.path)}>
-          Use {data ? (data.path === home ? 'home folder' : data.path.split('/').pop()) : 'folder'}
+          Use {data ? (data.path === home ? 'home folder' : baseName(data.path)) : 'folder'}
         </Button>
       </div>
     </div>

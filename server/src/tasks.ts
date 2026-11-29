@@ -52,7 +52,7 @@ export function tasksOf(sessionId: string, live = true): Task[] {
 function outputPath(sessionId: string, taskId: string): string | null {
   const sdk = sessions.get(sessionId)?.sdk_session_id;
   if (!sdk || !/^[a-z0-9]+$/i.test(taskId)) return null;
-  const root = join(tmpdir(), `claude-${process.getuid?.() ?? ''}`);
+  const root = join(tmpdir(), `claude-${process.getuid?.() ?? 0}`);
   if (!existsSync(root)) return null;
   for (const proj of readdirSync(root)) {
     const p = join(root, proj, sdk, 'tasks', `${taskId}.output`);

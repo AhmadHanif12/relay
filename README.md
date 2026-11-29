@@ -47,3 +47,24 @@ gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh
 
 It builds Relay, installs the `relay` systemd user service, runs `tailscale serve --bg 8787`
 and prints the machine's URL. Add that URL in the app under Machines.
+
+### Native Windows
+
+Needs Node 20+, Git for Windows, Tailscale (logged in) and Claude Code (`irm https://claude.ai/install.ps1 | iex`, run `claude` once to log in).
+To drive it over SSH, enable the OpenSSH server once (admin PowerShell):
+
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Set-Service sshd -StartupType Automatic; Start-Service sshd
+```
+
+Then from any tailnet machine, `ssh you@windows-box` and (in PowerShell, elevated for start-at-boot):
+
+```powershell
+git clone https://github.com/AhmadHanif12/relay $HOME\relay
+powershell -ExecutionPolicy Bypass -File $HOME\relay\deploy\install.ps1
+```
+
+It builds Relay, registers a `Relay` scheduled task (starts at boot, restarts on crash, logs to
+`~\.local\share\relay\relay.log`), runs `tailscale serve --bg 8787` and prints the URL to add under Machines.
+Update: `git pull; npm ci; npm run build; Stop-ScheduledTask Relay; Start-ScheduledTask Relay`.

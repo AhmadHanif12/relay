@@ -4,7 +4,7 @@ import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
 import { relay, useHome, useModels, modelLabel, type Session } from '@/api';
 import { useMachines, useInfo, machineName, type Machine } from '@/machines';
-import { ago, cn, tilde } from '@/lib/utils';
+import { ago, baseName, cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring, soft, buzz } from '@/motion';
 import { RenameForm } from '@/components/pickers';
 import * as Icon from '@/icons';
@@ -160,7 +160,7 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
   const [open, setOpen] = useState(true);
   const [all, setAll] = useState(false);
   const shown = all ? ss : ss.slice(0, PREVIEW);
-  const name = cwd.replace(/\/+$/, '').split('/').pop() || '/';
+  const name = baseName(cwd);
   return (
     <section className="flex flex-col gap-2">
       <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2.5 rounded-xl px-1 py-1 text-left text-muted">

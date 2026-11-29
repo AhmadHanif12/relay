@@ -12,4 +12,6 @@ export function ago(ms: number) {
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+/** Last path segment; handles Windows `\` paths from a Windows machine too. */
+export const baseName = (p: string) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
 export const tilde = (p: string, home?: string) => (home && p.startsWith(home) ? '~' + p.slice(home.length) : p);

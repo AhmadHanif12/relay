@@ -118,6 +118,7 @@ import app.relay.data.Option
 import app.relay.data.RelayApi
 import app.relay.data.Machines
 import androidx.compose.runtime.collectAsState
+import app.relay.data.baseName
 import app.relay.data.tilde
 import app.relay.ui.PrimaryButton
 import app.relay.ui.SectionLabel
@@ -213,7 +214,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
                         key(f) {
                             if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                             FolderRow(
-                                name = if (f == home) "Home folder" else f.substringAfterLast('/').ifEmpty { "/" },
+                                name = if (f == home) "Home folder" else baseName(f),
                                 path = tilde(f, home), selected = f == folder, index = i,
                             ) { haptic(HapticFeedbackType.TextHandleMove); picked = f }
                         }
@@ -481,7 +482,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
             val label = when {
                 current == null -> "Use folder"
                 current.path == home || current.parent == null -> "Use home folder"
-                else -> "Use " + current.path.trimEnd('/').substringAfterLast('/')
+                else -> "Use " + baseName(current.path)
             }
             PrimaryButton(label, enabled = current != null, modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {
                 val p = current ?: return@PrimaryButton
