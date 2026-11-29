@@ -164,22 +164,30 @@ main() {
     CLAUDE=$HOME/.local/bin/claude
     [ -x "$CLAUDE" ] || die "Claude Code installed but $CLAUDE is missing." "Open a new terminal and run the install command again."
   fi
+  has_auth_cmd() { grep -qE '^ +auth ' <<<"$("$CLAUDE" --help 2>/dev/null)"; }
   claude_logged_in() {
-    [ -f "$HOME/.claude/.credentials.json" ] && return 0
-    if grep -qE '^ +auth ' <<<"$("$CLAUDE" --help 2>/dev/null)"; then
+    # `claude auth status` is the source of truth (catches expired/revoked logins and macOS Keychain logins).
+    if has_auth_cmd; then
       grep -q '"loggedIn": *true' <<<"$("$CLAUDE" auth status 2>/dev/null)"
-    else # older Claude Code: just try a tiny prompt (macOS keeps the login in the Keychain)
+    else # older Claude Code without `auth`: try a tiny prompt
       perl -e 'alarm 90; exec @ARGV' "$CLAUDE" -p "say ok" --max-turns 1 </dev/null >/dev/null 2>&1
     fi
   }
+  info "Checking that Claude Code is logged in..."
   tries=0
   until claude_logged_in; do
     tries=$((tries + 1))
-    [ -t 0 ] && [ $tries -le 3 ] || die "Claude Code is not logged in." "Open a terminal, type: claude" "log in with your Claude account, type /exit, then run this again."
-    info "Claude Code needs you to log in once. It will open now: follow its steps to log in,"
-    info "then type /exit (or press Ctrl+C twice) to come back here."
-    pause "Press Enter to open Claude Code... "
-    (cd "$HOME" && "$CLAUDE") || true
+    [ -t 0 ] && [ $tries -le 3 ] || die "Claude Code is not logged in." "Open a terminal, type: claude auth login" "log in with your Claude account, then run this again."
+    if has_auth_cmd; then
+      info "Claude Code is not logged in. A browser will open (or a link will show): log in with your Claude account."
+      pause "Press Enter to start the login... "
+      (cd "$HOME" && "$CLAUDE" auth login) || true
+    else
+      info "Claude Code needs you to log in once. It will open now: follow its steps to log in,"
+      info "then type /exit (or press Ctrl+C twice) to come back here."
+      pause "Press Enter to open Claude Code... "
+      (cd "$HOME" && "$CLAUDE") || true
+    fi
   done
   info "Claude Code is ready ($CLAUDE)."
 

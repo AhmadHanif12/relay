@@ -33,7 +33,7 @@ The installer does everything for you. It will:
 
 1. Install the tools Relay needs (git and Node.js)
 2. Install Tailscale and ask you to log in (a browser opens, or a link is shown)
-3. Install Claude Code and ask you to log in. After logging in, type `/exit` and press Enter to continue.
+3. Install Claude Code and check that it's logged in. If it isn't, a browser opens so you can log in with your Claude account; setup waits until the login works.
 4. Download Relay into a `relay` folder in your home folder and build it
 5. Pick a free port (8787, or the next free one)
 6. Set Relay to start automatically when the computer starts
@@ -133,7 +133,7 @@ the PowerShell one-liner from the Windows section above.
 | App or browser shows **403 / forbidden** | Your phone is logged in to a different Tailscale account than the computer. Log the phone in to the same account. |
 | App can't reach the machine | Make sure Tailscale is connected on the phone and the computer is on and awake. |
 | "Port 8787 is in use" | Nothing to do. The installer picks the next free port automatically. |
-| Sessions fail with a login error | Claude Code isn't logged in. Open a terminal, run `claude`, log in, type `/exit`. Then restart Relay (below). |
+| Sessions fail with a login error | Claude Code isn't logged in (or the login expired). Open a terminal, run `claude auth login`, log in. Then restart Relay (below). |
 | Windows: "Windows protected your PC" | Click **More info**, then **Run anyway**. |
 | macOS: "cannot be opened because it is from an unidentified developer" | Right-click the file, choose **Open**, then **Open** again. |
 | Android won't install the APK | Allow "Install unknown apps" for your browser or file manager in Android settings. |

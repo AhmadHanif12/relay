@@ -136,16 +136,24 @@ try {
     powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://claude.ai/install.ps1 | iex"
     if (-not (Test-Path $Claude)) { Die "Claude Code did not install (expected $Claude). Try by hand: irm https://claude.ai/install.ps1 | iex" }
   }
-  if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
-    Write-Host ''
-    Write-Host '    Claude Code needs you to log in once.' -ForegroundColor Yellow
-    Write-Host '    A new window will open: follow the prompts to log in, then type /exit and press Enter.' -ForegroundColor Yellow
-    Read-Host '    Press Enter to open it'
-    Start-Process -FilePath $Claude -Wait
-    if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
-      Write-Host '    Could not confirm the Claude login. Continuing; if Relay sessions fail, run "claude" once and log in.' -ForegroundColor Yellow
-    }
+  # `claude auth status` is the source of truth: catches missing, expired and revoked logins.
+  function ClaudeLoggedIn {
+    $out = Quiet { & $Claude auth status }
+    try { return [bool](($out | Out-String | ConvertFrom-Json).loggedIn) } catch { return $false }
   }
+  Note 'Checking that Claude Code is logged in...'
+  $tries = 0
+  while (-not (ClaudeLoggedIn)) {
+    $tries++
+    if ($tries -gt 3) { Die 'Claude Code is not logged in. Open PowerShell, run: claude auth login   then run this installer again.' }
+    Write-Host ''
+    Write-Host '    Claude Code is not logged in.' -ForegroundColor Yellow
+    Write-Host '    A new window will open and your browser will ask you to log in with your Claude account.' -ForegroundColor Yellow
+    Write-Host '    When it says you are logged in, that window closes and setup continues.' -ForegroundColor Yellow
+    Read-Host '    Press Enter to start the login' | Out-Null
+    Start-Process -FilePath $Claude -ArgumentList 'auth', 'login' -Wait
+  }
+  Note 'Claude Code is logged in.'
   Note "Claude Code: $Claude"
 
   # ---------------------------------------------------------------------------------------------
