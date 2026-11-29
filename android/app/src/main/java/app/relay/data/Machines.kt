@@ -2,7 +2,6 @@ package app.relay.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import app.relay.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
@@ -14,31 +13,39 @@ data class Machine(val id: String, val name: String, val url: String, val accent
     val api get() = RelayApi.at(url)
 }
 
-/** On-device machine list (SharedPreferences JSON), seeded with the build's machine. */
+/** Builds up to 0.1.3 had this machine built in. Kept for people updating from those; fresh installs start empty. */
+private const val LEGACY_URL = "https://alienware.tail26f3eb.ts.net"
+
+/** On-device machine list (SharedPreferences JSON). Empty until the user adds a machine. */
 object Machines {
     private lateinit var prefs: SharedPreferences
-    private val _list = MutableStateFlow(listOf(Machine("m0", "Alienware", BuildConfig.BASE_URL)))
+    private val _list = MutableStateFlow<List<Machine>>(emptyList())
     val list: StateFlow<List<Machine>> get() = _list
 
     fun init(ctx: Context) {
         if (::prefs.isInitialized) return
         prefs = ctx.getSharedPreferences("relay", Context.MODE_PRIVATE)
-        prefs.getString("machines", null)?.let { s ->
-            runCatching { RelayApi.json.decodeFromString(ListSerializer(Machine.serializer()), s) }.getOrNull()
-                ?.takeIf { it.isNotEmpty() }?.let { _list.value = it }
+        val saved = prefs.getString("machines", null)
+        if (saved != null) {
+            runCatching { RelayApi.json.decodeFromString(ListSerializer(Machine.serializer()), saved) }.getOrNull()?.let { _list.value = it }
+            return
         }
+        // Nothing saved yet: decided once, then persisted. Old builds never saved an untouched default,
+        // so "installed earlier than this update" is how an updater with the built-in machine looks.
+        val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        save(if (pi.firstInstallTime != pi.lastUpdateTime) listOf(Machine("m0", "Alienware", LEGACY_URL)) else emptyList())
     }
 
     /** Unknown id (removed machine) falls back to the first. */
     operator fun get(id: String): Machine = _list.value.find { it.id == id } ?: _list.value.first()
 
     fun add(name: String, url: String): Machine {
-        val m = Machine("m" + System.currentTimeMillis().toString(36), name, url, _list.value.maxOf { it.accent } + 1)
+        val m = Machine("m" + System.currentTimeMillis().toString(36), name, url, (_list.value.maxOfOrNull { it.accent } ?: -1) + 1)
         save(_list.value + m)
         return m
     }
     fun rename(id: String, name: String) = save(_list.value.map { if (it.id == id) it.copy(name = name) else it })
-    fun remove(id: String) { if (_list.value.size > 1) save(_list.value.filter { it.id != id }) }
+    fun remove(id: String) = save(_list.value.filter { it.id != id })
 
     private fun save(l: List<Machine>) {
         _list.value = l

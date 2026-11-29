@@ -176,7 +176,7 @@ fun MachinesScreen(onBack: () -> Unit) {
         }
     }
 
-    editing?.let { m -> EditSheet(m, canRemove = machines.size > 1, onDismiss = { editing = null }) }
+    editing?.let { m -> EditSheet(m, canRemove = true, onDismiss = { editing = null }) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

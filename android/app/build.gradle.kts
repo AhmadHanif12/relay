@@ -14,8 +14,6 @@ android {
         targetSdk = 35
         versionCode = 4
         versionName = "0.1.3"
-        // ponytail: single machine for now; a settings screen can override this when a second one exists.
-        buildConfigField("String", "BASE_URL", "\"https://alienware.tail26f3eb.ts.net\"")
     }
     buildTypes {
         release {

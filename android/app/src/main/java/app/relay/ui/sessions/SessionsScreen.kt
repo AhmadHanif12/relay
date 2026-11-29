@@ -311,7 +311,8 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             }
                         }
                     }
-                    if (!multi) {
+                    if (machines.isEmpty()) item("welcome") { Welcome(onMachines, Modifier.animateItem()) }
+                    else if (!multi) {
                         val m = machines.first()
                         val st = vm.byMachine[m.id]
                         val all = st?.sessions
@@ -375,7 +376,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                     val v = fabIn.value
                     translationY = (1f - v) * 100.dp.toPx(); alpha = v.coerceIn(0f, 1f)
                 }
-                .pressable(onClick = onNew)
+                .pressable(onClick = if (machines.isEmpty()) onMachines else onNew)
                 .shadow(14.dp, CircleShape, ambientColor = Relay.Rust, spotColor = Relay.Rust)
                 .background(Relay.Rust, CircleShape)
                 .height(52.dp)
@@ -384,7 +385,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Glyph(Color.White, 18.dp, plusPath)
-            Text("New session", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(if (machines.isEmpty()) "Add a machine" else "New session", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
 
         menuFor?.let { s ->
@@ -762,5 +763,15 @@ fun ago(ms: Long): String {
         s < 86400 -> "${s / 3600}h"
         else -> Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault())
             .format(if (s < 7 * 86400) weekday else monthDay)
+    }
+}
+
+/** First run: nothing to show until the user connects a computer running the Relay server. */
+@Composable
+private fun Welcome(onMachines: () -> Unit, modifier: Modifier) {
+    Column(modifier.fillMaxWidth().padding(top = 8.dp).card().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Connect your computer", style = Type.sheetTitle, color = Relay.Ink)
+        Text("Relay runs coding sessions on your own computer. Install the Relay server there, then add its address here.", style = Type.small.copy(fontSize = 14.sp, lineHeight = 20.sp))
+        PrimaryButton("Add a machine", onClick = onMachines)
     }
 }
