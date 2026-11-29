@@ -1,70 +1,177 @@
 # Relay
 
-Phone PWA for driving Claude Code sessions on this workstation. One Node process
-(Fastify + Claude Agent SDK + SQLite) on `127.0.0.1:8787`, exposed only through
-`tailscale serve` at https://alienware.tail26f3eb.ts.net. Requests whose
-`Tailscale-User-Login` header isn't the machine owner's login get 403.
+Relay lets you use Claude Code on your computers from your phone. You start, watch and reply to
+Claude Code sessions from an Android app (or a web app on any phone), while the work runs on your
+own computer.
 
-Sessions run the installed, logged-in `~/.local/bin/claude` (no API key) with
-`settingSources: ['user', 'project']`, so skills, memory and plugins load.
+Each computer runs a small Relay server. Your phone reaches it privately through
+[Tailscale](https://tailscale.com), a free app that links your devices into a private network.
+Nothing is exposed to the public internet, and only your own Tailscale account is let in.
 
-## Run
+**What you need**
 
-```bash
-npm install
-npm run build
-systemctl --user restart relay      # unit: deploy/relay.service (symlinked into ~/.config/systemd/user)
-journalctl --user -u relay -f
+- A Claude subscription, so you can log in to Claude Code
+- A free Tailscale account (sign up with Google, Microsoft, GitHub or Apple)
+- An Android phone, or any phone with a web browser (iPhone works too)
+- A Windows, macOS or Linux computer that stays on while you use Relay
+
+## Quick start
+
+### Step 1: Set up your phone
+
+1. Install the **Tailscale** app from the Play Store or App Store and log in.
+   Remember which account you used: you must use the **same account** on your computer.
+2. **Android:** download the Relay app:
+   https://github.com/AhmadHanif12/relay/releases/latest/download/relay.apk
+   Open the downloaded file. If Android asks, allow installing apps from this source, then tap Install.
+
+   **iPhone:** there is no app to install. You'll open Relay in Safari in Step 3.
+
+### Step 2: Set up your computer
+
+The installer does everything for you. It will:
+
+1. Install the tools Relay needs (git and Node.js)
+2. Install Tailscale and ask you to log in (a browser opens, or a link is shown)
+3. Install Claude Code and ask you to log in. After logging in, type `/exit` and press Enter to continue.
+4. Download Relay into a `relay` folder in your home folder and build it
+5. Pick a free port (8787, or the next free one)
+6. Set Relay to start automatically when the computer starts
+7. Share Relay on your private Tailscale network. The first time, Tailscale may open a browser page
+   asking you to **Enable** Serve. Click Enable, then return to the installer.
+
+At the end it prints your machine's address, something like `https://my-laptop.tail1234.ts.net`.
+**Copy it**, you need it in Step 3. The whole thing can take several minutes.
+
+#### Windows
+
+1. Download [Install-Relay.cmd](https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/Install-Relay.cmd)
+   (if your browser opens it as text, right-click the link and choose "Save link as").
+2. Double-click the downloaded file. If Windows shows "Windows protected your PC", click
+   **More info**, then **Run anyway**.
+3. Click **Yes** when Windows asks for administrator permission.
+
+Or, if you prefer PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.ps1 | iex
 ```
 
-One-time: `ln -s ~/Projects/relay/deploy/relay.service ~/.config/systemd/user/ && systemctl --user enable --now relay`
-and `tailscale serve --bg 8787`.
+#### macOS
 
-Dev: `npm run dev -w web` (Vite on :5173, proxies to :8787 and adds the owner header).
-
-Data: `~/.local/share/relay/relay.db` (`sessions`, append-only `events`).
-
-## Android app
-
-**Download the latest APK:** https://github.com/AhmadHanif12/relay/releases/latest/download/relay.apk
-
-Native Kotlin + Jetpack Compose client in `android/` (same API).
+Open **Terminal** (press Cmd+Space, type "Terminal", press Enter), paste this line and press Enter:
 
 ```bash
-cd android && ./gradlew :app:assembleRelease   # needs JDK 17+, ANDROID_HOME=~/Android/Sdk
+curl -fsSL https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.sh | bash
 ```
 
-The server serves the latest release build at https://alienware.tail26f3eb.ts.net/relay.apk,
-so the phone (on the tailnet) can download and sideload it directly.
+Or, without typing commands: download
+[Install-Relay.command](https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/Install-Relay.command)
+and double-click it. The first time, macOS will block it because it came from the internet:
+right-click (or Control-click) the file, choose **Open**, then click **Open** again.
+If macOS says it can't be opened because you don't have permission, use the Terminal line above instead.
 
-## Add another machine
+You may be asked for your Mac password. Nothing appears on screen while you type it; that's normal.
 
-On any Linux box with Node 20+, Tailscale and Claude Code (logged in):
+#### Linux
+
+Open a terminal, paste this line and press Enter:
 
 ```bash
-gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh
+curl -fsSL https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.sh | bash
 ```
 
-It builds Relay, installs the `relay` systemd user service, runs `tailscale serve --bg 8787`
-and prints the machine's URL. Add that URL in the app under Machines.
+Works on Debian/Ubuntu, Fedora, Arch and openSUSE. You may be asked for your password.
 
-### Native Windows
+### Step 3: Add the computer in the app
 
-Needs Node 20+, Git for Windows, Tailscale (logged in) and Claude Code (`irm https://claude.ai/install.ps1 | iex`, run `claude` once to log in).
-To drive it over SSH, enable the OpenSSH server once (admin PowerShell):
+**Android:** open Relay, go to **Machines > Add machine**, and paste the address from Step 2.
+
+**iPhone (or any other phone):** make sure Tailscale is connected, open the address from Step 2
+in Safari, then tap the Share button and choose **Add to Home Screen**. Relay now opens like an app.
+
+That's it. Start a session and Claude Code runs on your computer.
+
+## Add more computers
+
+Run the installer from Step 2 on each computer, logged in to the same Tailscale account.
+Then add each printed address in the app under **Machines > Add machine**.
+
+### Optional: set up a Windows computer over SSH
+
+If you'd rather set up a Windows computer remotely, enable its SSH server once
+(in PowerShell, run as administrator):
 
 ```powershell
 Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
 Set-Service sshd -StartupType Automatic; Start-Service sshd
 ```
 
-Then from any tailnet machine, `ssh you@windows-box` and (in PowerShell, elevated for start-at-boot):
+Then from another computer on your tailnet, run `ssh you@windows-box` and, in that session,
+the PowerShell one-liner from the Windows section above.
 
-```powershell
-git clone https://github.com/AhmadHanif12/relay $HOME\relay
-powershell -ExecutionPolicy Bypass -File $HOME\relay\deploy\install.ps1
+## Update / uninstall
+
+**Update:** run the same install command (or double-click the same file) again. Your sessions are kept.
+
+**Uninstall:**
+
+- macOS / Linux:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.sh | bash -s -- --uninstall
+  ```
+- Windows (PowerShell):
+  ```powershell
+  $env:RELAY_UNINSTALL=1; irm https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.ps1 | iex
+  ```
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| Installer says Serve is not enabled | Open the link it shows (or the Tailscale admin console), click **Enable** for Serve, then run the installer again. |
+| App or browser shows **403 / forbidden** | Your phone is logged in to a different Tailscale account than the computer. Log the phone in to the same account. |
+| App can't reach the machine | Make sure Tailscale is connected on the phone and the computer is on and awake. |
+| "Port 8787 is in use" | Nothing to do. The installer picks the next free port automatically. |
+| Sessions fail with a login error | Claude Code isn't logged in. Open a terminal, run `claude`, log in, type `/exit`. Then restart Relay (below). |
+| Windows: "Windows protected your PC" | Click **More info**, then **Run anyway**. |
+| macOS: "cannot be opened because it is from an unidentified developer" | Right-click the file, choose **Open**, then **Open** again. |
+| Android won't install the APK | Allow "Install unknown apps" for your browser or file manager in Android settings. |
+| Build fails mentioning `better-sqlite3` | Your computer needs build tools. Windows: `winget install Microsoft.VisualStudio.2022.BuildTools`. macOS: `xcode-select --install`. Debian/Ubuntu: `sudo apt install build-essential python3`. Then run the installer again. |
+
+**Logs and restart**
+
+| | See logs | Restart Relay |
+|---|---|---|
+| Linux | `journalctl --user -u relay -f` | `systemctl --user restart relay` |
+| macOS | `~/.local/share/relay/relay.log` | `launchctl kickstart -k gui/$(id -u)/com.relay.server` |
+| Windows | `%USERPROFILE%\.local\share\relay\relay.log` | `Stop-ScheduledTask Relay; Start-ScheduledTask Relay` (PowerShell) |
+
+## For developers
+
+One Node process (Fastify + Claude Agent SDK + SQLite) listens on `127.0.0.1:<port>` and is exposed
+only through `tailscale serve`. Requests whose `Tailscale-User-Login` header isn't the machine
+owner's login get 403. Sessions run the installed, logged-in `claude` binary (no API key) with
+`settingSources: ['user', 'project']`, so skills, memory and plugins load.
+
+```bash
+npm install
+npm run build
+npm run dev -w web      # Vite on :5173, proxies to :8787 and adds the owner header
 ```
 
-It builds Relay, registers a `Relay` scheduled task (starts at boot, restarts on crash, logs to
-`~\.local\share\relay\relay.log`), runs `tailscale serve --bg 8787` and prints the URL to add under Machines.
-Update: `git pull; npm ci; npm run build; Stop-ScheduledTask Relay; Start-ScheduledTask Relay`.
+Service names: systemd user unit `relay` (Linux), LaunchAgent `com.relay.server` (macOS),
+scheduled task `Relay` (Windows).
+
+Data: `~/.local/share/relay/relay.db` (`sessions`, append-only `events`).
+
+### Android app
+
+Native Kotlin + Jetpack Compose client in `android/` (same API as the web app).
+
+```bash
+cd android && ./gradlew :app:assembleRelease   # needs JDK 17+, ANDROID_HOME=~/Android/Sdk
+```
+
+Each server also serves the latest release APK at `https://<machine>.<tailnet>.ts.net/relay.apk`,
+so a phone on the tailnet can download and sideload it directly.

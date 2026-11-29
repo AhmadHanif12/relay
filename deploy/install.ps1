@@ -1,83 +1,276 @@
-# Install Relay on native Windows: build, run as a Scheduled Task at boot, expose on the tailnet.
-# Usage (from a checkout, e.g. over `ssh you@windows-box`):
-#   powershell -ExecutionPolicy Bypass -File deploy\install.ps1
-# Env: RELAY_DIR (clone target if not run from a checkout), RELAY_REPO, PORT, CLAUDE_BIN.
-$ErrorActionPreference = 'Stop'
-$Repo = if ($env:RELAY_REPO) { $env:RELAY_REPO } else { 'https://github.com/AhmadHanif12/relay.git' }
-$Dir = if ($env:RELAY_DIR) { $env:RELAY_DIR } else { Split-Path -Parent $PSScriptRoot }
-$Port = if ($env:PORT) { $env:PORT } else { '8787' }
+# Relay installer for Windows 10/11. Installs what's missing (Git, Node.js, Tailscale, Claude Code),
+# builds Relay, runs it as a "Relay" scheduled task and puts it on your tailnet. Re-run to update.
+#
+#   irm https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.ps1 | iex
+#   powershell -ExecutionPolicy Bypass -File deploy\install.ps1      (from a checkout)
+#
+# Options (env vars): RELAY_DIR (default %USERPROFILE%\relay), RELAY_REPO, PORT, CLAUDE_BIN,
+#                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mapping).
+# Run from an elevated ("Run as administrator") PowerShell so Relay starts at boot, not just at logon.
 
-function Say($m) { Write-Host "==> $m" -ForegroundColor Cyan }
-function Die($m) { Write-Host "error: $m" -ForegroundColor Red; exit 1 }
+# Everything runs inside a script block so `irm | iex` doesn't leak variables or preferences into the
+# user's session, and errors print a message instead of closing their window.
+& {
+$ErrorActionPreference = 'Stop'
+
+function Say($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
+function Note($m) { Write-Host "    $m" }
+function Die($m) { throw $m }
 function Has($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
 
-if (-not (Has node)) { Die 'need Node.js 20+ (winget install OpenJS.NodeJS.LTS)' }
-if ([int](node -p 'process.versions.node.split(".")[0]') -lt 20) { Die "need Node.js 20+, have $(node -v)" }
-if (-not (Has git)) { Die 'need Git for Windows; Claude Code uses its bash (winget install Git.Git)' }
-if (-not (Has tailscale)) { Die 'need Tailscale installed and logged in (winget install Tailscale.Tailscale)' }
-tailscale status *> $null; if ($LASTEXITCODE) { Die 'tailscale is not up; open Tailscale and log in' }
-$Claude = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { Join-Path $HOME '.local\bin\claude.exe' }
-if (-not (Test-Path $Claude)) { Die "need Claude Code at $Claude, logged in (irm https://claude.ai/install.ps1 | iex, then run claude once)" }
-
-if (-not (Test-Path (Join-Path $Dir 'package.json'))) {
-  Say "Cloning $Repo into $Dir"
-  if (Has gh) { gh repo clone $Repo $Dir } else { git clone $Repo $Dir }
-  if ($LASTEXITCODE) { Die 'clone failed' }
-}
-Set-Location $Dir
-
-Say 'Installing and building (server + web)'
-npm ci --no-audit --no-fund; if ($LASTEXITCODE) { Die 'npm ci failed (better-sqlite3 may need: winget install Microsoft.VisualStudio.2022.BuildTools)' }
-npm run build; if ($LASTEXITCODE) { Die 'build failed' }
-
-Say 'Installing scheduled task "Relay" (starts at boot, no login needed)'
+$TsExe = 'C:\Program Files\Tailscale\tailscale.exe'
 $Data = Join-Path $HOME '.local\share\relay'
-New-Item -ItemType Directory -Force $Data | Out-Null
-$Node = (Get-Command node).Source
-# Restart loop lives in cmd: Task Scheduler's own restart only covers launch failures, not crashes.
-$Run = Join-Path $Data 'run.cmd'
-@"
+$PortFile = Join-Path $Data 'port'
+$Claude = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { Join-Path $HOME '.local\bin\claude.exe' }
+$Repo = if ($env:RELAY_REPO) { $env:RELAY_REPO } else { 'https://github.com/AhmadHanif12/relay.git' }
+if ($env:RELAY_DIR) { $Dir = $env:RELAY_DIR }
+elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot '..\package.json'))) { $Dir = Split-Path -Parent $PSScriptRoot }
+else { $Dir = Join-Path $HOME 'relay' }
+$Elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# Pick up tools installed by winget in this same window.
+function Refresh-Path {
+  $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') +
+    ";C:\Program Files\Tailscale;$(Split-Path $Claude)"
+}
+
+function Winget-Install($id, $name) {
+  Note "Installing $name (a Windows permission prompt may appear; click Yes)..."
+  winget install --id $id -e --source winget --silent --accept-package-agreements --accept-source-agreements
+  # Exit codes vary (already installed, reboot needed...); callers check the tool itself instead.
+  Refresh-Path
+}
+
+# Runs a native command without PowerShell 5.1 turning its stderr into a terminating error.
+function Quiet([scriptblock]$cmd) { $ErrorActionPreference = 'Continue'; & $cmd 2>$null }
+
+function Ts-State {
+  try { (Quiet { & $TsExe status --json } | Out-String | ConvertFrom-Json).BackendState } catch { '' }
+}
+
+# Stop the running Relay (our own task and node process) so files can be replaced/removed.
+function Stop-Relay {
+  if (Get-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue }
+  # ponytail: matches any node running "server\dist\index.js"; only Relay runs that on this box.
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*server\dist\index.js*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Seconds 1
+}
+
+function Port-Free($p) {
+  # Check both loopback and any-address: on Windows a 127.0.0.1 bind can succeed next to a 0.0.0.0 listener.
+  foreach ($ip in @([Net.IPAddress]::Loopback, [Net.IPAddress]::Any)) {
+    $l = New-Object Net.Sockets.TcpListener($ip, $p)
+    try { $l.Start() } catch { return $false } finally { $l.Stop() }
+  }
+  $true
+}
+
+try {
+  Refresh-Path
+
+  if ($env:RELAY_UNINSTALL -eq '1') {
+    Say 'Uninstalling Relay'
+    Stop-Relay
+    if (Get-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName Relay -Confirm:$false }
+    if (Test-Path $TsExe) { Quiet { & $TsExe serve --https=443 off } | Out-Null }
+    Note 'Removed the "Relay" scheduled task and the tailscale serve mapping.'
+    Note "Left in place (delete by hand if you want): $Dir and $Data"
+    return
+  }
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 1/7: Git and Node.js'
+  if (-not (Has winget)) {
+    Die 'winget is missing. Open the Microsoft Store, install "App Installer", then run this installer again.'
+  }
+  if (-not (Has git)) { Winget-Install 'Git.Git' 'Git' }
+  if (-not (Has git)) { Die 'Git did not install. Close this window, open a new PowerShell and run the installer again.' }
+
+  $nodeMajor = 0
+  if (Has node) { $nodeMajor = [int]((node -v).TrimStart('v').Split('.')[0]) }
+  if ($nodeMajor -lt 20) {
+    Winget-Install 'OpenJS.NodeJS.LTS' 'Node.js LTS'
+    if ($nodeMajor -gt 0) { winget upgrade --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements; Refresh-Path }
+    if (-not (Has node)) { Die 'Node.js did not install. Close this window, open a new PowerShell and run the installer again.' }
+    $nodeMajor = [int]((node -v).TrimStart('v').Split('.')[0])
+    if ($nodeMajor -lt 20) { Die "Relay needs Node.js 20 or newer but found $(node -v). Uninstall the old Node.js in Settings > Apps, then run this again." }
+  }
+  $Node = (Get-Command node).Source
+
+  # Claude Code on Windows runs its tools through Git Bash.
+  $GitExe = (Get-Command git).Source
+  $GitRoot = Split-Path (Split-Path $GitExe)   # ...\Git\cmd\git.exe -> ...\Git
+  $Bash = Join-Path $GitRoot 'bin\bash.exe'
+  if (-not (Test-Path $Bash)) { $Bash = 'C:\Program Files\Git\bin\bash.exe' }
+  if (-not (Test-Path $Bash)) { Die "Could not find Git Bash (bash.exe) next to $GitExe. Reinstall Git for Windows: winget install Git.Git" }
+  $env:CLAUDE_CODE_GIT_BASH_PATH = $Bash
+  Note "Git: $GitExe"
+  Note "Node.js: $Node ($(node -v))"
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 2/7: Tailscale'
+  if (-not (Test-Path $TsExe)) { Winget-Install 'Tailscale.Tailscale' 'Tailscale' }
+  if (-not (Test-Path $TsExe)) { Die 'Tailscale did not install. Install it from https://tailscale.com/download/windows and run this again.' }
+
+  if ((Ts-State) -ne 'Running') {
+    Note 'Log in to Tailscale. A browser window should open; if not, open the link printed below.'
+    Note 'Use the same Tailscale account as on your phone.'
+    # --unattended keeps Tailscale connected when you're logged out, so Relay works right after a reboot.
+    if ($Elevated) { & $TsExe up --unattended } else { & $TsExe up }
+    $deadline = (Get-Date).AddMinutes(10)
+    while ((Ts-State) -ne 'Running') {
+      if ((Get-Date) -gt $deadline) { Die 'Tailscale is still not logged in. Open Tailscale from the Start menu, log in, then run this again.' }
+      Start-Sleep -Seconds 3
+    }
+  } elseif ($Elevated) {
+    Quiet { & $TsExe set --unattended } | Out-Null
+  }
+  Note 'Tailscale is connected.'
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 3/7: Claude Code'
+  if (-not (Test-Path $Claude)) {
+    Note 'Installing Claude Code...'
+    # Separate process: the official installer may call `exit`, which would end this script too.
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://claude.ai/install.ps1 | iex"
+    if (-not (Test-Path $Claude)) { Die "Claude Code did not install (expected $Claude). Try by hand: irm https://claude.ai/install.ps1 | iex" }
+  }
+  if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
+    Write-Host ''
+    Write-Host '    Claude Code needs you to log in once.' -ForegroundColor Yellow
+    Write-Host '    A new window will open: follow the prompts to log in, then type /exit and press Enter.' -ForegroundColor Yellow
+    Read-Host '    Press Enter to open it'
+    Start-Process -FilePath $Claude -Wait
+    if (-not (Test-Path (Join-Path $HOME '.claude\.credentials.json'))) {
+      Write-Host '    Could not confirm the Claude login. Continuing; if Relay sessions fail, run "claude" once and log in.' -ForegroundColor Yellow
+    }
+  }
+  Note "Claude Code: $Claude"
+
+  # ---------------------------------------------------------------------------------------------
+  Say "Step 4/7: Download and build Relay in $Dir"
+  if (Test-Path (Join-Path $Dir '.git')) {
+    Note 'Existing install found; updating.'
+    git -C $Dir pull --ff-only
+    if ($LASTEXITCODE) { Die "Could not update $Dir (local changes?). Fix or delete that folder and run this again." }
+  } elseif (Test-Path (Join-Path $Dir 'package.json')) {
+    Note 'Using existing checkout.'
+  } else {
+    if ((Test-Path $Dir) -and (Get-ChildItem $Dir -Force | Select-Object -First 1)) {
+      Die "$Dir already exists and is not a Relay folder. Move it away or set RELAY_DIR to another folder."
+    }
+    git clone $Repo $Dir
+    if ($LASTEXITCODE) { Die "Could not download Relay from $Repo. Check your internet connection." }
+  }
+  Set-Location $Dir
+  Stop-Relay   # a running Relay locks node_modules files
+
+  npm.cmd ci --no-audit --no-fund
+  if ($LASTEXITCODE) {
+    Note 'Install failed; usually the C++ build tools are missing (needed for the database module).'
+    Note 'Installing Visual Studio Build Tools. This is a big download and can take 10+ minutes...'
+    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --accept-package-agreements --accept-source-agreements `
+      --override '--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    Refresh-Path
+    npm.cmd ci --no-audit --no-fund
+    if ($LASTEXITCODE) { Die 'npm ci failed. Scroll up for the first error, or install "Desktop development with C++" from Visual Studio Build Tools and run this again.' }
+  }
+  npm.cmd run build
+  if ($LASTEXITCODE) { Die 'Build failed. Scroll up for the first error.' }
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 5/7: Choosing a port'
+  New-Item -ItemType Directory -Force $Data | Out-Null
+  if ($env:PORT) { $Port = [int]$env:PORT }
+  elseif (Test-Path $PortFile) { $Port = [int](Get-Content $PortFile -Raw).Trim() }   # keep the port from last install
+  else {
+    $Port = 8787
+    while (-not (Port-Free $Port)) { $Port++ }
+  }
+  Set-Content -Encoding ASCII $PortFile $Port
+  Note "Relay will listen on 127.0.0.1:$Port"
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 6/7: Registering the "Relay" background task'
+  # Restart loop lives in cmd: Task Scheduler's own restart only covers launch failures, not crashes.
+  # ponytail: ASCII file; a non-ASCII user folder name would break it. Switch to OEM encoding if that bites.
+  $Run = Join-Path $Data 'run.cmd'
+  @"
 @echo off
 cd /d "$Dir"
 set NODE_ENV=production
 set PORT=$Port
 set CLAUDE_BIN=$Claude
-set PATH=$(Split-Path $Claude);$(Split-Path $Node);%PATH%
+set CLAUDE_CODE_GIT_BASH_PATH=$Bash
+set PATH=$(Split-Path $Claude);$(Split-Path $Node);$(Split-Path $GitExe);C:\Program Files\Tailscale;%PATH%
 :loop
-"$Node" server\dist\index.js >> "$Data\relay.log" 2>&1
+"$Node" "$Dir\server\dist\index.js" >> "$Data\relay.log" 2>&1
 ping -n 4 127.0.0.1 > nul
 goto loop
 "@ | Set-Content -Encoding ASCII $Run
 
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$Run`""
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-$user = "$env:USERDOMAIN\$env:USERNAME"
-# S4U = run as this user whether or not they're logged in, no stored password. Needs an elevated shell;
-# fall back to "at logon" (runs only while the user is logged in) if we can't get it.
-try {
-  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
-  Register-ScheduledTask -TaskName Relay -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-} catch {
-  Write-Host "note: couldn't register a boot task ($($_.Exception.Message)); using at-logon instead. Re-run from an elevated shell for boot start."
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName Relay -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-}
-Stop-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue
-Start-ScheduledTask -TaskName Relay
-
-Say 'Exposing on the tailnet'
-tailscale serve --bg $Port
-if ($LASTEXITCODE) { Write-Host "Tailscale may ask you to enable Serve in the admin console; then run: tailscale serve --bg $Port" }
-
-foreach ($i in 1..30) {
-  try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$Port/" -TimeoutSec 2 | Out-Null; break } catch {
-    if ($_.Exception.Response) { break } # 403 = up (no tailnet header locally)
-    Start-Sleep -Milliseconds 500
+  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$Run`""
+  $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+  $user = "$env:USERDOMAIN\$env:USERNAME"
+  # S4U = run as this user at boot whether or not they're logged in, no stored password. Needs admin;
+  # otherwise fall back to "at logon" (runs only while the user is logged in).
+  try {
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    Register-ScheduledTask -TaskName Relay -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Principal $principal -Force | Out-Null
+    Note 'Relay will start automatically when this PC boots.'
+  } catch {
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName Relay -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -Settings $settings -Principal $principal -Force | Out-Null
+    Note 'Relay will start when you log in to Windows. (Run this installer as administrator to start it at boot instead.)'
   }
+  Start-ScheduledTask -TaskName Relay
+
+  # ---------------------------------------------------------------------------------------------
+  Say 'Step 7/7: Putting Relay on your tailnet'
+  for ($try = 1; $true; $try++) {
+    # If Serve/HTTPS isn't enabled for the tailnet, this prints an admin link to enable it.
+    & $TsExe serve --bg $Port
+    if (-not $LASTEXITCODE) { break }
+    if ($try -ge 3) { Die "tailscale serve failed. Enable Serve and HTTPS in the Tailscale admin console, then run this again." }
+    Write-Host '    Tailscale needs Serve (and HTTPS certificates) enabled for your tailnet.' -ForegroundColor Yellow
+    Write-Host '    Open the link printed above, click Enable, then come back here.' -ForegroundColor Yellow
+    Read-Host '    Press Enter to try again'
+  }
+
+  $up = $false
+  foreach ($i in 1..60) {
+    try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$Port/" -TimeoutSec 2 | Out-Null; $up = $true; break } catch {
+      if ($_.Exception.Response) { $up = $true; break }   # 403 = up (local requests carry no tailnet identity)
+      Start-Sleep -Milliseconds 500
+    }
+  }
+  if (-not $up) {
+    Write-Host "    Relay did not answer on port $Port yet. Last lines of $Data\relay.log:" -ForegroundColor Yellow
+    if (Test-Path "$Data\relay.log") { Get-Content "$Data\relay.log" -Tail 15 | ForEach-Object { Write-Host "      $_" } }
+  }
+
+  $Url = 'https://' + (Quiet { & $TsExe status --json } | Out-String | ConvertFrom-Json).Self.DNSName.TrimEnd('.')
+  $lines = @(
+    'Relay is installed.',
+    '',
+    "Machine URL:  $Url",
+    'Android app:  https://github.com/AhmadHanif12/relay/releases/latest/download/relay.apk',
+    'In the app:   Machines > Add machine > paste the Machine URL',
+    '',
+    "Logs:         $Data\relay.log",
+    'Restart:      Stop-ScheduledTask Relay; Start-ScheduledTask Relay',
+    'Update:       run this installer again'
+  )
+  $w = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
+  Write-Host ''
+  Write-Host ('+' + ('-' * $w) + '+') -ForegroundColor Green
+  foreach ($l in $lines) { Write-Host ('| ' + $l.PadRight($w - 1) + '|') -ForegroundColor Green }
+  Write-Host ('+' + ('-' * $w) + '+') -ForegroundColor Green
+} catch {
+  Write-Host ''
+  Write-Host "Relay install stopped: $($_.Exception.Message)" -ForegroundColor Red
+  # Non-zero exit for `-File` runs; under `irm | iex` this would close the user's window, so don't.
+  if ($PSCommandPath) { exit 1 }
 }
-$Url = 'https://' + ((tailscale status --json | ConvertFrom-Json).Self.DNSName.TrimEnd('.'))
-Say "Relay is up: $Url"
-Write-Host "In the Relay app: Machines > Add machine > paste $Url"
-Write-Host "Logs: $Data\relay.log   Restart: Stop-ScheduledTask Relay; Start-ScheduledTask Relay"
+}
