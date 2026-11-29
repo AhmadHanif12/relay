@@ -6,7 +6,7 @@ import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { sessions, events } from './db.js';
+import { sessions, events, slim } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
 import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -200,15 +200,26 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
 });
 
-// Replay events after ?after=seq, then stream live. better-sqlite3 is synchronous, so subscribing
+// Older history, a page at a time: drawable events before ?before=seq; `before` in the reply is the next cursor (0 = start reached).
+const pageSize = (v: unknown) => Math.min(500, Math.max(1, Number(v) || 150));
+app.get('/api/sessions/:id/events', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const qs = req.query as { before?: string; limit?: string };
+  return sessions.get(id) ? events.page(id, Number(qs.before) || Number.MAX_SAFE_INTEGER, pageSize(qs.limit)) : reply.code(404).send({ error: 'not found' });
+});
+
+// Replay drawable events after ?after=seq (or, with ?limit=N on a fresh open, only the newest N; relay_caught_up.before
+// is then the cursor for /api/sessions/:id/events), then stream live. better-sqlite3 is synchronous, so subscribing
 // and reading the backlog in one tick leaves no gap; the client dedupes by seq anyway.
 app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   const { id } = req.params as { id: string };
-  const after = Number((req.query as { after?: string }).after ?? 0) || 0;
+  const qs = req.query as { after?: string; limit?: string };
+  const after = Number(qs.after ?? 0) || 0;
   if (!sessions.get(id)) return socket.close(4404, 'not found');
-  const unsub = subscribe(id, (e) => socket.send(JSON.stringify(e)));
-  for (const e of events.after(id, after)) socket.send(JSON.stringify(e));
-  socket.send(JSON.stringify({ type: 'relay_caught_up' }));
+  const unsub = subscribe(id, (e) => socket.send(JSON.stringify('seq' in e ? slim(e) : e)));
+  const backlog = !after && qs.limit ? events.page(id, Number.MAX_SAFE_INTEGER, pageSize(qs.limit)) : { events: events.shownAfter(id, after), before: 0 };
+  for (const e of backlog.events) socket.send(JSON.stringify(e));
+  socket.send(JSON.stringify({ type: 'relay_caught_up', before: backlog.before }));
   const ping = setInterval(() => socket.ping(), 25_000);
   socket.on('close', () => { unsub(); clearInterval(ping); });
 });

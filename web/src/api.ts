@@ -47,6 +47,8 @@ export const relay = (base: string) => {
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
+    /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
+    events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),

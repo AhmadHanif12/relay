@@ -101,6 +101,7 @@ class RelayApi private constructor(val base: String) {
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
     suspend fun tasks(id: String): List<BgTask> = get("/api/sessions/$id/tasks")
+    suspend fun events(id: String, before: Long, limit: Int): EventPage = get("/api/sessions/$id/events?before=$before&limit=$limit")
     /** null = no output yet (404). */
     suspend fun taskOutput(id: String, taskId: String): TaskOutput? = try { get("/api/sessions/$id/tasks/$taskId/output") }
         catch (e: RelayException) { if (e.code == 404) null else throw e }

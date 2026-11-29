@@ -43,7 +43,11 @@ data class Dir(val path: String, val parent: String? = null, val dirs: List<Stri
 
 /** One row of the server's append-only events table, or a live-only frame (seq == null). */
 @Serializable
-data class Event(val seq: Long? = null, val type: String, val data: JsonElement? = null)
+data class Event(val seq: Long? = null, val type: String, val data: JsonElement? = null, val before: Long? = null) // before: on relay_caught_up
+
+/** GET /api/sessions/:id/events: an older page of history; [before] is the next cursor, 0 = start reached. */
+@Serializable
+data class EventPage(val events: List<Event>, val before: Long)
 
 @Serializable
 data class Command(val name: String, val description: String = "", val argumentHint: String = "", val builtin: Boolean = false)
@@ -157,6 +161,8 @@ data class ChatState(
     val waiting: Set<String>? = null,       // approval ids the server still holds; null = not fetched yet
     val settingsBump: Int = 0,               // bumps on each live relay_settings (mode/model changed elsewhere)
     val tasks: List<BgTask> = emptyList(),   // background tasks, newest first; refetched on task_* events
+    val hasOlder: Boolean = false,           // history before items[0] not loaded yet (see ChatStore.loadOlder)
+    val head: Int = 0,                       // items prepended by loadOlder; index - head is a stable row key
 )
 
 /** Pending = no result and (as far as we know) still held by the server; else it expired on a restart. */

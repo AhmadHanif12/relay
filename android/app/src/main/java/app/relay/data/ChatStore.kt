@@ -25,9 +25,9 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Live view of one session. Opens wss://…/ws/sessions/:id?after=<lastSeq>, replays the backlog,
- * then streams. Reconnects with backoff and on app foreground, resuming from lastSeq so there are
- * no gaps. Frames: persisted events {seq,type,data}; {type:"partial", data:<Anthropic stream event>}
+ * Live view of one session. Opens wss://…/ws/sessions/:id?after=<lastSeq> (first open: ?limit=PAGE, only the
+ * newest PAGE drawable events; older pages come from [loadOlder]), replays the backlog, then streams.
+ * Reconnects with backoff and on app foreground, resuming from lastSeq so there are no gaps. Frames: persisted events {seq,type,data}; {type:"partial", data:<Anthropic stream event>}
  * (live text deltas, not persisted); {type:"relay_caught_up"}.
  */
 // ponytail: all mutable fields are touched on the main thread only (public calls come from UI,
@@ -39,6 +39,9 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val events = mutableListOf<Event>()
     private var lastSeq = 0L
+    private var older = 0L     // cursor for /api/sessions/:id/events, 0 = nothing older
+    private var paged = false  // the current socket was opened with ?limit, so its relay_caught_up carries the cursor
+    private var loadingOlder = false
     private var ws: WebSocket? = null // non-null while connecting or open
     private var retry: Job? = null
     private var started = false
@@ -115,7 +118,9 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         if (!started || ws != null) return
         retry?.cancel()
         // OkHttp maps https:// to wss:// for WebSocket requests.
-        val req = Request.Builder().url("${api.base}/ws/sessions/$sessionId?after=$lastSeq").build()
+        if (!_state.value.caughtUp) { events.clear(); lastSeq = 0 } // first page cut short: its cursor comes with relay_caught_up, so redo it
+        paged = lastSeq == 0L
+        val req = Request.Builder().url("${api.base}/ws/sessions/$sessionId?after=$lastSeq" + if (paged) "&limit=$PAGE" else "").build()
         ws = RelayApi.http.newWebSocket(req, Listener())
     }
 
@@ -159,7 +164,11 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
 
     private fun onFrame(e: Event) {
         when (e.type) {
-            "relay_caught_up" -> { _state.update { it.copy(caughtUp = true) }; refreshWaiting(); refreshTasks(0) }
+            "relay_caught_up" -> {
+                if (paged) older = e.before ?: 0
+                recompute() // before caughtUp flips: the screen takes items.size at that moment as the live baseline
+                _state.update { it.copy(caughtUp = true, hasOlder = older > 0) }; refreshWaiting(); refreshTasks(0)
+            }
             "partial" -> {
                 val d = e.data.obj ?: return
                 when (d.str("type")) {
@@ -192,21 +201,43 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                     e.data.obj.str("id")?.let { id -> _state.update { it.copy(waiting = it.waiting.orEmpty() + id) } }
                     refreshWaiting()
                 }
-                recompute()
+                if (_state.value.caughtUp) recompute() // the initial backlog is reduced once, on relay_caught_up
             }
         }
     }
 
-    // ponytail: full re-reduce per persisted event, O(n²) over a backlog replay; fine for chat-sized
-    // sessions. Batch until relay_caught_up if huge sessions ever stutter.
-    private fun recompute() {
+    /** Prepend the next older page of history (call when the list nears its top). No-op while loading or at the start. */
+    fun loadOlder() {
+        if (older <= 0 || loadingOlder) return
+        loadingOlder = true
+        scope.launch {
+            try {
+                // A page can reduce to no new rows (e.g. only tool results); keep going so the trigger isn't stuck.
+                val n = _state.value.items.size
+                while (older > 0 && _state.value.items.size == n) {
+                    val p = runCatching { api.events(sessionId, older, PAGE) }.getOrNull() ?: return@launch
+                    val first = events.firstOrNull()?.seq ?: Long.MAX_VALUE
+                    events.addAll(0, p.events.filter { (it.seq ?: first) < first })
+                    older = p.before
+                    recompute(prepended = true)
+                    _state.update { it.copy(hasOlder = older > 0) }
+                }
+            } finally { loadingOlder = false }
+        }
+    }
+
+    // Full re-reduce per live event; history is paged (PAGE events at a time), so this stays small.
+    // ponytail: [prepended] assumes new rows land in front; a card that moves up (child first seen in the older
+    // page) shifts keys by one. Give ChatItem stable ids if that ever shows.
+    private fun recompute(prepended: Boolean = false) {
         val status = events.lastOrNull { it.type == "relay_status" }?.data.obj.str("status")
         val running = status?.let { it == "running" } ?: fallbackRunning ?: false
         val items = toItems(events)
-        _state.update { it.copy(items = items, running = running) }
+        _state.update { it.copy(items = items, running = running, head = if (prepended) it.head + items.size - it.items.size else it.head) }
     }
 
     private companion object {
+        const val PAGE = 150
         const val MIN_BACKOFF = 1_500L
         const val MAX_BACKOFF = 10_000L
         val RESETS_STREAM = setOf("assistant", "result", "relay_partial_text")

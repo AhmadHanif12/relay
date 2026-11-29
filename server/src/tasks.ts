@@ -14,8 +14,7 @@ export type Task = {
 /** `live` false = the CLI for this session is gone (idle-closed or server restart), so nothing can still be running. */
 export function tasksOf(sessionId: string, live = true): Task[] {
   const map = new Map<string, Task>();
-  for (const e of events.after(sessionId, 0)) {
-    if (e.type !== 'system') continue;
+  for (const e of events.tasks(sessionId)) {
     const m = e.data as any;
     if (!m.task_id || !String(m.subtype).startsWith('task_')) continue;
     let t = map.get(m.task_id);

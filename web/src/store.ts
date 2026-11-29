@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { toast } from 'sonner';
 import { buzz } from './motion';
 import { freeWhenLoaded, uploadUrl } from './components/images';
+import { relay } from './api';
 
 export type RelayEvent = { seq: number; type: string; data: any };
 
@@ -14,11 +15,14 @@ type ChatState = {
   connected: boolean;
   connects: number; // bumps on every (re)connect so the header dot can pulse
   caughtUp: boolean;
+  older: number; // cursor for loadOlder (seq to page back from), 0 = nothing older on the server
+  head: number;  // events prepended by loadOlder, so the screen can keep row keys stable
 };
 
 export const useChat = create<ChatState>(() => ({
-  sessionId: null, events: [], lastSeq: 0, streaming: [], pending: [], connected: false, connects: 0, caughtUp: false,
+  sessionId: null, events: [], lastSeq: 0, streaming: [], pending: [], connected: false, connects: 0, caughtUp: false, older: 0, head: 0,
 }));
+const PAGE = 150;
 
 export const arrived = new Map<string, number>();
 
@@ -27,11 +31,15 @@ let retry: ReturnType<typeof setTimeout> | undefined;
 let dropped = false;
 let wsUrl = '';
 let apiBase = '';
+let paged = false; // current socket opened with ?limit: its relay_caught_up carries the older-history cursor
 
 function connect() {
-  const { sessionId, lastSeq } = useChat.getState();
+  const { sessionId, caughtUp } = useChat.getState();
   if (!sessionId || (ws && ws.readyState <= WebSocket.OPEN)) return;
-  const sock = new WebSocket(`${wsUrl}?after=${lastSeq}`);
+  if (!caughtUp) useChat.setState({ events: [], lastSeq: 0 }); // first page cut short: redo it (the cursor comes with relay_caught_up)
+  const { lastSeq } = useChat.getState();
+  paged = !lastSeq;
+  const sock = new WebSocket(`${wsUrl}?after=${lastSeq}${paged ? `&limit=${PAGE}` : ''}`);
   ws = sock;
   sock.onopen = () => {
     useChat.setState((s) => ({ connected: true, connects: s.connects + 1 }));
@@ -41,7 +49,7 @@ function connect() {
   sock.onmessage = (m) => {
     if (ws !== sock) return;
     const e = JSON.parse(m.data);
-    if (e.type === 'relay_caught_up') return useChat.setState({ caughtUp: true });
+    if (e.type === 'relay_caught_up') return useChat.setState(paged ? { caughtUp: true, older: e.before ?? 0 } : { caughtUp: true });
     if (e.type === 'partial') {
       const ev = e.data;
       if (ev.type === 'message_start') useChat.setState({ streaming: [] });
@@ -76,6 +84,23 @@ function connect() {
   };
 }
 
+/** Prepend the next older page of history (the chat calls this near the top). */
+let loadingOlder = false;
+export async function loadOlder() {
+  const { sessionId, older } = useChat.getState();
+  if (!sessionId || !older || loadingOlder) return;
+  loadingOlder = true;
+  try {
+    const p = await relay(apiBase).events(sessionId.slice(sessionId.lastIndexOf('|') + 1), older, PAGE);
+    useChat.setState((s) => {
+      if (s.sessionId !== sessionId) return s;
+      const first = s.events[0]?.seq ?? Infinity;
+      const add = p.events.filter((e) => e.seq < first);
+      return { events: [...add, ...s.events], older: p.before, head: s.head + add.length };
+    });
+  } catch { /* stays loadable; the next scroll to the top retries */ } finally { loadingOlder = false; }
+}
+
 let nextPending = 1;
 export const addPending = (text: string, images?: string[]) => {
   const id = nextPending++;
@@ -93,7 +118,7 @@ export function openSession(base: string, id: string) {
   apiBase = base;
   const u = new URL(base || location.origin);
   wsUrl = `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws/sessions/${id}`;
-  useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false });
+  useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false, older: 0, head: 0 });
   connect();
 }
 

@@ -13,7 +13,7 @@ import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
 import { useAttachments, AttachButton, Thumbs, ImageGrid, uploadUrl } from '@/components/images';
-import { useChat, openSession, closeSession, addPending, arrived, type RelayEvent } from '@/store';
+import { useChat, openSession, closeSession, addPending, arrived, loadOlder, type RelayEvent } from '@/store';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
 import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
@@ -106,7 +106,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const qc = useQueryClient();
   const { data: session, dataUpdatedAt } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id) });
   const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
-  const { events, streaming, pending, connected, connects, caughtUp, sessionId } = useChat();
+  const { events, streaming, pending, connected, connects, caughtUp, sessionId, older, head } = useChat();
   const mine = sessionId === `${base}|${id}`;
   const models = useModels(base);
   const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
@@ -140,7 +140,23 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
   const pinnedRef = useRef(true);
-  const v = useVirtualizer({ count: items.length, getScrollElement: () => scroller.current, estimateSize: () => 72, overscan: 8, gap: 14 });
+  // Older history prepends rows; `shift` counts them so row keys (and `seen`) stay stable and the view holds still.
+  const prepend = useRef({ head: 0, len: 0, shift: 0, total: 0 });
+  const pp = prepend.current;
+  if (head < pp.head) Object.assign(pp, { head: 0, shift: 0 }); // another session opened
+  if (head !== pp.head) { pp.shift += items.length - pp.len; pp.head = head; }
+  pp.len = items.length;
+  const shift = pp.shift;
+  const v = useVirtualizer({ count: items.length, getScrollElement: () => scroller.current, estimateSize: () => 72, overscan: 8, gap: 14, getItemKey: (i) => i - shift });
+  useLayoutEffect(() => {
+    const el = scroller.current, total = v.getTotalSize();
+    if (el && pp.total && shift) el.scrollTop += total - pp.total;
+    pp.total = total;
+  }, [shift]);
+  useLayoutEffect(() => { pp.total = v.getTotalSize(); });
+  // Near the top (or too short to scroll) with more on the server: fetch the next older page.
+  const nearTop = () => { const el = scroller.current; return !!el && caughtUp && mine && older > 0 && el.scrollTop < 600; };
+  useEffect(() => { if (nearTop()) loadOlder(); }, [items.length, older, caughtUp]);
 
   const toBottom = (smooth: boolean) => {
     const el = scroller.current;
@@ -156,6 +172,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
 
   const onScroll = () => {
     const el = scroller.current!;
+    if (nearTop()) loadOlder();
     const p = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     pinnedRef.current = p;
     if (p !== pinned) setPinned(p);
@@ -191,7 +208,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {!caughtUp && !items.length && <ChatSkeleton />}
         <div className="relative w-full" style={{ height: v.getTotalSize() }}>
           {v.getVirtualItems().map((row) => {
-            const key = `${base}|${id}:${row.index}`;
+            const key = `${base}|${id}:${row.index - shift}`;
             const fresh = caughtUp && !seen.has(key);
             seen.add(key);
             return (
