@@ -139,21 +139,21 @@ private enum class SheetKind { Machine, Model, Effort, Window, Mode, Folder }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, sessionId: String) -> Unit) {
+fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Unit, onStarted: (machineId: String, sessionId: String) -> Unit) {
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
     val machines by Machines.list.collectAsState()
     // No machines (e.g. last one removed): nothing to start a session on.
     if (machines.isEmpty()) { LaunchedEffect(Unit) { onClose() }; return }
-    var machineId by rememberSaveable { mutableStateOf(machines.first().id) }
+    var machineId by rememberSaveable { mutableStateOf(machines.find { it.id == preMachine }?.id ?: machines.first().id) }
     val machine = Machines[machineId]
     val api = machine.api
 
     var home by remember { mutableStateOf<String?>(null) }
     val recent = remember { mutableStateListOf<String>() }
     var loading by remember { mutableStateOf(true) }
-    var picked by rememberSaveable { mutableStateOf<String?>(null) }   // explicit choice (row tap or browser)
-    var browsed by rememberSaveable { mutableStateOf<String?>(null) }  // folder chosen in the browser, shown first
+    var picked by rememberSaveable { mutableStateOf(preFolder) }   // explicit choice (row tap or browser)
+    var browsed by rememberSaveable { mutableStateOf(preFolder) }  // folder chosen in the browser, shown first
     var lastMachine by rememberSaveable { mutableStateOf(machineId) }
     LaunchedEffect(api) {
         // Folders belong to a machine: switching drops the old choice.

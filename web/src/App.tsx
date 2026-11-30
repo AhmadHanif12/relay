@@ -25,7 +25,8 @@ const useHash = () => {
 
 // #/m/<machine>/s/<id>, or legacy #/s/<id> on the default machine. ponytail: parent<->child hops both slide as a push.
 const CHAT = /^#\/(?:m\/([\w-]+)\/)?s\/([\w-]+)/;
-const depth = (h: string) => (CHAT.test(h) || h === '#/new' || h === '#/machines' ? 1 : 0);
+const isNew = (h: string) => h === '#/new' || h.startsWith('#/new?');
+const depth = (h: string) => (CHAT.test(h) || isNew(h) || h === '#/machines' ? 1 : 0);
 
 // Push slides in from the right over a parallaxed screen; pop reverses it.
 const screen = {
@@ -41,7 +42,7 @@ export default function App() {
   const dir = depth(h) - depth(prev.current) || (h === prev.current ? 0 : 1);
   useEffect(() => { prev.current = h; }, [h]);
   const chat = h.match(CHAT);
-  const key = chat ? `m/${chat[1] ?? ''}/s/${chat[2]}` : h === '#/new' || h === '#/machines' ? h : 'home';
+  const key = chat ? `m/${chat[1] ?? ''}/s/${chat[2]}` : isNew(h) ? '#/new' : h === '#/machines' ? h : 'home';
 
   return (
     <MotionConfig reducedMotion="user" transition={spring}>
@@ -50,7 +51,7 @@ export default function App() {
           <AnimatePresence initial={false} custom={dir}>
             <motion.div key={key} custom={dir} variants={screen} initial="enter" animate="center" exit="exit"
               className="absolute inset-0 bg-ivory shadow-[-12px_0_32px_rgb(var(--shadow-color)/.06)] will-change-transform">
-              {chat ? <Chat mid={chat[1]} id={chat[2]} /> : h === '#/new' ? <NewSession /> : h === '#/machines' ? <Machines /> : <Home />}
+              {chat ? <Chat mid={chat[1]} id={chat[2]} /> : isNew(h) ? <NewSession /> : h === '#/machines' ? <Machines /> : <Home />}
             </motion.div>
           </AnimatePresence>
         </div>

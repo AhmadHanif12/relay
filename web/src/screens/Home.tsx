@@ -170,7 +170,8 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
   const name = baseName(cwd);
   return (
     <section className="flex flex-col gap-2">
-      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2.5 rounded-xl px-1 py-1 text-left text-muted">
+      <div className="flex items-center gap-1">
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1 py-1 text-left text-muted">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"><path d="M3 6h6l2 2h10v11H3z" /></svg>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-[15px] font-semibold text-ink">{name}</span>
@@ -179,6 +180,9 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
         <span className="rounded-full bg-sand px-2 py-0.5 text-[12px] font-medium text-body">{ss.length}</span>
         <motion.svg animate={{ rotate: open ? 90 : 0 }} transition={spring} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M9 6l6 6-6 6" /></motion.svg>
       </button>
+      <a href={`#/new?${new URLSearchParams({ m: c.m.id, cwd })}`} aria-label={`New session in ${name}`}
+        className="grid size-9 shrink-0 place-items-center rounded-full text-rust-ink active:bg-sand"><Icon.Plus size={18} /></a>
+      </div>
       <AnimatePresence initial={false}>
         {open && (
           <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={spring} className="overflow-hidden">

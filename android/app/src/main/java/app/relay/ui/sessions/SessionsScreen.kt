@@ -214,7 +214,7 @@ private val ACTIONS_W = 152.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () -> Unit) {
+fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: String?) -> Unit, onMachines: () -> Unit) {
     val vm: SessionsViewModel = viewModel()
     val machines by Machines.list.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -308,7 +308,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                             val fk = "fold:$mid:$cwd"; val mk = "more:$mid:$cwd"
                             val open = fk !in vm.expanded // folders start open; the set records collapsed ones
                             item("fh/$mid/$cwd") {
-                                FolderHeader(cwd, home, list.size, 0, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem()) {
+                                FolderHeader(cwd, home, list.size, 0, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem(), onAdd = { onNew(mid, cwd) }) {
                                     if (!vm.expanded.remove(fk)) vm.expanded += fk
                                 }
                             }
@@ -396,7 +396,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
                     val v = fabIn.value
                     translationY = (1f - v) * 100.dp.toPx(); alpha = v.coerceIn(0f, 1f)
                 }
-                .pressable(onClick = if (machines.isEmpty()) onMachines else onNew)
+                .pressable(onClick = if (machines.isEmpty()) onMachines else ({ onNew(null, null) }))
                 .shadow(14.dp, CircleShape, ambientColor = Relay.Rust, spotColor = Relay.Rust)
                 .background(Relay.Rust, CircleShape)
                 .height(52.dp)
@@ -409,7 +409,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
         }
 
         menuFor?.let { s ->
-            SessionMenu(s, onDismiss = { menuFor = null }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) }, onDelete = { deleting = s })
+            SessionMenu(s, onDismiss = { menuFor = null }, onNew = { onNew(s.machineId, s.cwd) }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) }, onDelete = { deleting = s })
         }
         deleting?.let { s ->
             AlertDialog(onDismissRequest = { deleting = null }, containerColor = Relay.Ivory,
@@ -473,7 +473,7 @@ private const val FOLDER_PREVIEW = 3
 
 /** Folder header: last path segment, ~/path, count; tap collapses the folder. */
 @Composable
-private fun FolderHeader(cwd: String, home: String?, count: Int, running: Int, open: Boolean, top: Dp, modifier: Modifier, onClick: () -> Unit) {
+private fun FolderHeader(cwd: String, home: String?, count: Int, running: Int, open: Boolean, top: Dp, modifier: Modifier, onAdd: () -> Unit, onClick: () -> Unit) {
     val rot by animateFloatAsState(if (open) 90f else 0f, Motion.snappy(), label = "fchev")
     Row(modifier.fillMaxWidth().padding(top = top).clip(RoundedCornerShape(12.dp)).pressable(onClick = onClick)
         .padding(start = 4.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
@@ -488,6 +488,9 @@ private fun FolderHeader(cwd: String, home: String?, count: Int, running: Int, o
         Text("$count", Modifier.clip(CircleShape).background(Relay.Sand).padding(horizontal = 8.dp, vertical = 2.dp),
             style = Type.small.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Relay.Body))
         Box(Modifier.graphicsLayer { rotationZ = rot }) { Glyph(G.CHEVRON, size = 14.dp) }
+        Box(Modifier.size(36.dp).clip(CircleShape).pressable(onClick = onAdd), contentAlignment = Alignment.Center) {
+            Glyph(G.PLUS, Relay.RustText, 18.dp)
+        }
     }
 }
 
@@ -643,10 +646,10 @@ private fun SessionRow(
     }
 }
 
-/** Long-press menu: Rename, Stop (when running), Archive, Delete. */
+/** Long-press menu: New session here, Rename, Stop (when running), Archive, Delete. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit, onDelete: () -> Unit) {
+private fun SessionMenu(s: Session, onDismiss: () -> Unit, onNew: () -> Unit, onRename: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit, onDelete: () -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
@@ -655,7 +658,7 @@ private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit,
         Text(s.label, style = Type.sheetTitle, color = Relay.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {
-            val rows = listOfNotNull("Rename" to onRename, if (s.running) "Stop" to onStop else null, "Archive" to onArchive, "Delete" to onDelete)
+            val rows = listOfNotNull("New session here" to onNew, "Rename" to onRename, if (s.running) "Stop" to onStop else null, "Archive" to onArchive, "Delete" to onDelete)
             rows.forEachIndexed { i, (label, act) ->
                 if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                 Text(label, Modifier.fillMaxWidth().stagger(i).pressable {

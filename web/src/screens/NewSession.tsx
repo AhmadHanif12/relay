@@ -18,7 +18,9 @@ export const effortOptions = (efforts: string[]) =>
 
 export default function NewSession() {
   const machines = useMachines((s) => s.machines);
-  const [mid, setMid] = useState(machines[0].id);
+  // #/new?m=<machine>&cwd=<folder> preselects both (from a folder's + on Home).
+  const [pre] = useState(() => new URLSearchParams(location.hash.split('?')[1] ?? ''));
+  const [mid, setMid] = useState(machines.find((m) => m.id === pre.get('m'))?.id ?? machines[0].id);
   const machine = machines.find((m) => m.id === mid) ?? machines[0];
   const base = machine.url;
   const api = relay(base);
@@ -27,7 +29,7 @@ export default function NewSession() {
   const qc = useQueryClient();
   const recentQ = useQuery({ queryKey: [base, 'recent-folders'], queryFn: api.recentFolders });
   const recent = recentQ.data ?? [];
-  const [cwd, setCwd] = useState<string | null>(null);
+  const [cwd, setCwd] = useState<string | null>(pre.get('cwd'));
   const [sheet, setSheet] = useState<'machine' | 'folder' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
   const models = useModels(base);
   const [model, setModel] = useState('opus');

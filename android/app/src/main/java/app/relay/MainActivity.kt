@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.navArgument
 import androidx.navigation.compose.rememberNavController
 import app.relay.ui.LocalNavScope
 import app.relay.ui.LocalSharedScope
@@ -91,13 +92,15 @@ class MainActivity : ComponentActivity() {
                         ) {
                             composable("sessions") {
                                 CompositionLocalProvider(LocalNavScope provides this) {
-                                    SessionsScreen(onOpen = { nav.navigate("chat/${it.machineId}/${it.id}") }, onNew = { nav.navigate("new") },
+                                    SessionsScreen(onOpen = { nav.navigate("chat/${it.machineId}/${it.id}") }, onNew = { m, cwd -> nav.navigate(if (m == null) "new" else "new?machine=$m&cwd=${android.net.Uri.encode(cwd)}") },
                                         onMachines = { nav.navigate("machines") })
                                 }
                             }
-                            composable("new") {
+                            composable("new?machine={machine}&cwd={cwd}", listOf(
+                                navArgument("machine") { nullable = true }, navArgument("cwd") { nullable = true },
+                            )) { entry ->
                                 CompositionLocalProvider(LocalNavScope provides this) {
-                                    NewSessionScreen(onClose = { nav.popBackStack() },
+                                    NewSessionScreen(entry.arguments?.getString("machine"), entry.arguments?.getString("cwd"), onClose = { nav.popBackStack() },
                                         onStarted = { m, id -> nav.navigate("chat/$m/$id") { popUpTo("sessions") } })
                                 }
                             }
