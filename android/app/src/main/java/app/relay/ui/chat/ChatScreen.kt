@@ -62,12 +62,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.activity.compose.BackHandler
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
+import android.Manifest
 import androidx.compose.animation.Crossfade
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.rememberLauncherForActivityResult
-import android.speech.RecognizerIntent
-import android.content.Intent
-import android.content.ActivityNotFoundException
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -911,24 +911,28 @@ private fun Composer(
     val empty = text.isBlank() && att.items.isEmpty()
     var sending by remember { mutableStateOf(false) } // posting images (text-only sends stay instant)
     val blocked = empty || att.busy || sending
-    val mic = empty && !sending
+    // Voice input, in-app: words stream into the box; the mic sits in the send slot while the box is empty.
+    val dict = rememberDictation({ setText(it) }, { err = it })
+    val ctx = LocalContext.current
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) dict.start(text) else err = "Relay needs microphone access for voice input"
+    }
+    val mic = (empty && !sending) || dict.listening
+    BackHandler(dict.listening) { dict.stop() }
     LaunchedEffect(att.error) { att.error?.let { err = it; att.error = null } }
     val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.soft(), label = "border")
     val sendScale by animateFloatAsState(if (blocked && !mic) 0.92f else 1f, Motion.bouncy(), label = "ss")
     val sendAlpha by animateFloatAsState(if (blocked && !mic) 0.45f else 1f, Motion.soft(), label = "sa")
     val field = TextStyle(fontFamily = Inter, fontSize = 15.sp, lineHeight = 21.sp, color = Relay.Ink)
 
-    // Voice input: the phone's own speech recognizer (Google's dialog). The mic sits in the send slot while the box is empty.
-    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { said ->
-            setText(said.replaceFirstChar { it.uppercase() }); focus.requestFocus()
-        }
-    }
     fun listen() {
-        haptic(HapticFeedbackType.TextHandleMove)
-        try {
-            voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
-        } catch (e: ActivityNotFoundException) { err = "No speech recognizer on this phone" }
+        haptic(HapticFeedbackType.LongPress)
+        err = null
+        when {
+            dict.listening -> dict.stop()
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> dict.start(text)
+            else -> askMic.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     fun send() {
@@ -958,7 +962,7 @@ private fun Composer(
         }
         AttachmentStrip(att, Modifier.padding(start = 4.dp))
         // Suggested next prompt: tap to put it in the box (editable), never sent on its own.
-        AnimatedVisibility(suggestion != null && text.isEmpty() && !running, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
+        AnimatedVisibility(suggestion != null && text.isEmpty() && !running && !dict.listening, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
             Text(suggestion.orEmpty(), Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp).clip(RoundedCornerShape(14.dp))
                 .border(1.dp, Relay.Line, RoundedCornerShape(14.dp)).pressable { haptic(HapticFeedbackType.TextHandleMove); setText(suggestion.orEmpty()) }
                 .padding(horizontal = 12.dp, vertical = 8.dp).semantics { contentDescription = "Suggested prompt" },
@@ -1000,23 +1004,28 @@ private fun Composer(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            val slashBg by animateColorAsState(if (picking) Relay.RustTint else Relay.Paper, Motion.soft(), label = "slash")
-            Box(
-                Modifier.pressable {
-                    haptic(HapticFeedbackType.TextHandleMove)
-                    hidden = false
-                    if (text.isEmpty()) setText("/") else forced = !forced
-                    focus.requestFocus()
-                }.size(40.dp).clip(CircleShape).background(slashBg).semantics { contentDescription = "Skills and commands" },
-                contentAlignment = Alignment.Center,
-            ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
-            Box(
-                Modifier.pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
-                    .size(40.dp).clip(CircleShape).background(Relay.Paper).semantics { contentDescription = "Attach images" },
-                contentAlignment = Alignment.Center,
-            ) { app.relay.ui.Glyph(app.relay.ui.G.IMAGE, Relay.Muted, 19.dp) }
+            if (dict.listening) {
+                VoiceBars(dict.level, Relay.Rust, Modifier.padding(start = 10.dp, end = 4.dp).size(width = 72.dp, height = 40.dp))
+            } else {
+                val slashBg by animateColorAsState(if (picking) Relay.RustTint else Relay.Paper, Motion.soft(), label = "slash")
+                Box(
+                    Modifier.pressable {
+                        haptic(HapticFeedbackType.TextHandleMove)
+                        hidden = false
+                        if (text.isEmpty()) setText("/") else forced = !forced
+                        focus.requestFocus()
+                    }.size(40.dp).clip(CircleShape).background(slashBg).semantics { contentDescription = "Skills and commands" },
+                    contentAlignment = Alignment.Center,
+                ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
+                Box(
+                    Modifier.pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
+                        .size(40.dp).clip(CircleShape).background(Relay.Paper).semantics { contentDescription = "Attach images" },
+                    contentAlignment = Alignment.Center,
+                ) { app.relay.ui.Glyph(app.relay.ui.G.IMAGE, Relay.Muted, 19.dp) }
+            }
             BasicTextField(
                 state = tf,
+                readOnly = dict.listening,
                 inputTransformation = remember { mentionInput({ mentions.keys }) { changed -> if (changed) hidden = false; if (err != null) err = null } },
                 modifier = Modifier.weight(1f).heightIn(min = 40.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }.imageReceiver(att),
                 textStyle = field,
@@ -1025,7 +1034,7 @@ private fun Composer(
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 decorator = { inner ->
                     Box(Modifier.padding(vertical = 9.5.dp), contentAlignment = Alignment.CenterStart) {
-                        if (text.isEmpty()) Text(if (running) "Queue a follow-up…" else "Reply…", style = field.copy(color = Relay.Muted))
+                        if (text.isEmpty()) Text(if (dict.listening) "Listening…" else if (running) "Queue a follow-up…" else "Reply…", style = field.copy(color = Relay.Muted))
                         inner()
                     }
                 },
@@ -1045,14 +1054,25 @@ private fun Composer(
                     contentAlignment = Alignment.Center,
                 ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Relay.Ivory)) }
             }
-            Box(
-                Modifier.pressable(enabled = mic || !blocked) { if (mic) listen() else send() }
-                    .graphicsLayer { scaleX = sendScale; scaleY = sendScale; alpha = sendAlpha }
-                    .size(40.dp).clip(CircleShape).background(Relay.Rust).semantics { contentDescription = if (mic) "Voice input" else "Send" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Crossfade(mic, animationSpec = Motion.soft(), label = "mic") { m ->
-                    if (m) app.relay.ui.Glyph(app.relay.ui.G.MIC, Color.White, 20.dp, stroke = 2f) else Glyph(UP, 18.dp, Color.White)
+            Box(contentAlignment = Alignment.Center) {
+                // Halo that breathes with the voice while listening.
+                val halo by animateFloatAsState(if (dict.listening) 1.15f + dict.level * 0.45f else 0.8f, Motion.bouncy(), label = "halo")
+                val haloAlpha by animateFloatAsState(if (dict.listening) 0.22f else 0f, Motion.soft(), label = "haloA")
+                Box(Modifier.size(40.dp).graphicsLayer { scaleX = halo; scaleY = halo; alpha = haloAlpha }.clip(CircleShape).background(Relay.Rust))
+                Box(
+                    Modifier.pressable(enabled = mic || !blocked) { if (mic) listen() else send() }
+                        .graphicsLayer { scaleX = sendScale; scaleY = sendScale; alpha = sendAlpha }
+                        .size(40.dp).clip(CircleShape).background(Relay.Rust)
+                        .semantics { contentDescription = when { dict.listening -> "Stop dictating"; mic -> "Voice input"; else -> "Send" } },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Crossfade(if (dict.listening) 2 else if (mic) 1 else 0, animationSpec = Motion.soft(), label = "mic") { m ->
+                        when (m) {
+                            2 -> Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(Color.White))
+                            1 -> app.relay.ui.Glyph(app.relay.ui.G.MIC, Color.White, 20.dp, stroke = 2f)
+                            else -> Glyph(UP, 18.dp, Color.White)
+                        }
+                    }
                 }
             }
         }
