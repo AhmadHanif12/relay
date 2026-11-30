@@ -11,13 +11,19 @@ export type Command = { name: string; description: string; argumentHint: string;
 
 const cache = new Map<string, { at: number; list: Promise<Command[]> }>();
 const TTL = 10 * 60_000;
+const MAX_CACHED = 50;
+const MAX_PROBES = 3; // Claude Code processes started just to list commands/models, at once
+let probes = 0;
+const queue: (() => void)[] = [];
 
 /** Skills and slash commands available in `cwd` (user + project + plugins). Cached per folder for 10 minutes. */
 export function commandsFor(cwd: string): Promise<Command[]> {
   const hit = cache.get(cwd);
   if (hit && Date.now() - hit.at < TTL) return hit.list;
   const list = probe(cwd).catch((e) => { cache.delete(cwd); throw e; });
+  cache.delete(cwd);
   cache.set(cwd, { at: Date.now(), list });
+  if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value!); // Map keeps insertion order: drop the oldest
   return list;
 }
 
@@ -41,6 +47,12 @@ const probe = (cwd: string) => withProbe(cwd, async (q): Promise<Command[]> => {
 });
 
 async function withProbe<T>(cwd: string, fn: (q: Query) => Promise<T>): Promise<T> {
+  if (probes >= MAX_PROBES) await new Promise<void>((r) => queue.push(r));
+  probes++;
+  try { return await probeOnce(cwd, fn); } finally { probes--; queue.shift()?.(); }
+}
+
+async function probeOnce<T>(cwd: string, fn: (q: Query) => Promise<T>): Promise<T> {
   // An idle streaming query: starts the CLI, answers the control request, never sends a prompt.
   const q = query({
     prompt: { async *[Symbol.asyncIterator]() { await new Promise(() => {}); } },

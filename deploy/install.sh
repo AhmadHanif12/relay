@@ -2,10 +2,13 @@
 # Relay installer for Linux and macOS. Installs what's missing, builds Relay, runs it as a
 # background service and exposes it to your phone over Tailscale.
 #
-#   curl -fsSL https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.sh | bash
+#   curl -fsSL https://github.com/AhmadHanif12/relay/releases/latest/download/install.sh | bash
 #
 # Run it again to update. Remove the service:  ... | bash -s -- --uninstall
-# Env overrides: RELAY_DIR (default ~/relay), PORT, CLAUDE_BIN.
+# Env overrides: RELAY_DIR (default ~/relay), RELAY_REF (git tag/branch; default: newest release), PORT (macOS), CLAUDE_BIN.
+#
+# Linux: Relay listens on a Unix socket only you (and Tailscale, as root) can open, so other accounts on this
+# computer can't reach it. macOS: loopback port (the Tailscale app can't open sockets in your home folder).
 set -euo pipefail
 
 REPO=https://github.com/AhmadHanif12/relay.git
@@ -59,7 +62,7 @@ uninstall() {
     systemctl --user daemon-reload 2>/dev/null || true
   fi
   stop_nohup
-  if find_tailscale; then ts serve --https=443 off 2>/dev/null || warn "could not remove the Tailscale Serve mapping; run: tailscale serve reset"; fi
+  if find_tailscale; then { if [ "$OS" = Linux ]; then as_root "$TS" serve --https=443 off; else ts serve --https=443 off; fi; } 2>/dev/null || warn "could not remove the Tailscale Serve mapping; run: tailscale serve reset"; fi
   echo "Done. Your sessions and settings are kept in $DATA and the code in ${RELAY_DIR:-$HOME/relay}."
   echo "To delete those too:  rm -rf \"$DATA\" \"${RELAY_DIR:-$HOME/relay}\""
 }
@@ -144,9 +147,6 @@ main() {
     for _ in $(seq 300); do ts status >/dev/null 2>&1 && break; sleep 2; done
     ts status >/dev/null 2>&1 || die "Tailscale is not logged in yet." "Open Tailscale, log in, then run this again."
   fi
-  if [ "$OS" = Linux ] && [ "$(id -u)" != 0 ]; then
-    as_root "$TS" set --operator="$USER" || warn "could not let $USER manage Tailscale; the last step may need sudo."
-  fi
   if [ "$OS" = Darwin ] && ! have tailscale; then
     # The Mac app's CLI isn't on PATH; Relay calls `tailscale`, so give it a wrapper (symlinks don't work for the app).
     mkdir -p "$DATA/bin"
@@ -193,20 +193,31 @@ main() {
 
   # ---------------------------------------------------------------------------------------------
   step "Downloading and building Relay"
+  CHECKOUT=
   if [ -n "${RELAY_DIR:-}" ]; then
     DIR=$RELAY_DIR
   elif [ -f "${BASH_SOURCE[0]:-}" ] && grep -qs '"name": "relay"' "$(dirname "${BASH_SOURCE[0]}")/../package.json"; then
-    DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)   # run from an existing checkout: update that one
+    DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); CHECKOUT=1   # run from a developer checkout: build it as it is
   else
     DIR=$HOME/relay
   fi
-  if [ -d "$DIR/.git" ]; then
-    info "Updating $DIR..."
-    git -C "$DIR" pull --ff-only || die "could not update the code in $DIR (it has local changes)." "Move that folder away (or delete it) and run this again."
-  elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR")" ]; then
-    die "$DIR already exists and isn't a Relay download." "Move or rename it, or choose another folder: RELAY_DIR=~/somewhere-else"
+  if [ -n "$CHECKOUT" ]; then
+    info "Using the code in $DIR as it is."
   else
-    git clone "$REPO" "$DIR" || die "could not download Relay from GitHub." "Check your internet connection and run this again."
+    if [ -d "$DIR/.git" ]; then
+      info "Updating $DIR..."
+      git -C "$DIR" fetch --tags --force --quiet origin || die "could not download updates from GitHub." "Check your internet connection and run this again."
+    elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR")" ]; then
+      die "$DIR already exists and isn't a Relay download." "Move or rename it, or choose another folder: RELAY_DIR=~/somewhere-else"
+    else
+      git clone --quiet "$REPO" "$DIR" || die "could not download Relay from GitHub." "Check your internet connection and run this again."
+    fi
+    # Install a published release, not whatever is on the main branch right now.
+    REF=${RELAY_REF:-$(git -C "$DIR" tag -l 'v*' --sort=-v:refname | head -1)}
+    REF=${REF:-origin/main}
+    git -C "$DIR" -c advice.detachedHead=false checkout --quiet "$REF" ||
+      die "could not switch $DIR to $REF (it has local changes)." "Move that folder away (or delete it) and run this again."
+    info "Relay version: $REF"
   fi
   cd "$DIR"
   if ! npm ci --no-audit --no-fund; then
@@ -226,9 +237,11 @@ main() {
   npm run build || die "building Relay failed (see the messages above)." "Open an issue at https://github.com/AhmadHanif12/relay/issues with the output."
 
   # ---------------------------------------------------------------------------------------------
-  step "Choosing a port"
+  step "Choosing where Relay listens"
   mkdir -p "$DATA"
-  if [ -n "${PORT:-}" ]; then :
+  SOCK=
+  if [ "$OS" = Linux ]; then SOCK=$DATA/relay.sock; PORT=; info "Relay will listen on $SOCK (private to you)."
+  elif [ -n "${PORT:-}" ]; then :
   elif [ -s "$DATA/port" ]; then PORT=$(cat "$DATA/port")
   elif [ -e "$UNIT" ] || [ -e "$PLIST" ]; then   # older install without a port file: keep its port
     PORT=$(grep -ho 'PORT[=<>/a-z]*[0-9]\{2,5\}' "$UNIT" "$PLIST" 2>/dev/null | grep -o '[0-9]*$' | head -1 || true)
@@ -237,8 +250,8 @@ main() {
     PORT=8787
     while port_busy "$PORT"; do PORT=$((PORT + 1)); done   # never touch whatever is using a port
   fi
-  echo "$PORT" >"$DATA/port"
-  info "Relay will use port $PORT."
+  if [ -z "$SOCK" ]; then echo "$PORT" >"$DATA/port"; info "Relay will use port $PORT."; fi
+  LISTEN=$([ -n "$SOCK" ] && echo "RELAY_SOCKET=$SOCK" || echo "PORT=$PORT")
 
   # ---------------------------------------------------------------------------------------------
   step "Starting Relay in the background (it will also start when the computer boots)"
@@ -285,7 +298,7 @@ After=network-online.target
 [Service]
 WorkingDirectory=$DIR
 ExecStart=$NODE server/dist/index.js
-Environment=NODE_ENV=production PORT=$PORT CLAUDE_BIN=$CLAUDE
+Environment=NODE_ENV=production $LISTEN CLAUDE_BIN=$CLAUDE
 Environment=PATH=$SVC_PATH
 Restart=on-failure
 RestartSec=3
@@ -308,19 +321,24 @@ UNIT
     warn "This system has no systemd user services (e.g. WSL1 or a container), so Relay runs with nohup."
     warn "It will NOT restart by itself after a reboot; run this installer again to start it."
     stop_nohup
-    PORT=$PORT CLAUDE_BIN=$CLAUDE NODE_ENV=production PATH=$SVC_PATH nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
+    env "$LISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
     echo $! >"$DATA/relay.pid"
   fi
 
   # ---------------------------------------------------------------------------------------------
   step "Making Relay reachable from your phone (Tailscale Serve)"
   out=$DATA/serve.out
+  TARGET=$([ -n "$SOCK" ] && echo "unix:$SOCK" || echo "$PORT")
+  [ -n "$SOCK" ] && info "Tailscale needs administrator rights to serve a private socket; you may be asked for your password."
   for attempt in 1 2 3 4 5 6; do
     # Output is shown live: if Serve isn't enabled yet, Tailscale prints a link and may wait for it.
-    ts serve --bg "$PORT" 2>&1 | tee "$out" && break
-    if grep -qi 'access denied' "$out"; then as_root "$TS" serve --bg "$PORT" && break; fi
+    if [ -n "$SOCK" ]; then as_root "$TS" serve --bg "$TARGET" 2>&1 | tee "$out" && break
+    else
+      ts serve --bg "$TARGET" 2>&1 | tee "$out" && break
+      if grep -qi 'access denied' "$out"; then as_root "$TS" serve --bg "$TARGET" && break; fi
+    fi
     url=$(grep -o 'https://login.tailscale.com[^ ]*' "$out" | head -1 || true)
-    [ $attempt = 6 ] && die "Tailscale Serve could not be turned on." "Run this to see why:  tailscale serve --bg $PORT"
+    [ $attempt = 6 ] && die "Tailscale Serve could not be turned on." "Run this to see why:  sudo tailscale serve --bg $TARGET"
     if [ -n "$url" ]; then
       info "Your Tailscale network needs 'Serve' switched on (one time). Open this link, click Enable:"
       info "    $url"
@@ -329,11 +347,12 @@ UNIT
     sleep 5
   done
   for _ in $(seq 60); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true)
+    if [ -n "$SOCK" ]; then code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCK" http://localhost/ || true)
+    else code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true); fi
     [ "$code" != 000 ] && break   # any answer (even 403 "not the owner") means it's up
     sleep 1
   done
-  [ "$code" != 000 ] || die "Relay didn't start answering on port $PORT." "Look at the log for the reason: $LOG"
+  [ "$code" != 000 ] || die "Relay didn't start answering on ${SOCK:-port $PORT}." "Look at the log for the reason: $LOG"
   URL=https://$(ts status --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).Self.DNSName.replace(/\.$/,"")))')
 
   cat <<DONE

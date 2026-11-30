@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,15 +14,31 @@ android {
         applicationId = "app.relay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.5"
+        versionCode = 7
+        versionName = "0.1.6"
+        // Seed machine for updaters from <=0.1.3. Set relay.legacyUrl in ~/.gradle/gradle.properties or local.properties (not in git).
+        val legacyUrl = (findProperty("relay.legacyUrl") as String?)
+            ?: rootProject.file("local.properties").takeIf { it.exists() }
+                ?.let { f -> Properties().apply { f.inputStream().use { load(it) } }.getProperty("relay.legacyUrl") }
+            ?: ""
+        buildConfigField("String", "LEGACY_URL", "\"${legacyUrl.replace("\\", "").replace("\"", "")}\"")
+    }
+    // Release key lives outside the repo: relay.signing.* in ~/.gradle/gradle.properties. Without it (contributors), debug-sign.
+    val ks = (findProperty("relay.signing.storeFile") as String?)?.let(::file)?.takeIf { it.exists() }
+    signingConfigs {
+        if (ks != null) create("release") {
+            storeFile = ks
+            storePassword = findProperty("relay.signing.password") as String
+            keyAlias = (findProperty("relay.signing.alias") as String?) ?: "relay"
+            keyPassword = storePassword
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (ks != null) "release" else "debug")
         }
     }
     compileOptions {

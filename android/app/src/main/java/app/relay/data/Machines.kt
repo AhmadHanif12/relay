@@ -13,8 +13,9 @@ data class Machine(val id: String, val name: String, val url: String, val accent
     val api get() = RelayApi.at(url)
 }
 
-/** Builds up to 0.1.3 had this machine built in. Kept for people updating from those; fresh installs start empty. */
-private const val LEGACY_URL = "https://alienware.tail26f3eb.ts.net"
+/** Builds up to 0.1.3 had this machine built in. Kept for people updating from those; fresh installs start empty.
+ *  Comes from Gradle property `relay.legacyUrl` (kept out of git); empty = no seeding. */
+private val LEGACY_URL = app.relay.BuildConfig.LEGACY_URL
 
 /** On-device machine list (SharedPreferences JSON). Empty until the user adds a machine. */
 object Machines {
@@ -33,11 +34,13 @@ object Machines {
         // Nothing saved yet: decided once, then persisted. Old builds never saved an untouched default,
         // so "installed earlier than this update" is how an updater with the built-in machine looks.
         val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-        save(if (pi.firstInstallTime != pi.lastUpdateTime) listOf(Machine("m0", "Alienware", LEGACY_URL)) else emptyList())
+        save(if (LEGACY_URL.isNotEmpty() && pi.firstInstallTime != pi.lastUpdateTime) listOf(Machine("m0", LEGACY_URL.substringAfter("://").substringBefore('.').replaceFirstChar { it.uppercase() }, LEGACY_URL)) else emptyList())
     }
 
-    /** Unknown id (removed machine) falls back to the first. */
-    operator fun get(id: String): Machine = _list.value.find { it.id == id } ?: _list.value.first()
+    fun find(id: String): Machine? = _list.value.find { it.id == id }
+
+    /** Unknown id (removed machine) falls back to the first; throws only if there are no machines at all. */
+    operator fun get(id: String): Machine = find(id) ?: _list.value.firstOrNull() ?: error("no machines")
 
     fun add(name: String, url: String): Machine {
         val m = Machine("m" + System.currentTimeMillis().toString(36), name, url, (_list.value.maxOfOrNull { it.accent } ?: -1) + 1)

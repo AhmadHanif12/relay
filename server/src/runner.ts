@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
+import { modelList } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
@@ -12,6 +13,7 @@ export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin',
 const IDLE_CLOSE_MS = 30 * 60_000;
 const MAX_DEPTH = 3;        // root -> child -> grandchild -> great-grandchild
 const MAX_CHILDREN = 10;    // per parent, so a confused model can't fork-bomb the box
+const MAX_LIVE = Number(process.env.RELAY_MAX_LIVE) || 20; // Claude Code processes alive at once, machine-wide
 
 type Listener = (e: Event | { type: 'partial'; data: unknown }) => void;
 const listeners = new Map<string, Set<Listener>>();
@@ -73,7 +75,17 @@ function inbox() {
 type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string };
 const runners = new Map<string, Runner>();
 
+/** Frees a slot for one more live CLI: closes the longest-idle one, or refuses when all are busy. */
+function makeRoom() {
+  if (runners.size < MAX_LIVE) return;
+  const idle = [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length);
+  if (!idle.length) throw Object.assign(new Error(`${MAX_LIVE} sessions are already working. Wait for one to finish, or stop one.`), { statusCode: 429 });
+  idle.sort((a, b) => (sessions.get(a)?.updated_at ?? 0) - (sessions.get(b)?.updated_at ?? 0));
+  stop(idle[0]);
+}
+
 function start(sessionId: string): Runner {
+  makeRoom();
   const s = sessions.get(sessionId)!;
   const input = inbox();
   const q = query({
@@ -171,7 +183,8 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   clearTimeout(r.idleTimer);
   emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
   setStatus(sessionId, 'running');
-  const body = withMentions(text, sessionId);
+  // Only text the user typed may pull other sessions' transcripts in; reports from sub-sessions stay as written.
+  const body = from === 'user' ? withMentions(text, sessionId) : text;
   const content = images.length
     ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
        ...(body ? [{ type: 'text' as const, text: body }] : [])]
@@ -182,6 +195,26 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
 export async function interrupt(sessionId: string) {
   await runners.get(sessionId)?.q.interrupt();
 }
+
+// What a session's relay tools may touch: its own sub-sessions (any depth) and sessions the user tagged in it.
+// Never a session whose permission mode is looser than the caller's, so a tricked session can't borrow bypass.
+const RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 };
+function isDescendant(caller: string, id: string) {
+  for (let s = sessions.get(id); s?.parent_id; s = sessions.get(s.parent_id)) if (s.parent_id === caller) return true;
+  return false;
+}
+const taggedByUser = (caller: string, id: string) =>
+  events.after(caller, 0).some((e) => e.type === 'relay_prompt' && (e.data as any)?.from === 'user' && String((e.data as any)?.text).includes(`(session:${id})`));
+export function reach(caller: string, id: string, write: boolean): string | null {
+  const c = sessions.get(caller), t = sessions.get(id);
+  if (!c || !t) return 'no such session';
+  if (id === caller) return 'that is this session';
+  if (!isDescendant(caller, id) && !taggedByUser(caller, id)) return 'you can only reach your own sub-sessions and sessions the user tagged here';
+  if (write && (RANK[t.permission_mode] ?? 9) > (RANK[c.permission_mode] ?? 0)) return 'that session has looser permissions than this one; ask the user to message it';
+  return null;
+}
+const MENTION_IDS = /\(session:([0-9a-f-]{36})\)/g;
+const badMention = (caller: string, text: string) => [...text.matchAll(MENTION_IDS)].map((m) => m[1]).find((id) => reach(caller, id, false));
 
 const depth = (id: string) => { let d = 0; for (let s = sessions.get(id); s?.parent_id; s = sessions.get(s.parent_id)) d++; return d; };
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -206,6 +239,9 @@ function relayTools(parentId: string) {
         if (sessions.children(parentId).length >= MAX_CHILDREN) return fail(`at most ${MAX_CHILDREN} sub-sessions per session`);
         const cwd = insideRoot(a.cwd ?? p.cwd);
         if (!cwd) return fail('cwd must be a folder under the home directory');
+        if (a.model && !(await modelList()).some((m) => m.value === a.model)) return fail(`unknown model "${a.model}"`);
+        if (badMention(parentId, a.prompt)) return fail('the prompt tags a session this session cannot reach');
+        try { makeRoom(); } catch (e) { return fail((e as Error).message); }
         const id = randomUUID();
         // Children never escalate: a bypass parent still spawns acceptEdits children.
         const permission_mode = p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
@@ -218,16 +254,17 @@ function relayTools(parentId: string) {
       tool('message_session', 'Send a message to another Relay session (a sub-session or one the user tagged), by id. It runs as a new turn there.', {
         id: z.string(), text: z.string().min(1),
       }, async (a) => {
-        if (a.id === parentId) return fail('that is this session');
-        if (!sessions.get(a.id)) return fail('no such session');
-        sendPrompt(a.id, a.text);
+        const why = reach(parentId, a.id, true) ?? (badMention(parentId, a.text) ? 'the message tags a session this session cannot reach' : null);
+        if (why) return fail(why);
+        try { sendPrompt(a.id, a.text); } catch (e) { return fail((e as Error).message); }
         return ok('Sent.');
       }),
       tool('read_session', 'Read the recent transcript of another Relay session (sub-session or tagged), by id.', {
         id: z.string(), turns: z.number().int().min(1).max(50).optional().describe('How many recent exchanges (default 10)'),
       }, async (a) => {
-        const t = sessions.get(a.id);
-        if (!t) return fail('no such session');
+        const why = reach(parentId, a.id, false);
+        if (why) return fail(why);
+        const t = sessions.get(a.id)!;
         return ok(`Session "${t.title}" (${t.status}, ${t.cwd})\n\n${transcriptOf(a.id, a.turns ?? 10, 20000) || '(empty)'}`);
       }),
     ],
@@ -276,7 +313,8 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
   if (!c?.parent_id || !sessions.get(c.parent_id)) return;
   const status = error ? 'error' : 'idle';
   emit(c.parent_id, 'relay_child', { id: childId, title: c.title, status, summary: text?.slice(0, 600) ?? '' });
-  sendPrompt(c.parent_id, `[Sub-session "${c.title}" (${childId}) ${error ? 'stopped with an error' : 'finished'}]\n\n${text ?? '(no final message)'}`, 'child');
+  try { sendPrompt(c.parent_id, `[Sub-session "${c.title}" (${childId}) ${error ? 'stopped with an error' : 'finished'}]\n\n${text ?? '(no final message)'}`, 'child'); }
+  catch (e) { emit(c.parent_id, 'relay_error', { message: `Couldn't wake this session for a sub-session report: ${(e as Error).message}` }); }
 }
 
 // ---------------------------------------------------------------- approvals

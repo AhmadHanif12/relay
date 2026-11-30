@@ -47,6 +47,9 @@ object Notices {
     private const val CH_APPROVAL = "approvals"; private const val CH_DONE = "finished"; private const val CH_CONN = "connection"
     internal const val ID_APPROVAL = 1; internal const val ID_DONE = 2; internal const val ID_CONN = 3
     const val EXTRA_MACHINE = "machine"; const val EXTRA_SESSION = "session"
+    private val SESSION_ID = Regex("[0-9a-fA-F-]{36}")
+    /** Session ids are server UUIDs; anything else must not reach a URL path. */
+    fun isSessionId(s: String?) = s != null && SESSION_ID.matches(s)
 
     /** Started activities (onStart/onStop counter in MainActivity). */
     @Volatile var started = 0
@@ -99,11 +102,16 @@ object Notices {
             .setContentTitle(n.title).setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE).setPriority(NotificationCompat.PRIORITY_HIGH)
             .setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(openChat(ctx, machineId, n.sessionId))
+        // Lock screen shows only "approval needed"; command details need unlock.
+        b.setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(
+            NotificationCompat.Builder(ctx, CH_APPROVAL).setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle("Relay").setContentText("Approval needed").setCategory(NotificationCompat.CATEGORY_MESSAGE).build())
         if (n.simple) {
-            fun act(label: String, decision: String) = b.addAction(0, label, PendingIntent.getBroadcast(ctx, "${n.approvalId}/$decision".hashCode(),
+            // Allow/Always require unlock; Deny is harmless from the lock screen.
+            fun act(label: String, decision: String) = b.addAction(NotificationCompat.Action.Builder(0, label, PendingIntent.getBroadcast(ctx, "${n.approvalId}/$decision".hashCode(),
                 Intent(ctx, NoticeReceiver::class.java).setAction(NoticeReceiver.ANSWER).putExtra("decision", decision)
                     .putExtra(EXTRA_MACHINE, machineId).putExtra("notice", RelayApi.json.encodeToString(Notice.serializer(), n)),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).setAuthenticationRequired(decision != "deny").build())
             act("Allow", "allow"); if (n.canAlways) act("Always", "always"); act("Deny", "deny")
         } else b.addAction(0, "Open", openChat(ctx, machineId, n.sessionId))
         post(ctx, n.approvalId, ID_APPROVAL, b.build())
@@ -244,13 +252,15 @@ class NoticeReceiver : BroadcastReceiver() {
         }
         if (intent.action != ANSWER) return
         val machineId = intent.getStringExtra(Notices.EXTRA_MACHINE) ?: return
-        val n = intent.getStringExtra("notice")?.let { RelayApi.json.decodeFromString(Notice.serializer(), it) } ?: return
-        val decision = intent.getStringExtra("decision") ?: return
+        val n = runCatching { intent.getStringExtra("notice")?.let { RelayApi.json.decodeFromString(Notice.serializer(), it) } }.getOrNull() ?: return
+        val decision = intent.getStringExtra("decision")?.takeIf { it in setOf("allow", "always", "deny") } ?: return
+        if (!Notices.isSessionId(n.sessionId)) return
         Machines.init(ctx.applicationContext)
+        val machine = Machines.find(machineId) ?: return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                Machines[machineId].api.answer(n.sessionId, n.approvalId, buildJsonObject {
+                machine.api.answer(n.sessionId, n.approvalId, buildJsonObject {
                     put("decision", if (decision == "deny") "deny" else "allow")
                     if (decision == "always") put("always", true)
                 })
@@ -259,7 +269,7 @@ class NoticeReceiver : BroadcastReceiver() {
                 if (e.code == 410) Notices.nm(ctx).cancel(n.approvalId, Notices.ID_APPROVAL)
                 else Notices.postApproval(ctx, machineId, n, "Couldn't send: ${e.message}")
             } catch (e: Exception) {
-                Notices.postApproval(ctx, machineId, n, "Couldn't send: ${e.message ?: e.javaClass.simpleName}")
+                runCatching { Notices.postApproval(ctx, machineId, n, "Couldn't send: ${e.message ?: e.javaClass.simpleName}") }
             } finally { pending.finish() }
         }
     }

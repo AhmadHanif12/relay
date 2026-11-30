@@ -74,7 +74,7 @@ export default function Machines() {
 
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Set up another computer</h2>
-          <p className="px-1 text-[13px] text-muted">Run this on it (needs Tailscale and the GitHub CLI), then add it above.</p>
+          <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer (macOS or Linux; Windows: see the README), then add the address it prints.</p>
           <div className="flex items-start gap-2 rounded-2xl bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] p-3.5">
             <code className="min-w-0 flex-1 font-mono text-[12px] leading-relaxed break-all text-code-ink">{INSTALL}</code>
             <motion.button {...press} aria-label="Copy install command" className="-m-1.5 flex size-10 shrink-0 items-center justify-center text-code-ink"

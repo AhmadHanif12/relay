@@ -6,7 +6,7 @@ export type Machine = { id: string; name: string; url: string; accent: string };
 export type MachineInfo = { name: string; host: string; home: string; version: number };
 
 export const ACCENTS = ['#D97757', '#5B8DB8', '#6A9A5B', '#A57BC4', '#C9A13B', '#4FA3A0'];
-export const INSTALL = 'gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh';
+export const INSTALL = 'curl -fsSL https://github.com/AhmadHanif12/relay/releases/latest/download/install.sh | bash';
 
 // ponytail: localStorage via zustand persist; the seed is the machine serving this page.
 export const useMachines = create<{ machines: Machine[] }>()(persist(

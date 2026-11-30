@@ -4,3 +4,16 @@ dist/
 *.db-*
 docs/demo/*.webm
 docs/demo/*.mp4
+# local and secret files
+.env
+.env.*
+.claude/
+*.jks
+*.keystore
+*.pem
+*.p12
+*.sock
+*.log
+.DS_Store
+.idea/
+.vscode/

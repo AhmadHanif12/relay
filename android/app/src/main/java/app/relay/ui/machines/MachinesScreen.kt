@@ -74,7 +74,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val INSTALL = "gh repo clone AhmadHanif12/relay ~/relay && bash ~/relay/deploy/install.sh"
+private const val INSTALL = "curl -fsSL https://github.com/AhmadHanif12/relay/releases/latest/download/install.sh | bash"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,7 +162,7 @@ fun MachinesScreen(onBack: () -> Unit) {
 
             SectionLabel("Set up a new machine", Modifier.padding(top = 16.dp))
             Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Run this on the machine (needs gh and tailscale), then add it above.", style = Type.small)
+                Text("Run this in a terminal on the computer (macOS or Linux; Windows: see the README), then add the address it prints.", style = Type.small)
                 Row(Modifier.fillMaxWidth().codeBox(10.dp).padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(INSTALL, Modifier.weight(1f).padding(vertical = 6.dp), style = Type.code.copy(color = Relay.CodeText))

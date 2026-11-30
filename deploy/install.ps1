@@ -1,12 +1,12 @@
 # Relay installer for Windows 10/11. Installs what's missing (Git, Node.js, Tailscale, Claude Code),
 # builds Relay, runs it as a "Relay" scheduled task and puts it on your tailnet. Re-run to update.
 #
-#   irm https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.ps1 | iex
+#   irm https://github.com/AhmadHanif12/relay/releases/latest/download/install.ps1 | iex
 #   powershell -ExecutionPolicy Bypass -File deploy\install.ps1      (from a checkout)
 #
-# Options (env vars): RELAY_DIR (default %USERPROFILE%\relay), RELAY_REPO, PORT, CLAUDE_BIN,
+# Options (env vars): RELAY_DIR (default %USERPROFILE%\relay), RELAY_REPO, RELAY_REF (tag/branch; default newest release), PORT, CLAUDE_BIN,
 #                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mapping).
-# Run from an elevated ("Run as administrator") PowerShell so Relay starts at boot, not just at logon.
+# Run it as your normal user. Only registering the start-at-boot task asks for administrator rights (one prompt).
 
 # Everything runs inside a script block so `irm | iex` doesn't leak variables or preferences into the
 # user's session, and errors print a message instead of closing their window.
@@ -158,18 +158,27 @@ try {
 
   # ---------------------------------------------------------------------------------------------
   Say "Step 4/7: Download and build Relay in $Dir"
-  if (Test-Path (Join-Path $Dir '.git')) {
-    Note 'Existing install found; updating.'
-    git -C $Dir pull --ff-only
-    if ($LASTEXITCODE) { Die "Could not update $Dir (local changes?). Fix or delete that folder and run this again." }
-  } elseif (Test-Path (Join-Path $Dir 'package.json')) {
-    Note 'Using existing checkout.'
+  $FromCheckout = ($PSScriptRoot -and ($Dir -eq (Split-Path -Parent $PSScriptRoot))) -or
+    ((Test-Path (Join-Path $Dir 'package.json')) -and -not (Test-Path (Join-Path $Dir '.git')))
+  if ($FromCheckout) {
+    Note 'Using the code in this checkout as it is.'
   } else {
-    if ((Test-Path $Dir) -and (Get-ChildItem $Dir -Force | Select-Object -First 1)) {
+    if (Test-Path (Join-Path $Dir '.git')) {
+      Note 'Existing install found; updating.'
+      git -C $Dir fetch --tags --force --quiet origin
+      if ($LASTEXITCODE) { Die 'Could not download updates from GitHub. Check your internet connection.' }
+    } elseif ((Test-Path $Dir) -and (Get-ChildItem $Dir -Force | Select-Object -First 1)) {
       Die "$Dir already exists and is not a Relay folder. Move it away or set RELAY_DIR to another folder."
+    } else {
+      git clone --quiet $Repo $Dir
+      if ($LASTEXITCODE) { Die "Could not download Relay from $Repo. Check your internet connection." }
     }
-    git clone $Repo $Dir
-    if ($LASTEXITCODE) { Die "Could not download Relay from $Repo. Check your internet connection." }
+    # Install a published release, not whatever is on the main branch right now.
+    $Ref = if ($env:RELAY_REF) { $env:RELAY_REF } else { git -C $Dir tag -l 'v*' --sort=-v:refname | Select-Object -First 1 }
+    if (-not $Ref) { $Ref = 'origin/main' }
+    git -C $Dir -c advice.detachedHead=false checkout --quiet $Ref
+    if ($LASTEXITCODE) { Die "Could not switch $Dir to $Ref (local changes?). Move that folder away and run this again." }
+    Note "Relay version: $Ref"
   }
   Set-Location $Dir
   Stop-Relay   # a running Relay locks node_modules files
@@ -221,11 +230,21 @@ goto loop
   $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$Run`""
   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
   $user = "$env:USERDOMAIN\$env:USERNAME"
-  # S4U = run as this user at boot whether or not they're logged in, no stored password. Needs admin;
-  # otherwise fall back to "at logon" (runs only while the user is logged in).
+  # S4U = run as this user at boot whether or not they're logged in, no stored password. Registering it needs admin,
+  # so only that one command is elevated (a single prompt); everything else runs as you. Declined -> "at logon".
+  $boot = "`$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c `"$Run`"'; " +
+    "`$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; " +
+    "`$p = New-ScheduledTaskPrincipal -UserId '$user' -LogonType S4U -RunLevel Limited; " +
+    "Register-ScheduledTask -TaskName Relay -Action `$a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings `$s -Principal `$p -Force | Out-Null"
   try {
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
-    Register-ScheduledTask -TaskName Relay -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $settings -Principal $principal -Force | Out-Null
+    if ($Elevated) { Invoke-Expression $boot }
+    else {
+      Note 'Windows will ask for administrator permission once, so Relay can start when the PC boots. Click Yes.'
+      $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ErrorActionPreference='Stop'; $boot"))
+      $proc = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-EncodedCommand', $enc
+      if ($proc.ExitCode) { throw 'not registered' }
+    }
+    if (-not (Get-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue)) { throw 'not registered' }
     Note 'Relay will start automatically when this PC boots.'
   } catch {
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited

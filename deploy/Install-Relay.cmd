@@ -1,9 +1,5 @@
 @echo off
-rem Double-click to install or update Relay. Asks for admin so Relay can start at boot;
-rem if you say No it still installs, but Relay then starts only when you log in.
-net session >nul 2>&1
-if errorlevel 1 (
-  powershell -NoProfile -Command "try { Start-Process -Verb RunAs -FilePath '%~f0' -ErrorAction Stop; exit 0 } catch { exit 1 }" && exit /b
-)
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://raw.githubusercontent.com/AhmadHanif12/relay/main/deploy/install.ps1 | iex"
+rem Double-click to install or update Relay. Runs as you; Windows asks for administrator permission
+rem only once, to let Relay start at boot. If you say No it still installs and starts when you log in.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/AhmadHanif12/relay/releases/latest/download/install.ps1 | iex"
 pause

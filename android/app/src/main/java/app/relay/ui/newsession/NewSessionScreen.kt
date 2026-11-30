@@ -143,6 +143,8 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (machineId: String, session
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
     val machines by Machines.list.collectAsState()
+    // No machines (e.g. last one removed): nothing to start a session on.
+    if (machines.isEmpty()) { LaunchedEffect(Unit) { onClose() }; return }
     var machineId by rememberSaveable { mutableStateOf(machines.first().id) }
     val machine = Machines[machineId]
     val api = machine.api

@@ -4,7 +4,7 @@ import fastifyStatic from '@fastify/static';
 import { execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events, slim } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
@@ -20,8 +20,16 @@ const validModel = async (m: string) => (await modelList()).some((x) => x.value 
 const validEffort = (e: unknown) => e === null || (typeof e === 'string' && EFFORTS.has(e));
 type InImage = { media_type: string; data: string };
 const MAX_IMAGES = 8;
+// The bytes must really be the declared image type (checked by magic number), not just claim to be.
+const MAGIC: Record<string, (b: Buffer) => boolean> = {
+  'image/png': (b) => b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])),
+  'image/jpeg': (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  'image/gif': (b) => b.subarray(0, 4).toString('latin1') === 'GIF8',
+  'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
+};
 const validImages = (l: unknown): l is InImage[] | undefined => l === undefined || (Array.isArray(l) && l.length <= MAX_IMAGES &&
-  l.every((i) => i && typeof i.data === 'string' && i.data.length < 14_000_000 && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES));
+  l.every((i) => i && typeof i.data === 'string' && i.data.length < 14_000_000 && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES &&
+    !!MAGIC[i.media_type]?.(Buffer.from(i.data.slice(0, 16), 'base64'))));
 const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 'string' && /^\d+$/.test(w) && Number(w) >= 100_000);
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
@@ -38,22 +46,61 @@ const OWNER = ownerLogin();
 const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
 await app.register(websocket);
 
-// The web app on one machine talks to the others directly. Only *.ts.net origins (this tailnet's
-// HTTPS names) get CORS; the owner header check below still guards every request.
+// This machine's tailnet name ("box.tailXXXX.ts.net") and the tailnet suffix shared by the owner's machines.
+const tailnetName: string | null = (() => { try { return JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' })).Self?.DNSName?.replace(/\.$/, '').toLowerCase() || null; } catch { return null; } })();
+const SUFFIX = tailnetName ? tailnetName.slice(tailnetName.indexOf('.')) : null; // ".tailXXXX.ts.net"
+const LOCAL = new Set(['localhost', '127.0.0.1', '[::1]']);
+const hostOnly = (h: string) => h.toLowerCase().replace(/:\d+$/, '');
+// Host must be this machine (via tailscale serve) or loopback: a DNS-rebound name never matches.
+const goodHost = (h: string | undefined) => !!h && (hostOnly(h) === tailnetName || LOCAL.has(hostOnly(h)));
+// Browser origins allowed to call us: the owner's own machines (the web app on one talks to the others), or local dev.
+function goodOrigin(o: string): boolean {
+  let u: URL;
+  try { u = new URL(o); } catch { return false; }
+  if (u.protocol === 'https:' && SUFFIX && u.hostname.endsWith(SUFFIX) && /^[a-z0-9-]+$/.test(u.hostname.slice(0, -SUFFIX.length))) return true;
+  return u.protocol === 'http:' && LOCAL.has(u.hostname);
+}
+let sockets = 0;
+const MAX_SOCKETS = 64;
+
+// Every request, WebSocket upgrades included: right host, right origin, right tailnet identity.
+// `tailscale serve` sets Tailscale-User-Login (and strips any client-sent copy); we listen on loopback or a private socket.
 app.addHook('onRequest', async (req, reply) => {
+  const deny = (why: string, extra: object = {}) => { req.log.warn({ ...extra, why }, 'rejected'); return reply.code(403).send({ error: 'forbidden' }); };
+  if (!goodHost(req.headers.host)) return deny('host', { host: req.headers.host });
   const origin = req.headers.origin;
-  if (origin && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(origin)) {
+  if (origin) {
+    if (!goodOrigin(origin)) return deny('origin', { origin });
     reply.header('access-control-allow-origin', origin).header('vary', 'origin')
       .header('access-control-allow-methods', 'GET,POST,PATCH,OPTIONS').header('access-control-allow-headers', 'content-type');
     if (req.method === 'OPTIONS') return reply.code(204).send();
   }
-  if (req.headers['tailscale-user-login'] !== OWNER) {
-    req.log.warn({ login: req.headers['tailscale-user-login'] ?? null }, 'rejected: not owner');
-    return reply.code(403).send({ error: 'forbidden' });
+  // No Origin on cross-site GETs (<img>, no-cors fetch), but browsers mark them: only plain page navigations may come from elsewhere.
+  const api = req.url.startsWith('/api') || req.url.startsWith('/ws');
+  if (req.headers['sec-fetch-site'] === 'cross-site' && (api || req.headers['sec-fetch-mode'] !== 'navigate')) return deny('cross-site', { url: req.url });
+  if (req.headers['tailscale-user-login'] !== OWNER) return deny('not owner', { login: req.headers['tailscale-user-login'] ?? null });
+  if (req.headers.upgrade?.toLowerCase() === 'websocket' && sockets >= MAX_SOCKETS) return reply.code(503).send({ error: 'too many connections' });
+});
+
+app.addHook('onSend', async (req, reply) => {
+  reply.header('x-content-type-options', 'nosniff').header('referrer-policy', 'no-referrer');
+  if (String(reply.getHeader('content-type') ?? '').startsWith('text/html')) {
+    const peers = SUFFIX ? ` https://*${SUFFIX}:*` : '';
+    reply.header('x-frame-options', 'DENY').header('content-security-policy', [
+      "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com", 'font-src https://fonts.gstatic.com',
+      `img-src 'self' data: blob:${peers}`, `connect-src 'self'${peers}${SUFFIX ? ` wss://*${SUFFIX}:*` : ''}`,
+      "manifest-src 'self'", "worker-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
+    ].join('; '));
   }
 });
 
-const tailnetName = (() => { try { return JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' })).Self?.DNSName?.replace(/\.$/, ''); } catch { return null; } })();
+// Server faults stay in the log; the client gets a generic message. 4xx (validation, bad JSON) keep theirs.
+app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
+  const code = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+  if (code >= 500) req.log.error({ err }, 'request failed');
+  return reply.code(code).send({ error: code >= 500 ? 'internal error' : err.message });
+});
+
 app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1 }));
 
 app.get('/api/fs', async (req, reply) => {
@@ -99,7 +146,7 @@ app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
   const a = (req.body ?? {}) as Answer;
   if (a.decision !== 'allow' && a.decision !== 'deny') return reply.code(400).send({ error: 'decision must be allow or deny' });
   if (a.mode !== undefined && !MODES.has(a.mode)) return reply.code(400).send({ error: 'bad mode' });
-  if (a.answers !== undefined && (typeof a.answers !== 'object' || Object.values(a.answers).some((v) => typeof v !== 'string')))
+  if (a.answers !== undefined && (typeof a.answers !== 'object' || a.answers === null || Array.isArray(a.answers) || Object.values(a.answers).some((v) => typeof v !== 'string')))
     return reply.code(400).send({ error: 'answers must map question to string' });
   return answerApproval(id, aid, a) ? { ok: true } : reply.code(410).send({ error: 'no longer waiting (answered, cancelled or server restarted)' });
 });
@@ -221,14 +268,16 @@ app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   for (const e of backlog.events) socket.send(JSON.stringify(e));
   socket.send(JSON.stringify({ type: 'relay_caught_up', before: backlog.before }));
   const ping = setInterval(() => socket.ping(), 25_000);
-  socket.on('close', () => { unsub(); clearInterval(ping); });
+  sockets++;
+  socket.on('close', () => { sockets--; unsub(); clearInterval(ping); });
 });
 
 // Machine-wide notification stream for the phone's background service (approvals, finished turns).
 app.get('/ws/notices', { websocket: true }, (socket) => {
   const unsub = subscribeNotices((n) => socket.send(JSON.stringify(n)));
   const ping = setInterval(() => socket.ping(), 25_000);
-  socket.on('close', () => { unsub(); clearInterval(ping); });
+  sockets++;
+  socket.on('close', () => { sockets--; unsub(); clearInterval(ping); });
 });
 
 // Sideload the Android app over the tailnet: https://<host>/relay.apk
@@ -246,5 +295,13 @@ if (existsSync(webDist)) {
     req.url.startsWith('/api') || req.url.startsWith('/ws') ? reply.code(404).send({ error: 'not found' }) : reply.sendFile('index.html'));
 }
 
-await app.listen({ host: '127.0.0.1', port: PORT });
+// RELAY_SOCKET: listen on a Unix socket only this user (and root's tailscaled) can open, so other local accounts can't
+// connect and fake the owner header. Otherwise loopback TCP (Windows, dev).
+const SOCKET = process.env.RELAY_SOCKET;
+if (SOCKET) {
+  rmSync(SOCKET, { force: true });
+  const mask = process.umask(0o177);
+  try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }
+  chmodSync(SOCKET, 0o600);
+} else await app.listen({ host: '127.0.0.1', port: PORT });
 app.log.info({ owner: OWNER }, 'relay up');

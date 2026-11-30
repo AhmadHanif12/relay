@@ -43,9 +43,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() { Notices.started--; super.onStop() }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openFrom(intent) }
     private fun openFrom(i: Intent?) {
-        val m = i?.getStringExtra(Notices.EXTRA_MACHINE) ?: return
-        Notices.open.value = m to (i.getStringExtra(Notices.EXTRA_SESSION) ?: return)
-        i.removeExtra(Notices.EXTRA_MACHINE)
+        // Exported activity: ignore extras that don't name a saved machine and a UUID session.
+        val m = runCatching { i?.getStringExtra(Notices.EXTRA_MACHINE) }.getOrNull() ?: return
+        i!!.removeExtra(Notices.EXTRA_MACHINE)
+        val s = runCatching { i.getStringExtra(Notices.EXTRA_SESSION) }.getOrNull()
+        if (Machines.find(m) == null || !Notices.isSessionId(s)) return
+        Notices.open.value = m to s!!
     }
 
     @OptIn(ExperimentalSharedTransitionApi::class)

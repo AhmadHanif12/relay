@@ -131,8 +131,8 @@ class ReducerTest {
     }
 
     @Test fun normalizesMachineUrls() {
-        val k = "https://alienware.tail26f3eb.ts.net"
-        assertEquals("https://box.tail26f3eb.ts.net", normalizeMachineUrl(" box ", k))
+        val k = "https://host.tail1234.ts.net"
+        assertEquals("https://box.tail1234.ts.net", normalizeMachineUrl(" box ", k))
         assertEquals("https://box.other.ts.net", normalizeMachineUrl("box.other.ts.net/", k))
         assertEquals("http://10.0.0.2:8787", normalizeMachineUrl("http://10.0.0.2:8787/api", k))
         assertEquals(null, normalizeMachineUrl("  ", k))
