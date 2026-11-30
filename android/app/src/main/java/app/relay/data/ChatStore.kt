@@ -195,6 +195,10 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                         streaming = if (e.type in RESETS_STREAM) "" else s.streaming,
                     )
                 }
+                when (e.type) {
+                    "prompt_suggestion" -> _state.update { it.copy(suggestion = e.data.obj.str("suggestion")?.trim()?.ifEmpty { null }) }
+                    "relay_prompt" -> _state.update { it.copy(suggestion = null) }
+                }
                 if (e.type == "relay_settings" && _state.value.caughtUp) _state.update { it.copy(settingsBump = it.settingsBump + 1) }
                 if (e.type == "system" && e.data.obj.str("subtype")?.startsWith("task_") == true && _state.value.caughtUp) { refreshTasks(); return }
                 if (e.type == "relay_approval" && _state.value.caughtUp) {

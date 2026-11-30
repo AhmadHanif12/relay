@@ -163,6 +163,7 @@ data class ChatState(
     val settingsBump: Int = 0,               // bumps on each live relay_settings (mode/model changed elsewhere)
     val tasks: List<BgTask> = emptyList(),   // background tasks, newest first; refetched on task_* events
     val hasOlder: Boolean = false,           // history before items[0] not loaded yet (see ChatStore.loadOlder)
+    val suggestion: String? = null,          // predicted next prompt after the last turn; cleared by the next prompt
     val head: Int = 0,                       // items prepended by loadOlder; index - head is a stable row key
 )
 

@@ -88,6 +88,9 @@ function start(sessionId: string): Runner {
       settingSources: ['user', 'project'],
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       includePartialMessages: true,
+      promptSuggestions: true, // one predicted next prompt after each turn; rides the turn's prompt cache
+      // Without this the CLI throttles suggestions after 8 turns with no keystrokes, which is every Relay turn.
+      env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true' },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },

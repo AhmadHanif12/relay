@@ -371,6 +371,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         Composer(
             api = api, sessionId = sessionId,
             running = state.running,
+            suggestion = state.suggestion,
             commands = commands,
             mode = session?.permissionMode,
             onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
@@ -785,7 +786,7 @@ private fun StatusPill(status: Int) {
 @Composable
 private fun Composer(
     api: RelayApi, sessionId: String,
-    running: Boolean, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
+    running: Boolean, suggestion: String?, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     model: String?, onModels: () -> Unit,
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
 ) {
@@ -841,6 +842,13 @@ private fun Composer(
             Text(err ?: "", Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp), style = Type.small.copy(color = Relay.Bad))
         }
         AttachmentStrip(att, Modifier.padding(start = 4.dp))
+        // Suggested next prompt: tap to put it in the box (editable), never sent on its own.
+        AnimatedVisibility(suggestion != null && text.isEmpty() && !running, enter = expandVertically(Motion.snappy()) + fadeIn(), exit = shrinkVertically(Motion.snappy()) + fadeOut()) {
+            Text(suggestion.orEmpty(), Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp).clip(RoundedCornerShape(14.dp))
+                .border(1.dp, Relay.Line, RoundedCornerShape(14.dp)).pressable { haptic(HapticFeedbackType.TextHandleMove); setText(suggestion.orEmpty()) }
+                .padding(horizontal = 12.dp, vertical = 8.dp).semantics { contentDescription = "Suggested prompt" },
+                style = Type.small.copy(fontSize = 13.5.sp, color = Relay.Body), maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
         AnimatedVisibility(
             picking,
             enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
