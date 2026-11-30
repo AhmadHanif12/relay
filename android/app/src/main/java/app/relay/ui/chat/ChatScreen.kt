@@ -62,6 +62,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.rememberLauncherForActivityResult
+import android.speech.RecognizerIntent
+import android.content.Intent
+import android.content.ActivityNotFoundException
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -905,11 +911,25 @@ private fun Composer(
     val empty = text.isBlank() && att.items.isEmpty()
     var sending by remember { mutableStateOf(false) } // posting images (text-only sends stay instant)
     val blocked = empty || att.busy || sending
+    val mic = empty && !sending
     LaunchedEffect(att.error) { att.error?.let { err = it; att.error = null } }
     val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.soft(), label = "border")
-    val sendScale by animateFloatAsState(if (blocked) 0.92f else 1f, Motion.bouncy(), label = "ss")
-    val sendAlpha by animateFloatAsState(if (blocked) 0.45f else 1f, Motion.soft(), label = "sa")
+    val sendScale by animateFloatAsState(if (blocked && !mic) 0.92f else 1f, Motion.bouncy(), label = "ss")
+    val sendAlpha by animateFloatAsState(if (blocked && !mic) 0.45f else 1f, Motion.soft(), label = "sa")
     val field = TextStyle(fontFamily = Inter, fontSize = 15.sp, lineHeight = 21.sp, color = Relay.Ink)
+
+    // Voice input: the phone's own speech recognizer (Google's dialog). The mic sits in the send slot while the box is empty.
+    val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { said ->
+            setText(said.replaceFirstChar { it.uppercase() }); focus.requestFocus()
+        }
+    }
+    fun listen() {
+        haptic(HapticFeedbackType.TextHandleMove)
+        try {
+            voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
+        } catch (e: ActivityNotFoundException) { err = "No speech recognizer on this phone" }
+    }
 
     fun send() {
         val t = text.trim()
@@ -1026,11 +1046,15 @@ private fun Composer(
                 ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Relay.Ivory)) }
             }
             Box(
-                Modifier.pressable(enabled = !blocked) { send() }
+                Modifier.pressable(enabled = mic || !blocked) { if (mic) listen() else send() }
                     .graphicsLayer { scaleX = sendScale; scaleY = sendScale; alpha = sendAlpha }
-                    .size(40.dp).clip(CircleShape).background(Relay.Rust).semantics { contentDescription = "Send" },
+                    .size(40.dp).clip(CircleShape).background(Relay.Rust).semantics { contentDescription = if (mic) "Voice input" else "Send" },
                 contentAlignment = Alignment.Center,
-            ) { Glyph(UP, 18.dp, Color.White) }
+            ) {
+                Crossfade(mic, animationSpec = Motion.soft(), label = "mic") { m ->
+                    if (m) app.relay.ui.Glyph(app.relay.ui.G.MIC, Color.White, 20.dp, stroke = 2f) else Glyph(UP, 18.dp, Color.White)
+                }
+            }
         }
         if (mode != null) ModeStrip(mode, model, onMode, onModes, onModels)
     }

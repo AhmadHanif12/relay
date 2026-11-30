@@ -441,6 +441,32 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
   );
 }
 
+// Browser speech-to-text (Chrome/Edge/Safari). Final phrases are appended as they come; tap again to stop.
+type Rec = { lang: string; continuous: boolean; interimResults: boolean; start(): void; stop(): void;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+  onend: (() => void) | null; onerror: ((e: { error: string }) => void) | null };
+const SR = (window as unknown as Record<string, (new () => Rec) | undefined>).SpeechRecognition
+  ?? (window as unknown as Record<string, (new () => Rec) | undefined>).webkitSpeechRecognition;
+function useDictation(onText: (s: string) => void) {
+  const [on, setOn] = useState(false);
+  const rec = useRef<Rec | null>(null);
+  const cb = useRef(onText); cb.current = onText;
+  const stop = () => rec.current?.stop();
+  useEffect(() => stop, []);
+  const toggle = () => {
+    if (rec.current) return stop();
+    const r = new SR!();
+    r.lang = navigator.language; r.continuous = true; r.interimResults = false;
+    r.onresult = (e) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) cb.current(e.results[i][0].transcript.trim());
+    };
+    r.onerror = (e) => { if (e.error !== 'no-speech' && e.error !== 'aborted') toast.error(e.error === 'not-allowed' ? 'Microphone access was blocked' : `Voice input failed: ${e.error}`); };
+    r.onend = () => { rec.current = null; setOn(false); };
+    rec.current = r; r.start(); setOn(true);
+  };
+  return { ok: !!SR, on, toggle, stop };
+}
+
 function Composer({ base, id, cwd, home, running, suggestion, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; children?: React.ReactNode }) {
   const api = relay(base);
   const [text, setText] = useState('');
@@ -458,11 +484,13 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
     at.place(pre + ins + text.slice(at.caret), at.caret + ins.length);
   };
   const att = useAttachments();
+  const voice = useDictation((said) => setText((t) => (t && !/\s$/.test(t) ? t + ' ' : t) + said));
   const [sending, setSending] = useState(false);
   const canSend = (!!text.trim() || att.items.length > 0) && !sending;
   const send = async () => {
     const t = text.trim();
     if (!canSend) return;
+    voice.stop();
     const wire = at.encode(t);
     const files = att.items;
     setSending(true); setErr('');
@@ -520,8 +548,13 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
             </motion.div>
           )}
         </AnimatePresence>
-        <Button size="round" aria-label="Send" disabled={!canSend} onClick={send}
-          animate={{ scale: canSend ? 1 : 0.92 }}><Icon.Up /></Button>
+        {voice.ok && (voice.on || (!canSend && !sending)) ? (
+          <Button size="round" aria-label={voice.on ? 'Stop dictating' : 'Voice input'} aria-pressed={voice.on} onClick={() => { buzz(10); voice.toggle(); }}
+            className={cn(voice.on && 'animate-pulse')}><Icon.Mic /></Button>
+        ) : (
+          <Button size="round" aria-label="Send" disabled={!canSend} onClick={send}
+            animate={{ scale: canSend ? 1 : 0.92 }}><Icon.Up /></Button>
+        )}
       </motion.div>
       {children}
     </div>
