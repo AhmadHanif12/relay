@@ -78,7 +78,8 @@ function Results({ machines, q, multi }: { machines: Machine[]; q: string; multi
   return (
     <main className="no-scrollbar flex flex-1 flex-col overflow-y-auto px-5 pb-10">
       {loading && !hits.length ? <List><Skeleton className="m-3.5 h-10" /><Skeleton className="m-3.5 h-10" /></List>
-        : !hits.length ? <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">No chats match "{q}".</p>
+        : !hits.length ? <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">
+          {rs.length && rs.every((r) => r.isError) ? `Couldn't search: ${(rs[0].error as Error)?.message ?? 'error'}` : `No chats match "${q}".`}</p>
         : <List>{hits.map(({ s, m }) => <Hit key={`${m.id}/${s.id}`} s={s} m={m} q={q} multi={multi} />)}</List>}
     </main>
   );

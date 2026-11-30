@@ -253,16 +253,19 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val q = query.trim()
-    // null while a search is out. Machines that fail are skipped; the filter chip narrows it like the list.
+    // null while a search is out. A machine that fails is skipped; if every one fails, the error shows instead.
+    var searchError by remember { mutableStateOf<String?>(null) }
     val results by produceState<List<Session>?>(null, q, filter, machines) {
-        value = null
+        value = null; searchError = null
         if (q.isEmpty()) return@produceState
         delay(250)
-        value = coroutineScope {
+        val each = coroutineScope {
             machines.filter { filter == null || it.id == filter }.map { m ->
-                async { runCatching { m.api.search(q).map { it.copy(machineId = m.id) } }.getOrDefault(emptyList()) }
-            }.awaitAll().flatten().sortedByDescending { it.updatedAt }
+                async { runCatching { m.api.search(q).map { it.copy(machineId = m.id) } } }
+            }.awaitAll()
         }
+        if (each.isNotEmpty() && each.all { it.isFailure }) searchError = each.first().exceptionOrNull()?.message ?: "Search failed"
+        value = each.flatMap { it.getOrDefault(emptyList()) }.sortedByDescending { it.updatedAt }
     }
     BackHandler(searching) { searching = false; query = "" }
 
@@ -294,7 +297,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
 
             if (multi) FilterChips(machines, filter) { vm.filter = it }
 
-            if (searching && q.isNotEmpty()) SearchResults(results, q, multi, vm, Modifier.weight(1f), navBottom, onOpen)
+            if (searching && q.isNotEmpty()) SearchResults(results, searchError, q, multi, vm, Modifier.weight(1f), navBottom, onOpen)
             else PullToRefreshBox(
                 isRefreshing = vm.refreshing,
                 onRefresh = vm::refresh,
@@ -685,12 +688,12 @@ private fun Modifier.glow(color: Color, radius: Dp = 16.dp, dy: Dp = 3.dp) = dra
 
 /** Search results: title, where it lives, and the matching line. */
 @Composable
-private fun SearchResults(results: List<Session>?, q: String, multi: Boolean, vm: SessionsViewModel, modifier: Modifier, navBottom: Dp, onOpen: (Session) -> Unit) {
+private fun SearchResults(results: List<Session>?, error: String?, q: String, multi: Boolean, vm: SessionsViewModel, modifier: Modifier, navBottom: Dp, onOpen: (Session) -> Unit) {
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 24.dp + navBottom)) {
         when {
             results == null -> item("sk") { SkeletonCard(3, Modifier) }
             results.isEmpty() -> item("none") {
-                Text("No chats match \"$q\".", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.fillMaxWidth().card().padding(16.dp))
+                Text(if (error != null) "Couldn't search: $error" else "No chats match \"$q\".", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.fillMaxWidth().card().padding(16.dp))
             }
             else -> itemsIndexed(results, key = { _, s -> s.key }) { i, s ->
                 val home = vm.byMachine[s.machineId]?.home
