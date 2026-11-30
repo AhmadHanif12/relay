@@ -71,6 +71,10 @@ const q = {
   remove: db.prepare(`DELETE FROM sessions WHERE id = ?`),
   imageEvents: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type IN ('relay_prompt', 'user') AND (json LIKE '%"images"%' OR json LIKE '%"image"%')`),
   usedElsewhere: db.prepare(`SELECT 1 FROM events WHERE session_id <> ? AND instr(json, ?) > 0 LIMIT 1`),
+  // Candidate rows only: instr on raw JSON also hits tool inputs and keys, so search() re-checks the extracted text.
+  searchHits: db.prepare(`SELECT e.session_id AS id, e.type, e.json FROM events e WHERE e.type IN ('relay_prompt', 'assistant')
+    AND json_extract(e.json, '$.parent_tool_use_id') IS NULL AND instr(lower(e.json), ?) > 0 ORDER BY e.seq DESC`),
+  searchTitles: db.prepare(`SELECT * FROM sessions WHERE instr(lower(title), ?) > 0 ORDER BY updated_at DESC LIMIT 50`),
   shownBefore: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq < ? AND ${SHOWN} ORDER BY seq DESC LIMIT ?`),
 };
 
@@ -91,6 +95,43 @@ export const sessions = {
 };
 
 type Row = { seq: number; type: string; json: string };
+
+/** What a person reads in a prompt or assistant event (no tool calls, no thinking). */
+export function eventText(type: string, d: any): string {
+  if (type === 'relay_prompt') return typeof d?.text === 'string' ? d.text : '';
+  const c = d?.message?.content;
+  return Array.isArray(c) ? c.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '';
+}
+
+const snippet = (text: string, at: number, n: number) => {
+  const from = Math.max(0, at - 40);
+  // Markdown marks read as noise in a one-line preview; `_` stays (snake_case names).
+  return (from > 0 ? '…' : '') + text.slice(from, at + n + 80).replace(/\*\*|`|^#+ |\|/gm, '').replace(/\s+/g, ' ').trim();
+};
+
+export type Hit = Session & { snippet: string | null };
+
+/** Sessions whose title or chat text contains `query` (case-insensitive), newest first, each with one snippet.
+ * ponytail: full scan of prompt/assistant rows (~50 MB is tens of ms); add FTS5 if it gets slow. */
+export function search(query: string, limit = 50): Hit[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const out = new Map<string, Hit>();
+  for (const s of q.searchTitles.all(needle) as Session[]) out.set(s.id, { ...s, snippet: null });
+  const snippets = new Map<string, string>();
+  for (const r of q.searchHits.iterate(needle) as Iterable<{ id: string; type: string; json: string }>) {
+    if (snippets.has(r.id)) continue;
+    const text = eventText(r.type, JSON.parse(r.json));
+    const at = text.toLowerCase().indexOf(needle);
+    if (at >= 0) snippets.set(r.id, snippet(text, at, needle.length));
+  }
+  for (const [id, sn] of snippets) {
+    const hit = out.get(id);
+    if (hit) hit.snippet = sn;
+    else { const s = q.get.get(id) as Session | undefined; if (s) out.set(id, { ...s, snippet: sn }); }
+  }
+  return [...out.values()].sort((a, b) => b.updated_at - a.updated_at).slice(0, limit);
+}
 const row = (r: Row): Event => ({ seq: r.seq, type: r.type, data: JSON.parse(r.json) });
 
 // Uploads route wants a uuid shape.

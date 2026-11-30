@@ -1,5 +1,12 @@
 package app.relay.ui
 
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
@@ -246,6 +253,39 @@ fun OptionSheet(title: String, options: List<Option>, value: String, onDismiss: 
     }
 }
 
+/** Search field row: focused on open, [trailing] slots in before the close button. */
+@Composable
+fun SearchBar(query: String, onQuery: (String) -> Unit, placeholder: String, onClose: () -> Unit, modifier: Modifier = Modifier, onSearch: () -> Unit = {}, trailing: @Composable RowScope.() -> Unit = {}) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.weight(1f).height(44.dp).clip(CircleShape).background(Relay.Surface).border(1.dp, Relay.Line, CircleShape).padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Glyph(G.SEARCH, Relay.Muted, 18.dp)
+            Spacer(Modifier.width(8.dp))
+            BasicTextField(query, onQuery, Modifier.weight(1f).focusRequester(focus), singleLine = true,
+                textStyle = Type.body.copy(fontSize = 15.sp), cursorBrush = SolidColor(Relay.Clay),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+                decorationBox = { inner -> Box { if (query.isEmpty()) Text(placeholder, style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f)), maxLines = 1); inner() } })
+            trailing()
+        }
+        Box(Modifier.size(44.dp).clip(CircleShape).pressable(onClick = onClose).semantics { contentDescription = "Close search" }, contentAlignment = Alignment.Center) {
+            Glyph(G.X, Relay.Ink, 20.dp)
+        }
+    }
+}
+
+/** [text] with every case-insensitive occurrence of [q] in semibold on a soft highlight. */
+fun highlight(text: String, q: String): androidx.compose.ui.text.AnnotatedString = androidx.compose.ui.text.buildAnnotatedString {
+    append(text)
+    if (q.isBlank()) return@buildAnnotatedString
+    var i = text.indexOf(q, ignoreCase = true)
+    while (i >= 0) {
+        addStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold, color = Relay.Ink, background = Relay.RustTint), i, i + q.length)
+        i = text.indexOf(q, i + q.length, ignoreCase = true)
+    }
+}
+
 // ---- Stroke icons on a 24-unit grid (no material-icons dependency) ----
 
 object G {
@@ -258,6 +298,9 @@ object G {
     const val SERVER = "M4 5.5C4 4.67 4.67 4 5.5 4H18.5C19.33 4 20 4.67 20 5.5V9.5C20 10.33 19.33 11 18.5 11H5.5C4.67 11 4 10.33 4 9.5ZM4 14.5C4 13.67 4.67 13 5.5 13H18.5C19.33 13 20 13.67 20 14.5V18.5C20 19.33 19.33 20 18.5 20H5.5C4.67 20 4 19.33 4 18.5ZM7.5 7.5H8M7.5 16.5H8"
     const val CHECK = "M5 12.5L10 17L19 7"
     const val IMAGE = "M4 6.5C4 5.67 4.67 5 5.5 5H18.5C19.33 5 20 5.67 20 6.5V17.5C20 18.33 19.33 19 18.5 19H5.5C4.67 19 4 18.33 4 17.5ZM4 16L9 11L15 17M13.5 15.5L16 13L20 17M16.5 9.5A1.5 1.5 0 1 1 13.5 9.5A1.5 1.5 0 1 1 16.5 9.5"
+    const val SEARCH = "M11 18A7 7 0 1 1 11 4A7 7 0 1 1 11 18ZM16 16L20 20"
+    const val CARET_UP = "M6 15L12 9L18 15"
+    const val CARET_DOWN = "M6 9L12 15L18 9"
     const val COPY = "M9 9H18.5C19.33 9 20 9.67 20 10.5V18.5C20 19.33 19.33 20 18.5 20H10.5C9.67 20 9 19.33 9 18.5ZM15 9V5.5C15 4.67 14.33 4 13.5 4H5.5C4.67 4 4 4.67 4 5.5V13.5C4 14.33 4.67 15 5.5 15H9"
 }
 

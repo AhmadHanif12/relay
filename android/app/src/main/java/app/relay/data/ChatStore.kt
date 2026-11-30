@@ -230,6 +230,27 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         }
     }
 
+    /** Pull in every older page (find-in-chat searches the whole chat), then redraw once. False if a page failed.
+     * ponytail: whole history in memory; fine for chats of a few thousand rows, page the search server-side past that. */
+    suspend fun loadAll(): Boolean {
+        while (loadingOlder) delay(50)
+        if (older <= 0) return true
+        loadingOlder = true
+        try {
+            while (older > 0) {
+                val p = runCatching { api.events(sessionId, older, 500) }.getOrNull() ?: return false
+                val first = events.firstOrNull()?.seq ?: Long.MAX_VALUE
+                events.addAll(0, p.events.filter { (it.seq ?: first) < first })
+                older = p.before
+            }
+            return true
+        } finally {
+            recompute(prepended = true)
+            _state.update { it.copy(hasOlder = older > 0) }
+            loadingOlder = false
+        }
+    }
+
     // Full re-reduce per live event; history is paged (PAGE events at a time), so this stays small.
     // ponytail: [prepended] assumes new rows land in front; a card that moves up (child first seen in the older
     // page) shifts keys by one. Give ChatItem stable ids if that ever shows.

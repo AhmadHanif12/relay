@@ -7,7 +7,7 @@ import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { sessions, events, slim } from './db.js';
+import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -185,6 +185,10 @@ app.get('/api/sessions/:id/context', async (req, reply) => {
   return (await contextUsage(id)) ?? reply.code(409).send({ error: 'session not running; send a message first' });
 });
 
+app.get('/api/search', async (req) => {
+  const text = String((req.query as { q?: unknown }).q ?? '').slice(0, 200);
+  return search(text).map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length }));
+});
 app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length })));
 
 app.get('/api/sessions/:id', async (req, reply) => {

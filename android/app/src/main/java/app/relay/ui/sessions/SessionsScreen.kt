@@ -1,5 +1,11 @@
 package app.relay.ui.sessions
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.nativeCanvas
+import app.relay.ui.SearchBar
+import app.relay.ui.highlight
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.LinearEasing
@@ -244,6 +250,22 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val isOpen: (Session) -> Boolean = { it.key in vm.expanded }
 
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val q = query.trim()
+    // null while a search is out. Machines that fail are skipped; the filter chip narrows it like the list.
+    val results by produceState<List<Session>?>(null, q, filter, machines) {
+        value = null
+        if (q.isEmpty()) return@produceState
+        delay(250)
+        value = coroutineScope {
+            machines.filter { filter == null || it.id == filter }.map { m ->
+                async { runCatching { m.api.search(q).map { it.copy(machineId = m.id) } }.getOrDefault(emptyList()) }
+            }.awaitAll().flatten().sortedByDescending { it.updatedAt }
+        }
+    }
+    BackHandler(searching) { searching = false; query = "" }
+
     val pull = rememberPullToRefreshState()
     val spin = remember { Animatable(0f) }
     LaunchedEffect(vm.refreshing) {
@@ -252,7 +274,9 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
 
     Box(Modifier.fillMaxSize().background(Relay.Ivory)) {
         Column(Modifier.fillMaxSize()) {
-            Row(
+            if (searching) SearchBar(query, { query = it }, "Search chats", onClose = { searching = false; query = "" },
+                Modifier.statusBarsPadding().padding(start = 16.dp, end = 8.dp, top = 20.dp, bottom = 12.dp))
+            else Row(
                 Modifier.statusBarsPadding().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -262,13 +286,16 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                     rotationZ = -90f * (1f - v); scaleX = 0.6f + 0.4f * v; scaleY = scaleX
                 })
                 Text("Relay", style = Type.screenTitle, color = Relay.Ink, modifier = Modifier.weight(1f))
+                if (machines.isNotEmpty()) Box(Modifier.size(44.dp).clip(CircleShape).pressable { searching = true }.semantics { contentDescription = "Search" },
+                    contentAlignment = Alignment.Center) { Glyph(G.SEARCH, Relay.Ink, 22.dp) }
                 Box(Modifier.size(44.dp).clip(CircleShape).pressable(onClick = onMachines).semantics { contentDescription = "Machines" },
                     contentAlignment = Alignment.Center) { Glyph(G.SERVER, Relay.Ink, 22.dp) }
             }
 
             if (multi) FilterChips(machines, filter) { vm.filter = it }
 
-            PullToRefreshBox(
+            if (searching && q.isNotEmpty()) SearchResults(results, q, multi, vm, Modifier.weight(1f), navBottom, onOpen)
+            else PullToRefreshBox(
                 isRefreshing = vm.refreshing,
                 onRefresh = vm::refresh,
                 state = pull,
@@ -388,7 +415,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
         }
 
         // New session pill
-        Row(
+        if (!searching) Row(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
                 .padding(end = 20.dp, bottom = 16.dp)
@@ -397,7 +424,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                     translationY = (1f - v) * 100.dp.toPx(); alpha = v.coerceIn(0f, 1f)
                 }
                 .pressable(onClick = if (machines.isEmpty()) onMachines else ({ onNew(null, null) }))
-                .shadow(14.dp, CircleShape, ambientColor = Relay.Rust, spotColor = Relay.Rust)
+                .glow(Relay.Rust)
                 .background(Relay.Rust, CircleShape)
                 .height(52.dp)
                 .padding(start = 16.dp, end = 20.dp),
@@ -641,6 +668,42 @@ private fun SessionRow(
                 Text(modelLabel(s.model), fontFamily = Inter, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Relay.Body,
                     modifier = Modifier.clip(CircleShape).background(Relay.Paper).padding(horizontal = 8.dp, vertical = 2.dp))
                 Text(ago(s.updatedAt), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
+            }
+        }
+    }
+}
+
+/** Soft glow centred under a pill. Elevation shadows light from above, so a coloured one pools low and off to the side. */
+private fun Modifier.glow(color: Color, radius: Dp = 16.dp, dy: Dp = 3.dp) = drawBehind {
+    val paint = android.graphics.Paint().apply {
+        this.color = color.copy(alpha = 0.4f).toArgb()
+        maskFilter = android.graphics.BlurMaskFilter(radius.toPx(), android.graphics.BlurMaskFilter.Blur.NORMAL)
+    }
+    val r = size.height / 2
+    drawContext.canvas.nativeCanvas.drawRoundRect(0f, dy.toPx(), size.width, size.height + dy.toPx(), r, r, paint)
+}
+
+/** Search results: title, where it lives, and the matching line. */
+@Composable
+private fun SearchResults(results: List<Session>?, q: String, multi: Boolean, vm: SessionsViewModel, modifier: Modifier, navBottom: Dp, onOpen: (Session) -> Unit) {
+    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 24.dp + navBottom)) {
+        when {
+            results == null -> item("sk") { SkeletonCard(3, Modifier) }
+            results.isEmpty() -> item("none") {
+                Text("No chats match \"$q\".", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.fillMaxWidth().card().padding(16.dp))
+            }
+            else -> itemsIndexed(results, key = { _, s -> s.key }) { i, s ->
+                val home = vm.byMachine[s.machineId]?.home
+                Column(Modifier.animateItem().fillMaxWidth().cardSlice(i == 0, i == results.lastIndex).pressable { onOpen(s) }
+                    .padding(horizontal = 16.dp, vertical = 13.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(highlight(s.label, q), Modifier.weight(1f), style = Type.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(ago(s.updatedAt), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
+                    }
+                    val where = listOfNotNull(tilde(s.cwd, home), if (multi) Machines.find(s.machineId)?.name else null).joinToString(" · ")
+                    Text(where, style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    s.snippet?.let { Text(highlight(it, q), style = Type.small.copy(fontSize = 13.sp, color = Relay.Body), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                }
             }
         }
     }

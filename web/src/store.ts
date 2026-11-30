@@ -101,6 +101,29 @@ export async function loadOlder() {
   } catch { /* stays loadable; the next scroll to the top retries */ } finally { loadingOlder = false; }
 }
 
+/** Every older page, for find-in-chat. False if a page failed or the chat changed meanwhile.
+ * ponytail: whole history in memory; fine for a few thousand rows, search server-side past that. */
+export async function loadAll(): Promise<boolean> {
+  while (loadingOlder) await new Promise((r) => setTimeout(r, 50));
+  const { sessionId } = useChat.getState();
+  if (!sessionId) return false;
+  loadingOlder = true;
+  try {
+    for (;;) {
+      const { older, sessionId: now } = useChat.getState();
+      if (now !== sessionId) return false;
+      if (!older) return true;
+      const p = await relay(apiBase).events(sessionId.slice(sessionId.lastIndexOf('|') + 1), older, 500);
+      useChat.setState((s) => {
+        if (s.sessionId !== sessionId) return s;
+        const first = s.events[0]?.seq ?? Infinity;
+        const add = p.events.filter((e) => e.seq < first);
+        return { events: [...add, ...s.events], older: p.before, head: s.head + add.length };
+      });
+    }
+  } catch { return false; } finally { loadingOlder = false; }
+}
+
 let nextPending = 1;
 export const addPending = (text: string, images?: string[]) => {
   const id = nextPending++;

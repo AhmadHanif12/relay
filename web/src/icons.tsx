@@ -22,3 +22,6 @@ export const Server = () => <I d="M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01" si
 export const Copy = () => <I d="M9 9h10v10H9zM5 15V5h10" size={17} />;
 export const Image = () => <I d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 18M15.5 9.5h.01" size={20} />;
 export const Pencil = () => <I d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4" size={18} />;
+export const Search = () => <I d="M11 18a7 7 0 110-14 7 7 0 010 14zM16 16l4 4" size={20} />;
+export const CaretUp = () => <I d="M6 15l6-6 6 6" size={18} w={2} />;
+export const CaretDown = () => <I d="M6 9l6 6 6-6" size={18} w={2} />;

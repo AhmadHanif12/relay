@@ -84,3 +84,6 @@ button { cursor: pointer; }
 @keyframes pulse-soft { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 .pulse-soft { animation: pulse-soft 1.3s infinite; }
 .section-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--color-muted); }
+
+/* Find in chat: the matched words in the current row. */
+::highlight(find) { background-color: color-mix(in srgb, var(--color-clay) 38%, transparent); color: var(--color-ink); }

@@ -1,5 +1,7 @@
 package app.relay.ui.chat
 
+import app.relay.ui.SearchBar
+import app.relay.data.findText
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
@@ -172,7 +174,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val scope = rememberCoroutineScope()
     fun btw(q: String) { scope.launch { askBtw(api, sessionId, btwTurns, q) } }
     val list = rememberLazyListState()
-    val thresh = with(LocalDensity.current) { 120.dp.toPx() }
+    val density = LocalDensity.current
+    val thresh = with(density) { 120.dp.toPx() }
 
     var everCaught by remember { mutableStateOf(false) }
     var baseline by remember { mutableIntStateOf(Int.MAX_VALUE) } // items at index >= baseline arrived live
@@ -268,6 +271,24 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         if ((e as? RelayException)?.code == 410) { flash("No longer waiting"); store.refreshWaiting() } else flash(e.message ?: "Couldn't answer")
         false
     }
+    // Find in chat: loads the whole history once, then steps through rows whose text contains the query.
+    var finding by remember { mutableStateOf(false) }
+    var findQ by remember { mutableStateOf("") }
+    var findAt by remember { mutableIntStateOf(0) }   // index into `found`
+    var findReady by remember { mutableStateOf(false) }
+    // After catch-up: before it the older-page cursor isn't known, so loadAll would think there's nothing to fetch.
+    LaunchedEffect(finding, state.caughtUp) { if (finding && !findReady && state.caughtUp) { if (!store.loadAll()) flash("Couldn't load the whole chat"); findReady = true } }
+    val fq = findQ.trim()
+    val found = remember(state.items, fq) { if (fq.isEmpty()) emptyList() else state.items.indices.filter { state.items[it].findText()?.contains(fq, ignoreCase = true) == true } }
+    val foundRow = if (finding) found.getOrNull(findAt) else null
+    LaunchedEffect(fq, findReady) { findAt = found.lastIndex.coerceAtLeast(0) } // start at the newest match
+    LaunchedEffect(foundRow) {
+        foundRow ?: return@LaunchedEffect
+        pinned = false; auto.value = true
+        try { list.animateScrollToItem(foundRow, -with(density) { 80.dp.roundToPx() }) } finally { auto.value = false }
+    }
+    BackHandler(finding) { finding = false; findQ = "" }
+
     val waitingAt = state.items.indexOfFirst { it is ChatItem.Approval && it.result == null && !it.expired(state.waiting) }
     // Buzz for approvals that arrive live (not on replay).
     val seenApprovals = remember { HashSet<String>() }
@@ -282,7 +303,20 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
-        Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, state.tasks, { openTask(null) }, { btwOpen = true }, onBack) { if (session != null) settingsOpen = true }
+        if (finding) Box(Modifier.fillMaxWidth().background(Relay.Ivory)
+            .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
+            .statusBarsPadding().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 8.dp)) {
+            SearchBar(findQ, { findQ = it }, "Find in chat", onClose = { finding = false; findQ = "" },
+                onSearch = { if (found.isNotEmpty()) findAt = (findAt - 1).mod(found.size) }) {
+                if (fq.isNotEmpty()) Text(if (!findReady) "…" else if (found.isEmpty()) "0" else "${findAt + 1}/${found.size}",
+                    Modifier.padding(horizontal = 6.dp), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
+                Box(Modifier.size(34.dp).clip(CircleShape).pressable(enabled = found.isNotEmpty()) { findAt = (findAt - 1).mod(found.size) }
+                    .semantics { contentDescription = "Older match" }, contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.CARET_UP, if (found.isEmpty()) Relay.Line else Relay.Ink, 18.dp) }
+                Box(Modifier.size(34.dp).clip(CircleShape).pressable(enabled = found.isNotEmpty()) { findAt = (findAt + 1).mod(found.size) }
+                    .semantics { contentDescription = "Newer match" }, contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.CARET_DOWN, if (found.isEmpty()) Relay.Line else Relay.Ink, 18.dp) }
+            }
+        }
+        else Header("$machineId/$sessionId", session, parent?.let { p -> { onParent(p.id) } }, parent?.label ?: parentId?.let { "parent session" }, session?.let { s -> models.find { it.value == s.model }?.displayName }, home, state.connected, state.connects, state.tasks, { openTask(null) }, { btwOpen = true }, { finding = true }, onBack) { if (session != null) settingsOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val listAlpha by animateFloatAsState(if (everCaught) 1f else 0f, Motion.soft(), label = "list")
             LazyColumn(
@@ -294,7 +328,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 // Keys stay put when older history is prepended (head grows), so the list holds its position.
                 itemsIndexed(state.items, key = { i, _ -> i - state.head }, contentType = { _, it -> it::class }) { i, it ->
                     val fresh = remember { i - state.head >= baseline && animated.add(i - state.head) }
-                    ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null))
+                    val hit by animateColorAsState(if (i == foundRow) Relay.RustTint else Color.Transparent, Motion.soft(), label = "hit")
+                    androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
+                        ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) },
+                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)))
+                    }
                 }
                 items(state.pending, key = { "p${it.id}" }) {
                     UserBubble(api, it.text, it.images.map { i -> i.key }, onOpen, { viewing = it }, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
@@ -349,7 +387,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             }
 
             androidx.compose.animation.AnimatedVisibility(
-                everCaught && !pinned && waitingAt < 0, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                everCaught && !pinned && waitingAt < 0 && !finding, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
                 enter = slideInVertically(Motion.bouncy()) { it } + scaleIn(Motion.bouncy(), 0.9f) + fadeIn(Motion.snappy()),
                 exit = slideOutVertically(Motion.snappy()) { it } + scaleOut(Motion.snappy(), 0.9f) + fadeOut(Motion.snappy()),
             ) {
@@ -515,7 +553,7 @@ private fun UsageRow(w: UsageWindow) {
 // ---------------------------------------------------------------- header
 
 @Composable
-private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, tasks: List<BgTask>, onTasks: () -> Unit, onBtw: () -> Unit, onBack: () -> Unit, onSettings: () -> Unit) {
+private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?, parentTitle: String?, modelName: String?, home: String?, connected: Boolean, connects: Int, tasks: List<BgTask>, onTasks: () -> Unit, onBtw: () -> Unit, onFind: () -> Unit, onBack: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -550,7 +588,9 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
         AnimatedVisibility(tasks.isNotEmpty(), enter = scaleIn(Motion.bouncy(), 0.6f) + fadeIn(Motion.snappy()), exit = scaleOut(Motion.snappy(), 0.6f) + fadeOut(Motion.snappy())) {
             Box(Modifier.padding(start = 8.dp)) { BackgroundChip(tasks, onTasks) }
         }
-        Text("btw", Modifier.padding(start = 8.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
+        Box(Modifier.padding(start = 4.dp).size(36.dp).clip(CircleShape).pressable(onClick = onFind).semantics { contentDescription = "Find in chat" },
+            contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.SEARCH, Relay.Ink, 19.dp) }
+        Text("btw", Modifier.padding(start = 4.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
             .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
             fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
     }
@@ -663,7 +703,8 @@ private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, b
 @Composable
 private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier) {
     val open by rememberUpdatedState(onOpen)
-    val shown = remember(text) { mentionText(text) { open(it) } }
+    val mark = app.relay.ui.chat.LocalFindMark.current
+    val shown = remember(text, mark) { mentionText(text) { open(it) }.marked(mark) }
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Column(Modifier.fillMaxWidth(0.82f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (images.isNotEmpty()) BubbleImages(api, images, onImage)

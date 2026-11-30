@@ -13,7 +13,8 @@ import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { useMachine, type Machine } from '@/machines';
 import { useAttachments, AttachButton, Thumbs, ImageGrid, uploadUrl } from '@/components/images';
-import { useChat, openSession, closeSession, addPending, arrived, loadOlder, type RelayEvent } from '@/store';
+import { useChat, openSession, closeSession, addPending, arrived, loadOlder, loadAll, type RelayEvent } from '@/store';
+import { SearchBar } from '@/components/search';
 import { Button } from '@/components/ui/button';
 import { cn, tilde } from '@/lib/utils';
 import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
@@ -89,6 +90,11 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const asked = new Set([...approvals.values()].filter((a) => /^(AskUserQuestion|ExitPlanMode)$/.test(a.tool)).map((a) => a.toolUseId));
   return items.filter((it) => it.k !== 'tool' || !asked.has(it.id));
 }
+
+/** What find-in-chat matches: the words a person reads in the row. */
+const findText = (it: Item): string | undefined =>
+  it.k === 'user' || it.k === 'text' || it.k === 'note' ? it.text : it.k === 'report' ? `${it.title}\n${it.text}`
+    : it.k === 'child' ? `${it.title}\n${it.summary ?? ''}` : it.k === 'tool' ? `${it.name} ${typeof it.input === 'object' ? Object.values(it.input ?? {}).filter((x) => typeof x === 'string').join(' ') : ''}` : undefined;
 
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
 const seen = new Set<string>();
@@ -179,6 +185,42 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   }, [caughtUp, mine]);
 
 
+  // Find in chat: loads the whole history once, then steps through rows whose text contains the query.
+  const [finding, setFinding] = useState(false);
+  const [findQ, setFindQ] = useState('');
+  const [findAt, setFindAt] = useState(0);
+  const [findReady, setFindReady] = useState(false);
+  // After catch-up: before it `older` isn't known yet, so loadAll would think there's nothing to fetch.
+  useEffect(() => { if (finding && !findReady && caughtUp && mine) loadAll().then((ok) => { if (!ok) toast.error("Couldn't load the whole chat"); setFindReady(true); }); }, [finding, caughtUp, mine]);
+  const fq = findQ.trim().toLowerCase();
+  const found = useMemo(() => (fq ? items.flatMap((it, i) => (findText(it)?.toLowerCase().includes(fq) ? [i] : [])) : []), [items, fq]);
+  useEffect(() => setFindAt(Math.max(0, found.length - 1)), [fq, findReady]); // newest match first
+  const foundRow = finding ? found[findAt] : undefined;
+  useEffect(() => { if (foundRow !== undefined) { pinnedRef.current = false; setPinned(false); v.scrollToIndex(foundRow, { align: 'center' }); } }, [foundRow]);
+  // Mark the words themselves in the current row (CSS Custom Highlight API; older browsers keep just the row tint).
+  useEffect(() => {
+    const hl = (globalThis as any).CSS?.highlights;
+    if (!hl) return;
+    hl.delete('find');
+    if (foundRow === undefined || !fq) return;
+    const t = setTimeout(() => {
+      const el = scroller.current?.querySelector(`[data-index="${foundRow}"]`);
+      if (!el) return;
+      const ranges: Range[] = [];
+      const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        const low = n.textContent!.toLowerCase();
+        for (let i = low.indexOf(fq); i >= 0; i = low.indexOf(fq, i + fq.length)) {
+          const r = new Range(); r.setStart(n, i); r.setEnd(n, i + fq.length); ranges.push(r);
+        }
+      }
+      hl.set('find', new (globalThis as any).Highlight(...ranges));
+    }, 350); // after the scroll renders the row
+    return () => { clearTimeout(t); hl.delete('find'); };
+  }, [foundRow, fq, items]);
+  const step = (d: number) => found.length && setFindAt((findAt + d + found.length) % found.length);
+  const closeFind = () => { setFinding(false); setFindQ(''); };
+
   const onScroll = () => {
     const el = scroller.current!;
     if (nearTop()) loadOlder();
@@ -190,6 +232,13 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   return (
     <div className="relative flex h-full flex-col">
       <header className="z-10 flex items-center gap-1 border-b border-sand bg-ivory px-2 pt-3 pb-2" style={{ paddingTop: 'max(12px, env(safe-area-inset-top))' }}>
+        {finding ? (
+          <SearchBar value={findQ} onChange={setFindQ} placeholder="Find in chat" onClose={closeFind} onEnter={(shift) => step(shift ? 1 : -1)}>
+            {fq && <span className="px-1.5 text-xs text-muted tabular-nums">{!findReady ? '…' : found.length ? `${findAt + 1}/${found.length}` : '0'}</span>}
+            <button onClick={() => step(-1)} disabled={!found.length} aria-label="Older match" className="flex size-8 items-center justify-center rounded-full text-ink disabled:text-line"><Icon.CaretUp /></button>
+            <button onClick={() => step(1)} disabled={!found.length} aria-label="Newer match" className="flex size-8 items-center justify-center rounded-full text-ink disabled:text-line"><Icon.CaretDown /></button>
+          </SearchBar>
+        ) : <>
         <motion.a href="#/" aria-label="Back to sessions" {...press} className="flex size-11 shrink-0 items-center justify-center text-ink"><Icon.Back /></motion.a>
         <div className="flex min-w-0 flex-1 flex-col">
         <AnimatePresence initial={false}>
@@ -211,6 +260,8 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         </motion.button>
         </div>
         <AnimatePresence>{tasks.length > 0 && <TasksChip key="tasks" tasks={tasks} onClick={() => { setTaskId(null); setTasksOpen(true); }} />}</AnimatePresence>
+        <motion.button {...press} onClick={() => setFinding(true)} aria-label="Find in chat" className="flex size-10 shrink-0 items-center justify-center text-ink"><Icon.Search /></motion.button>
+        </>}
       </header>
 
       <div ref={scroller} onScroll={onScroll} className="no-scrollbar flex-1 overflow-y-auto overscroll-y-contain px-4 pt-4 pb-6">
@@ -221,7 +272,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             const fresh = caughtUp && !seen.has(key);
             seen.add(key);
             return (
-              <div key={row.key} data-index={row.index} ref={v.measureElement} className="absolute inset-x-0 top-0 flex flex-col" style={{ transform: `translateY(${row.start}px)` }}>
+              <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
                 <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
@@ -240,7 +291,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       </div>
 
       <AnimatePresence>
-        {!pinned && firstPending < 0 && (
+        {!pinned && firstPending < 0 && !finding && (
           <motion.button key="jump" {...press} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
             className="absolute bottom-24 left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]">

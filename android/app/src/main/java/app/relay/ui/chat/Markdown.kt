@@ -196,21 +196,35 @@ private fun headingStyle(level: Int) = Type.prose.copy(
     lineHeight = when (level) { 1 -> 28.sp; 2 -> 25.sp; else -> 23.sp },
 )
 
+/** Find-in-chat query to mark inside the row that holds the current match; null elsewhere. */
+val LocalFindMark = androidx.compose.runtime.staticCompositionLocalOf<String?> { null }
+
+/** Copy of [this] with each case-insensitive hit of [q] on a highlight. */
+fun AnnotatedString.marked(q: String?): AnnotatedString {
+    if (q.isNullOrBlank() || !text.contains(q, ignoreCase = true)) return this
+    return buildAnnotatedString {
+        append(this@marked)
+        var i = text.indexOf(q, ignoreCase = true)
+        while (i >= 0) { addStyle(SpanStyle(background = Relay.Clay.copy(alpha = 0.35f), color = Relay.Ink), i, i + q.length); i = text.indexOf(q, i + q.length, ignoreCase = true) }
+    }
+}
+
 /** Light markdown in the assistant's serif prose. */
 @Composable
 fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
     val blocks = remember(text) { parse(text) }
+    val mark = LocalFindMark.current
     Column(modifier.fillMaxWidth()) {
         blocks.forEachIndexed { i, b ->
             if (i > 0) Spacer(Modifier.height(if (b.k == K.LI && blocks[i - 1].k == K.LI) 4.dp else 10.dp))
             val f = fade?.takeIf { it.from < b.at + b.text.length }
             when (b.k) {
-                K.P -> Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = Type.prose)
-                K.H -> Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = headingStyle(b.n))
+                K.P -> Text(remember(b, f, Relay.dark, mark) { inline(b.text, b.at, f).marked(mark) }, style = Type.prose)
+                K.H -> Text(remember(b, f, Relay.dark, mark) { inline(b.text, b.at, f).marked(mark) }, style = headingStyle(b.n))
                 K.LI -> Row(Modifier.padding(start = 16.dp * b.n)) {
                     val num = b.marker[0].isDigit()
                     Text(if (num) b.marker else "•", Modifier.width(if (num) 26.dp else 16.dp), style = Type.prose.copy(color = Relay.Muted))
-                    Text(remember(b, f, Relay.dark) { inline(b.text, b.at, f) }, style = Type.prose)
+                    Text(remember(b, f, Relay.dark, mark) { inline(b.text, b.at, f).marked(mark) }, style = Type.prose)
                 }
                 K.TABLE -> {
                     val (header, rows) = remember(b) { b.text.lines().let { l -> tableCells(l[0]) to l.drop(2).map(::tableCells) } }
@@ -220,7 +234,7 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
                     Modifier.fillMaxWidth().codeBox(10.dp)
                         .horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Text(remember(b, f) { plain(b.text, b.at, f, Relay.CodeText) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.CodeText), softWrap = false)
+                    Text(remember(b, f, mark) { plain(b.text, b.at, f, Relay.CodeText).marked(mark) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.CodeText), softWrap = false)
                 }
             }
         }

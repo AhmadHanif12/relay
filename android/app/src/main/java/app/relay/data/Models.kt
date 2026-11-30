@@ -25,6 +25,7 @@ data class Session(
     @SerialName("parent_id") val parentId: String? = null,
     /** Pending approval ids (GET /api/sessions/:id) or their count (GET /api/sessions). */
     val waiting: JsonElement? = null,
+    val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
     val running get() = status == "running"
@@ -143,6 +144,17 @@ sealed interface ChatItem {
         val canAlways: Boolean, val mcpServer: String?, val result: ApprovalResult?,
     ) : ChatItem
 }
+/** What find-in-chat matches against: the words a person reads in the row, or null for rows with none. */
+fun ChatItem.findText(): String? = when (this) {
+    is ChatItem.User -> text
+    is ChatItem.Text -> text
+    is ChatItem.Report -> "$title\n$text"
+    is ChatItem.Child -> "$title\n$summary"
+    is ChatItem.Note -> text
+    is ChatItem.Tool -> summary
+    else -> null
+}
+
 data class ApprovalResult(val decision: String, val message: String?, val answers: Map<String, String>?) // allow | always | deny | cancelled
 /** [images] = upload paths of images the tool returned (screenshots, image reads). */
 data class ToolResult(val text: String, val error: Boolean, val images: List<String> = emptyList())

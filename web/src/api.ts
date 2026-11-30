@@ -4,6 +4,7 @@ export type Session = {
   id: string; cwd: string; title: string; model: string; permission_mode: string;
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
+  snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
   waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
 };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
@@ -36,6 +37,7 @@ export const relay = (base: string) => {
   const r = <T>(path: string, body?: unknown, method?: string) => req<T>(base + path, body, method);
   return {
     sessions: () => r<Session[]>('/api/sessions'),
+    search: (q: string) => r<Session[]>(`/api/search?q=${encodeURIComponent(q)}`),
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string) => r<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),

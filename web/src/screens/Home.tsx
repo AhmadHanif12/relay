@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQueries, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
@@ -7,6 +7,7 @@ import { useMachines, useInfo, machineName, type Machine } from '@/machines';
 import { ago, baseName, cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring, soft, buzz } from '@/motion';
 import { RenameForm } from '@/components/pickers';
+import { Mark, SearchBar } from '@/components/search';
 import * as Icon from '@/icons';
 
 type Q = UseQueryResult<Session[]>;
@@ -20,13 +21,21 @@ export default function Home() {
   const stagger = firstPaint.current;
   if (qs.some((q) => q.data)) queueMicrotask(() => { firstPaint.current = false; });
   const shown = machines.map((m, i) => [m, qs[i]] as const).filter(([m]) => !multi || !filter || filter === m.id);
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState('');
+  const [q, setQ] = useState(''); // debounced
+  useEffect(() => { const t = setTimeout(() => setQ(query.trim()), 250); return () => clearTimeout(t); }, [query]);
+  const close = () => { setSearching(false); setQuery(''); setQ(''); };
 
   return (
     <div className="relative flex h-full flex-col">
       <header className="flex items-center gap-2 pt-5 pr-2 pb-3 pl-5" style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}>
+        {searching ? <SearchBar value={query} onChange={setQuery} placeholder="Search chats" onClose={close} /> : <>
         <motion.span className="text-clay" initial={{ rotate: -90, scale: 0.6 }} animate={{ rotate: 0, scale: 1 }}><Icon.Spark size={24} /></motion.span>
         <h1 className="flex-1 font-serif text-[26px] font-semibold tracking-tight">Relay</h1>
+        {machines.length > 0 && <motion.button {...press} onClick={() => setSearching(true)} aria-label="Search" className="flex size-11 items-center justify-center text-body"><Icon.Search /></motion.button>}
         <motion.a href="#/machines" aria-label="Machines" {...press} className="flex size-11 items-center justify-center text-body"><Icon.Server /></motion.a>
+        </>}
       </header>
 
       {multi && (
@@ -45,22 +54,50 @@ export default function Home() {
         </div>
       )}
 
-      <PullToRefresh onRefresh={() => Promise.all(qs.map((q) => q.refetch()))} className="no-scrollbar flex-1">
+      {searching && q ? <Results machines={shown.map(([m]) => m)} q={q} multi={multi} /> : <PullToRefresh onRefresh={() => Promise.all(qs.map((q) => q.refetch()))} className="no-scrollbar flex-1">
         <main className="flex flex-col gap-5 px-5 pb-32 [&>*]:shrink-0">
           {shown.map(([m, q]) => <MachineSessions key={m.id} m={m} q={q} multi={multi} stagger={stagger} />)}
         </main>
-      </PullToRefresh>
+      </PullToRefresh>}
 
-      <motion.a href="#/new" {...press} initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
-        className="absolute right-5 flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_6px_20px_rgba(180,83,47,.35)]"
+      {!searching && <motion.a href="#/new" {...press} initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
+        className="absolute right-5 flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_4px_16px_rgba(180,83,47,.32)]"
         style={{ bottom: 'max(28px, calc(env(safe-area-inset-bottom) + 12px))' }}>
         <Icon.Plus />New session
-      </motion.a>
+      </motion.a>}
     </div>
   );
 }
 
 /** Top-level sessions plus a parent -> children map. Orphans (parent not listed) count as top level. */
+/** Search hits from each shown machine, newest first. Machines that fail are left out. */
+function Results({ machines, q, multi }: { machines: Machine[]; q: string; multi: boolean }) {
+  const rs = useQueries({ queries: machines.map((m) => ({ queryKey: [m.url, 'search', q], queryFn: () => relay(m.url).search(q), staleTime: 5000 })) });
+  const hits = rs.flatMap((r, i) => (r.data ?? []).map((s) => ({ s, m: machines[i] }))).sort((a, b) => b.s.updated_at - a.s.updated_at);
+  const loading = rs.some((r) => r.isPending);
+  return (
+    <main className="no-scrollbar flex flex-1 flex-col overflow-y-auto px-5 pb-10">
+      {loading && !hits.length ? <List><Skeleton className="m-3.5 h-10" /><Skeleton className="m-3.5 h-10" /></List>
+        : !hits.length ? <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">No chats match "{q}".</p>
+        : <List>{hits.map(({ s, m }) => <Hit key={`${m.id}/${s.id}`} s={s} m={m} q={q} multi={multi} />)}</List>}
+    </main>
+  );
+}
+
+function Hit({ s, m, q, multi }: { s: Session; m: Machine; q: string; multi: boolean }) {
+  const home = useHome(m.url);
+  return (
+    <a href={`#/m/${m.id}/s/${s.id}`} className="flex flex-col gap-0.5 bg-surface p-3.5 text-ink active:bg-paper">
+      <span className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate text-[14.5px] font-medium"><Mark text={s.title} q={q} /></span>
+        <span className="shrink-0 text-xs text-muted tabular-nums">{ago(s.updated_at)}</span>
+      </span>
+      <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}{multi ? ` · ${machineName(m)}` : ''}</span>
+      {s.snippet && <span className="line-clamp-2 text-[13px] text-body"><Mark text={s.snippet} q={q} /></span>}
+    </a>
+  );
+}
+
 function tree(sessions: Session[]) {
   const ids = new Set(sessions.map((s) => s.id));
   const kids = new Map<string, Session[]>();
