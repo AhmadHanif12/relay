@@ -52,7 +52,7 @@ export type Event = { seq: number; type: string; data: unknown };
 // Event types a chat client draws (plus relay_status for the running dot). Everything else (system
 // init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
 const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
-  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
+  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, effort, compact_window, status, created_at, updated_at)

@@ -75,6 +75,8 @@ class RelayApi private constructor(val base: String) {
     /** Last successful /api/models, for labels. */
     @Volatile var cachedModels: List<ModelInfo>? = null
         private set
+    /** Claude plan limits; empty windows = not a Claude plan login or unknown. */
+    suspend fun usage(): PlanUsage = get("/api/usage")
     suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it; lastModels = it }
     suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList()) {
         call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images) })

@@ -44,6 +44,8 @@ export const relay = (base: string) => {
     context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
     commands: (cwd: string) => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
     models: () => r<Model[]>('/api/models'),
+    /** Claude plan limits; empty windows = not a Claude plan login or unknown. */
+    usage: () => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>('/api/usage'),
     prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),

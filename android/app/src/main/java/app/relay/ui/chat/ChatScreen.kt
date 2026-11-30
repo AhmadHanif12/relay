@@ -71,6 +71,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.relay.data.Command
 import app.relay.data.ContextUsage
+import app.relay.data.PlanUsage
+import app.relay.data.UsageWindow
 import app.relay.data.MODES
 import app.relay.data.ModelInfo
 import app.relay.data.RelayException
@@ -302,7 +304,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     StreamingText(state.streaming, Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).entrance(true, rise = 10.dp, from = 1f))
                 }
                 if (state.running) item(key = "working") {
-                    Working(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).entrance(true, rise = 8.dp, from = 1f))
+                    Working(if (state.compacting) "Compacting conversation" else "Working", Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).entrance(true, rise = 8.dp, from = 1f))
                 }
                 item(key = "end") { Spacer(Modifier.height(1.dp)) }
             }
@@ -418,6 +420,12 @@ private fun SettingsSheet(
     var sub by remember { mutableStateOf<String?>(null) }
     var ctx by remember { mutableStateOf<ContextUsage?>(null) }
     var ctxMsg by remember { mutableStateOf<String?>(null) }
+    var plan by remember { mutableStateOf<PlanUsage?>(null) }
+    var planMsg by remember { mutableStateOf<String?>(null) }
+    val sheetScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        try { plan = api.usage() } catch (e: CancellationException) { throw e } catch (e: Exception) { planMsg = e.message ?: "Couldn't load usage" }
+    }
     LaunchedEffect(Unit) {
         try { ctx = api.context(s.id) } catch (e: CancellationException) { throw e } catch (e: Exception) {
             ctxMsg = if ((e as? RelayException)?.code == 409) "Send a message to load context" else e.message ?: "Couldn't load context"
@@ -452,6 +460,25 @@ private fun SettingsSheet(
                     }
                 }
             }
+            // Summarize the conversation so far to free context. Messages sent meanwhile wait their turn.
+            Column(Modifier.fillMaxWidth().card()) {
+                PickerRow("Compact conversation", "", "Summarize earlier messages to free up context") {
+                    sheetScope.launch { runCatching { api.prompt(s.id, "/compact") }; onDismiss() }
+                }
+            }
+            SectionLabel("Plan usage", Modifier.padding(top = 10.dp))
+            Column(Modifier.fillMaxWidth().card().padding(14.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                val p = plan
+                when {
+                    p != null && p.windows.isNotEmpty() -> p.windows.forEach { UsageRow(it) }
+                    p != null -> Text("Not available for this login (plan limits only apply to Claude subscriptions).", style = Type.small)
+                    planMsg != null -> Text(planMsg!!, style = Type.small)
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Skeleton(Modifier.fillMaxWidth(0.5f).height(14.dp))
+                        Skeleton(Modifier.fillMaxWidth().height(8.dp), 4.dp)
+                    }
+                }
+            }
         }
     }
     when (sub) {
@@ -459,6 +486,29 @@ private fun SettingsSheet(
         "effort" -> OptionSheet("Effort", effortOptions(info), s.effort.orEmpty(), onDismiss = { sub = null }) { onEffort(it.ifEmpty { null }) }
         "mode" -> OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
         "window" -> OptionSheet("Auto-compact at", WINDOWS, s.compactWindow ?: "auto", onDismiss = { sub = null }, onPick = onWindow)
+    }
+}
+
+/** One plan limit: label, % used and when it resets, and a bar (amber past 75%, red past 90%). */
+@Composable
+private fun UsageRow(w: UsageWindow) {
+    val reset = remember(w.resetsAt) {
+        runCatching {
+            val t = java.time.OffsetDateTime.parse(w.resetsAt).atZoneSameInstant(java.time.ZoneId.systemDefault())
+            val soon = java.time.Duration.between(java.time.ZonedDateTime.now(), t).toHours() < 20
+            "resets " + t.format(java.time.format.DateTimeFormatter.ofPattern(if (soon) "h:mm a" else "EEE h:mm a"))
+        }.getOrNull()
+    }
+    val color = when { w.used >= 90 -> Relay.Bad; w.used >= 75 -> Relay.Amber; else -> Relay.Clay }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(w.label, style = Type.rowTitle.copy(color = Relay.Ink), modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${w.used}% used", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Ink))
+        }
+        Box(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape).background(Relay.Sand)) {
+            Box(Modifier.fillMaxWidth((w.used / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(color))
+        }
+        if (reset != null) Text(reset, style = Type.small)
     }
 }
 
@@ -660,14 +710,14 @@ private fun StreamingText(text: String, modifier: Modifier) {
 }
 
 @Composable
-private fun Working(modifier: Modifier) {
+private fun Working(label: String, modifier: Modifier) {
     val t = rememberInfiniteTransition(label = "work")
     val rot by t.animateFloat(0f, 360f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "rot")
     val sc by t.animateFloat(1f, 0.8f, infiniteRepeatable(tween(600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "sc")
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Spark(18.dp, modifier = Modifier.graphicsLayer { rotationZ = rot; scaleX = sc; scaleY = sc })
         Spacer(Modifier.width(8.dp))
-        Text("Working", color = Relay.Muted, fontFamily = Inter, fontSize = 13.sp)
+        Text(label, color = Relay.Muted, fontFamily = Inter, fontSize = 13.sp)
         Spacer(Modifier.width(4.dp))
         Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             repeat(3) { i ->
@@ -1027,10 +1077,11 @@ private fun CommandRow(c: Command, onPick: (Command) -> Unit) {
     Column(Modifier.fillMaxWidth().pressable { onPick(c) }.heightIn(min = 44.dp).padding(horizontal = 14.dp, vertical = 7.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("/${c.name}", style = Type.code.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Relay.Ink), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            // The name always shows in full; a long argument hint is what gets cut.
+            Text("/${c.name}", style = Type.code.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Relay.Ink), maxLines = 1)
             if (c.argumentHint.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
-                Text(c.argumentHint, style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(c.argumentHint, style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             }
         }
         if (c.description.isNotEmpty()) Text(c.description, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -59,6 +59,11 @@ data class ModelInfo(val value: String, val displayName: String, val description
 data class ContextCategory(val name: String, val tokens: Long, val kind: String) // used | free | buffer | deferred
 
 @Serializable
+data class UsageWindow(val label: String, val used: Int, val resetsAt: String? = null)
+@Serializable
+data class PlanUsage(val plan: String? = null, val windows: List<UsageWindow> = emptyList())
+
+@Serializable
 data class ContextUsage(val totalTokens: Long, val maxTokens: Long, val percentage: Double, val model: String = "", val categories: List<ContextCategory> = emptyList())
 
 /** A titled GFM table, e.g. "MCP Tools" from /context. */
@@ -155,6 +160,7 @@ data class ChatState(
     val streaming: String = "",              // live text of the assistant message in flight (not persisted)
     val pending: List<Pending> = emptyList(), // optimistic user bubbles until the server echoes relay_prompt
     val running: Boolean = false,
+    val compacting: Boolean = false,         // running turn is a compaction (/compact or auto)
     val connected: Boolean = false,
     val connects: Int = 0,                   // bumps on each (re)connect, for the header dot pulse
     val caughtUp: Boolean = false,           // backlog replayed; later items are live

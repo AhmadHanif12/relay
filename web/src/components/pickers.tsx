@@ -95,8 +95,9 @@ export function SlashPicker({ commands, query, onPick, className }: { commands: 
               onMouseDown={(e) => e.preventDefault() /* keep the field focused */} onClick={() => onPick(c.name)}
               className="flex min-h-12 w-full flex-col gap-0.5 border-b border-line-soft px-3.5 py-2 text-left last:border-0">
               <span className="flex min-w-0 items-baseline gap-2">
-                <span className="truncate font-mono text-[13px] font-medium text-ink">/{c.name}</span>
-                {c.argumentHint && <span className="shrink-0 truncate font-mono text-[11.5px] text-muted">{c.argumentHint}</span>}
+                {/* The name always shows in full; a long argument hint is what gets cut. */}
+                <span className="shrink-0 font-mono text-[13px] font-medium text-ink">/{c.name}</span>
+                {c.argumentHint && <span className="min-w-0 truncate font-mono text-[11.5px] text-muted">{c.argumentHint}</span>}
               </span>
               {c.description && <span className="truncate text-[12.5px] text-muted">{c.description}</span>}
             </motion.button>

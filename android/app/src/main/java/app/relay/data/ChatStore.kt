@@ -237,7 +237,8 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         val status = events.lastOrNull { it.type == "relay_status" }?.data.obj.str("status")
         val running = status?.let { it == "running" } ?: fallbackRunning ?: false
         val items = toItems(events)
-        _state.update { it.copy(items = items, running = running, head = if (prepended) it.head + items.size - it.items.size else it.head) }
+        val compacting = running && events.lastOrNull { it.type == "relay_compact" }?.data.obj.str("state") == "running"
+        _state.update { it.copy(items = items, running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
     }
 
     private companion object {
@@ -442,7 +443,8 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                     // Slash command output; other string contents echo the prompt (shown via relay_prompt).
                     LOCAL_OUT.findAll(raw.contentOrNull.orEmpty()).forEach { m ->
                         val t = m.groupValues[2].trim()
-                        if (t.isNotEmpty()) items += parseContext(t)?.let { ChatItem.Context(it) } ?: ChatItem.Note(t, bad = m.groupValues[1] == "stderr", mono = true)
+                        // "Compacted" is shown by the relay_compact divider instead.
+                        if (t.isNotEmpty() && !t.startsWith("Compacted")) items += parseContext(t)?.let { ChatItem.Context(it) } ?: ChatItem.Note(t, bad = m.groupValues[1] == "stderr", mono = true)
                     }
                     continue
                 }
@@ -464,6 +466,10 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
             }
             "relay_error" -> items += ChatItem.Note(d.str("message") ?: "Error", bad = true)
             "relay_settings" -> settingsNote(d)?.let { items += ChatItem.Note(it) }
+            "relay_compact" -> when (d.str("state")) {
+                "success" -> items += ChatItem.Note("Conversation compacted · earlier messages summarized")
+                "failed" -> items += ChatItem.Note("Couldn't compact: ${d.str("error") ?: "unknown error"}", bad = true)
+            }
         }
     }
     return items

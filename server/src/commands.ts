@@ -32,6 +32,30 @@ export function commandsFor(cwd: string): Promise<Command[]> {
 /** Skill names in `cwd` if they've been looked up already (the app does when the / picker opens), else null. */
 export const knownSkills = (cwd: string): Set<string> | null => cache.get(cwd)?.skills ?? null;
 
+export type UsageWindow = { label: string; used: number; resetsAt: string | null };
+export type PlanUsage = { plan: string | null; windows: UsageWindow[] };
+let usage: { at: number; value: Promise<PlanUsage | null> } | undefined;
+/** Claude plan limits (5-hour, weekly, per-model weekly) as % used, cached for a minute. null = not a Claude plan login, or unknown. */
+export function planUsage(): Promise<PlanUsage | null> {
+  if (usage && Date.now() - usage.at < 60_000) return usage.value;
+  const value = withProbe(HOME, async (q) => {
+    // ponytail: experimental SDK method; if it's renamed this returns null and the app shows "not available".
+    const get = (q as any).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+    if (typeof get !== 'function') return null;
+    const u = await get.call(q, { skipBehaviors: true });
+    const r = u?.rate_limits;
+    if (!u?.rate_limits_available || !r) return null;
+    const w = (label: string, x?: { utilization: number | null; resets_at: string | null } | null) =>
+      x && x.utilization !== null ? [{ label, used: Math.round(x.utilization), resetsAt: x.resets_at }] : [];
+    const windows: UsageWindow[] = [...w('Current session (5 hours)', r.five_hour), ...w('This week', r.seven_day),
+      ...w('This week (Opus)', r.seven_day_opus), ...w('This week (Sonnet)', r.seven_day_sonnet),
+      ...(r.model_scoped ?? []).flatMap((m: { display_name: string; utilization: number | null; resets_at: string | null }) => w(`This week (${m.display_name})`, m))];
+    return { plan: u.subscription_type ?? null, windows };
+  }).catch(() => null);
+  usage = { at: Date.now(), value };
+  return value;
+}
+
 export type Model = { value: string; displayName: string; description: string; efforts: string[] };
 let models: Promise<Model[]> | undefined;
 /** Models this account can use, with their effort levels. Cached for the life of the server. */

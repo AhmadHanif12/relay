@@ -122,6 +122,14 @@ async function pump(sessionId: string, r: Runner) {
   let inflight = ''; // streamed text of the assistant message not yet persisted
   try {
     for await (const m of r.q as AsyncIterable<SDKMessage>) {
+      // A queued message runs as its own turn right after the previous result (e.g. one sent while compacting):
+      // the session is busy again, so say so instead of looking idle until it finishes.
+      const busy = m.type === 'stream_event' || m.type === 'assistant' || (m.type === 'system' && m.subtype === 'status' && m.status);
+      if (busy && sessions.get(sessionId)?.status !== 'running') setStatus(sessionId, 'running');
+      if (m.type === 'system' && m.subtype === 'status') {
+        if (m.status === 'compacting') emit(sessionId, 'relay_compact', { state: 'running' });
+        else if (m.compact_result) emit(sessionId, 'relay_compact', { state: m.compact_result, error: m.compact_error ?? null });
+      }
       if (m.type === 'stream_event') {
         // Token deltas are live-only; the full assistant message is persisted when it lands.
         const ev = m.event;

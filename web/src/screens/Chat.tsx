@@ -69,7 +69,10 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       }
     } else if (type === 'user' && typeof data.message?.content === 'string') {
       const m = data.message.content.match(LOCAL_OUT);
-      if (m && m[2].trim()) items.push({ k: 'note', text: m[2].trim(), mono: true, bad: m[1] === 'stderr' });
+      if (m && m[2].trim() && !m[2].trim().startsWith('Compacted')) items.push({ k: 'note', text: m[2].trim(), mono: true, bad: m[1] === 'stderr' });
+    } else if (type === 'relay_compact') {
+      if (data.state === 'success') items.push({ k: 'note', text: 'Conversation compacted · earlier messages summarized' });
+      else if (data.state === 'failed') items.push({ k: 'note', text: `Couldn't compact: ${data.error ?? 'unknown error'}`, bad: true });
     } else if (type === 'relay_settings') {
       if (Object.keys(data).length) items.push({ k: 'note', text: settingsNote(data, models) });
     } else if (type === 'user' && Array.isArray(data.message?.content)) {
@@ -114,6 +117,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const [settings, setSettings] = useState(false);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
+  const compacting = running && mine && [...events].reverse().find((e) => e.type === 'relay_compact')?.data.state === 'running';
   // Suggested next prompt: the latest one, until the user sends something.
   const last = mine ? [...events].reverse().find((e) => e.type === 'prompt_suggestion' || e.type === 'relay_prompt') : undefined;
   const suggestion = last?.type === 'prompt_suggestion' ? String(last.data.suggestion ?? '').trim() : '';
@@ -231,7 +235,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             ))}
           </AnimatePresence>
           {streaming.length > 0 && <Streaming chunks={streaming} />}
-          <AnimatePresence>{running && <Working key="w" />}</AnimatePresence>
+          <AnimatePresence>{running && <Working key="w" label={compacting ? 'Compacting conversation' : 'Working'} />}</AnimatePresence>
         </div>
       </div>
 
@@ -288,14 +292,14 @@ const ChatSkeleton = () => (
   </div>
 );
 
-function Working() {
+function Working({ label }: { label: string }) {
   return (
     <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} className="flex items-center gap-2 text-[13px] text-muted">
       <motion.span className="text-clay" animate={{ rotate: 360, scale: [1, 0.8, 1] }}
         transition={{ rotate: { repeat: Infinity, ease: 'linear', duration: 2.4 }, scale: { repeat: Infinity, duration: 1.2 } }}>
         <Icon.Spark size={18} />
       </motion.span>
-      Working
+      {label}
       <span className="flex gap-0.5">
         {[0, 1, 2].map((i) => (
           <motion.span key={i} className="size-1 rounded-full bg-muted" animate={{ opacity: [0.25, 1, 0.25], y: [0, -2, 0] }} transition={{ repeat: Infinity, duration: 1, delay: i * 0.15 }} />
@@ -549,6 +553,11 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
                 <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />
               </div>
               <ContextCard base={base} id={session.id} open={open} />
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                <PickerRow label="Compact conversation" value="" hint="Summarize earlier messages to free up context"
+                  onClick={async () => { await relay(base).prompt(session.id, '/compact').catch((e) => toast.error((e as Error).message)); onOpenChange(false); }} />
+              </div>
+              <UsageCard base={base} open={open} />
             </div>
           ) : (
             <>
@@ -563,6 +572,33 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
         </motion.div>
       </AnimatePresence>
     </Sheet>
+  );
+}
+
+function UsageCard({ base, open }: { base: string; open: boolean }) {
+  const { data, error, isPending } = useQuery({ queryKey: [base, 'usage'], queryFn: () => relay(base).usage(), enabled: open, staleTime: 30_000 });
+  const reset = (iso: string | null) => {
+    if (!iso) return null;
+    const d = new Date(iso), soon = d.getTime() - Date.now() < 20 * 3600_000;
+    return `resets ${d.toLocaleString(undefined, soon ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' })}`;
+  };
+  return (
+    <section className="flex flex-col gap-2">
+      <h2 className="section-label">Plan usage</h2>
+      <div className="flex flex-col gap-3.5 rounded-2xl border border-line bg-surface p-3.5">
+        {data?.windows.length ? data.windows.map((w) => (
+          <div key={w.label} className="flex flex-col gap-1.5">
+            <div className="flex items-baseline gap-2"><span className="flex-1 truncate text-[14px] font-medium text-ink">{w.label}</span><span className="text-[13px] font-medium text-ink">{w.used}% used</span></div>
+            <div className="h-2 overflow-hidden rounded-full bg-sand">
+              <motion.div className={cn('h-full', w.used >= 90 ? 'bg-bad' : w.used >= 75 ? 'bg-amber' : 'bg-clay')} initial={{ width: 0 }} animate={{ width: `${Math.min(100, w.used)}%` }} />
+            </div>
+            {reset(w.resetsAt) && <span className="text-[12.5px] text-muted">{reset(w.resetsAt)}</span>}
+          </div>
+        )) : data ? <p className="text-[13px] text-muted">Not available for this login (plan limits only apply to Claude subscriptions).</p>
+          : error ? <p className="text-[13px] text-muted">Couldn't load usage: {error.message}</p>
+          : isPending && <div className="flex flex-col gap-2"><Skeleton className="h-4 w-1/2" /><Skeleton className="h-2 w-full rounded-full" /></div>}
+      </div>
+    </section>
   );
 }
 

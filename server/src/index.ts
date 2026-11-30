@@ -11,7 +11,7 @@ import { sessions, events, slim } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
-import { commandsFor, modelList } from './commands.js';
+import { commandsFor, modelList, planUsage } from './commands.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const MODES = new Set(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']);
@@ -119,6 +119,7 @@ app.get('/api/commands', async (req, reply) => {
 });
 
 app.get('/api/models', async () => modelList());
+app.get('/api/usage', async () => (await planUsage()) ?? { plan: null, windows: [] });
 
 app.patch('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
