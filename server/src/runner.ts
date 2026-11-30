@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
+import * as codex from './codex.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -25,11 +26,14 @@ export function subscribe(sessionId: string, fn: Listener) {
   return () => set.delete(fn);
 }
 
-function emit(sessionId: string, type: string, data: unknown) {
+export function emit(sessionId: string, type: string, data: unknown) {
   if (!sessions.get(sessionId)) return; // deleted: a closing CLI's last words go nowhere
   const e = events.append(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
 }
+
+/** A live-only streaming event (token deltas), never stored. */
+export const partial = (sessionId: string, data: unknown) => listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data }));
 
 // ---------------------------------------------------------------- notifications
 // One machine-wide stream for the phone's background service: only what's worth a notification.
@@ -42,7 +46,7 @@ const noticeListeners = new Set<(n: Notice) => void>();
 export function subscribeNotices(fn: (n: Notice) => void) {
   noticeListeners.add(fn);
   // Catch the subscriber up on approvals still waiting (phone was offline / service restarted).
-  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, !!p.suggestions?.length));
+  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length));
   return () => noticeListeners.delete(fn);
 }
 const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
@@ -135,7 +139,7 @@ async function pump(sessionId: string, r: Runner) {
         const ev = m.event;
         if (ev.type === 'message_start') inflight = '';
         else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') inflight += ev.delta.text;
-        listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: ev }));
+        partial(sessionId, ev);
         continue;
       }
       if (m.type === 'assistant') {
@@ -148,10 +152,7 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
-        setStatus(sessionId, 'idle');
-        const failed = m.subtype !== 'success' || !!m.is_error;
-        reportToParent(sessionId, r.lastText, failed);
-        notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (r.lastText ?? '').slice(0, 300), error: failed });
+        turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
         r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
       }
     }
@@ -164,9 +165,16 @@ async function pump(sessionId: string, r: Runner) {
   }
 }
 
-function setStatus(sessionId: string, status: string) {
+export function setStatus(sessionId: string, status: string) {
   sessions.update(sessionId, { status });
   emit(sessionId, 'relay_status', { status });
+}
+
+/** A turn finished (either agent): idle, tell the parent session, notify the phone. */
+export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean) {
+  setStatus(sessionId, 'idle');
+  reportToParent(sessionId, lastText, failed);
+  notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (lastText ?? '').slice(0, 300), error: failed });
 }
 
 function stop(sessionId: string) {
@@ -188,6 +196,12 @@ export function saveImages(list: { media_type: string; data: string }[]): Image[
 }
 
 export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
+  if (sessions.get(sessionId)?.agent === 'codex') {
+    emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+    setStatus(sessionId, 'running');
+    void codex.send(sessionId, from === 'user' ? withMentions(text, sessionId) : text, images);
+    return;
+  }
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
   emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
@@ -212,13 +226,15 @@ export async function removeTree(rootId: string): Promise<{ sessions: number; im
     stop(id);
     listeners.get(id)?.clear();
     listeners.delete(id);
-    if (s?.sdk_session_id) await deleteSession(s.sdk_session_id, { dir: s.cwd }).catch(() => {}); // already gone is fine
+    if (s?.agent === 'codex') await codex.remove(s);
+    else if (s?.sdk_session_id) await deleteSession(s.sdk_session_id, { dir: s.cwd }).catch(() => {}); // already gone is fine
     images += removeSession(id);
   }
   return { sessions: ids.length, images };
 }
 
 export async function interrupt(sessionId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.interrupt(sessionId);
   await runners.get(sessionId)?.q.interrupt();
 }
 
@@ -356,7 +372,10 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
 
 // ---------------------------------------------------------------- approvals
 // Anything the permission mode doesn't auto-allow lands here and waits for the phone.
-type Pending = { sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void };
+type Pending = {
+  sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void;
+  canAlways?: boolean; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
+};
 const pending = new Map<string, Pending>();
 
 export const waitingOn = (sessionId: string) => [...pending].filter(([, p]) => p.sessionId === sessionId).map(([id]) => id);
@@ -374,6 +393,16 @@ function askPhone(sessionId: string): CanUseTool {
   });
 }
 
+/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. Returns its id. */
+export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void): string {
+  const id = randomUUID();
+  pending.set(id, { sessionId, tool, input, canAlways, respond, resolve: () => {} });
+  notice(approvalNotice(sessionId, id, tool, input, canAlways));
+  emit(sessionId, 'relay_approval', { id, tool, input, canAlways });
+  return id;
+}
+export const cancelAsk = (id: string) => settle(id, 'cancelled', { behavior: 'deny', message: 'Cancelled' });
+
 function settle(id: string, decision: string, r: PermissionResult, extra: Record<string, unknown> = {}) {
   const p = pending.get(id);
   if (!p) return false;
@@ -390,6 +419,11 @@ export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: s
 export function answerApproval(sessionId: string, id: string, a: Answer): boolean {
   const p = pending.get(id);
   if (!p || p.sessionId !== sessionId) return false;
+  if (p.respond) {
+    p.respond(a);
+    return settle(id, a.decision === 'deny' ? 'deny' : a.always ? 'always' : 'allow', { behavior: 'deny', message: '' },
+      { ...(a.message ? { message: a.message } : {}), ...(a.answers ? { answers: a.answers } : {}) });
+  }
   if (a.decision === 'deny')
     return settle(id, 'deny', { behavior: 'deny', message: a.message?.trim() || 'The user denied this action.' }, a.message ? { message: a.message } : {});
   const updatedPermissions: PermissionUpdate[] = [];
@@ -430,6 +464,7 @@ export type BtwTurn = { q: string; a: string };
  */
 export async function btw(sessionId: string, text: string, history: BtwTurn[]): Promise<string> {
   const s = sessions.get(sessionId)!;
+  if (s.agent === 'codex') throw new Error('Side questions are not available for Codex sessions yet');
   const prior = history.map((h) => `Earlier side question: ${h.q}\nYour answer: ${h.a}`).join('\n\n');
   const q = query({
     prompt: (prior ? `${prior}\n\nNew side question: ` : '') + text,
@@ -459,6 +494,7 @@ export async function btw(sessionId: string, text: string, history: BtwTurn[]): 
 
 /** Context window breakdown, only while the CLI for this session is running. */
 export async function contextUsage(sessionId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.contextUsage(sessionId);
   let r = runners.get(sessionId);
   if (!r) {
     // Wake the CLI on the saved transcript just to measure it (no API call); it idles out like any runner.
@@ -479,4 +515,4 @@ export async function stopTask(sessionId: string, taskId: string) {
   return true;
 }
 
-export const isLive = (sessionId: string) => runners.has(sessionId);
+export const isLive = (sessionId: string) => runners.has(sessionId) || codex.isLive(sessionId);

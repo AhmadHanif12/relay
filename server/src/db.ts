@@ -39,15 +39,19 @@ if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).som
 for (const col of ['effort', 'compact_window'])
   if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === col))
     db.exec(`ALTER TABLE sessions ADD COLUMN ${col} TEXT`);
+// Which CLI runs the session. For 'codex', sdk_session_id holds the Codex thread id.
+if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'agent'))
+  db.exec(`ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude'`);
 
 // Server just started: nothing can still be running.
 db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run();
 
 export type Session = {
-  id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string;
+  id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string; agent: Agent;
   model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
 };
 export type Event = { seq: number; type: string; data: unknown };
+export type Agent = 'claude' | 'codex';
 
 // Event types a chat client draws (plus relay_status for the running dot). Everything else (system
 // init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
@@ -55,8 +59,8 @@ const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_approval', 'relay_
   'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
-  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, model, permission_mode, effort, compact_window, status, created_at, updated_at)
-    VALUES (@id, @parent_id, NULL, @cwd, @title, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
+  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, status, created_at, updated_at)
+    VALUES (@id, @parent_id, NULL, @cwd, @title, @agent, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
   list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
   archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
@@ -79,8 +83,8 @@ const q = {
 };
 
 export const sessions = {
-  create(s: { id: string; parent_id?: string | null; cwd: string; title: string; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
-    q.insert.run({ parent_id: null, ...s, now: Date.now() });
+  create(s: { id: string; parent_id?: string | null; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
+    q.insert.run({ parent_id: null, agent: 'claude', ...s, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   list: () => q.list.all() as Session[],
