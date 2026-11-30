@@ -9,7 +9,7 @@ const HIDE = new Set(['clear', 'color', 'config', 'focus', 'heapdump', 'mcp', 'a
 
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
 
-const cache = new Map<string, { at: number; list: Promise<Command[]> }>();
+const cache = new Map<string, { at: number; list: Promise<Command[]>; skills?: Set<string> }>();
 const TTL = 10 * 60_000;
 const MAX_CACHED = 50;
 const MAX_PROBES = 3; // Claude Code processes started just to list commands/models, at once
@@ -22,10 +22,15 @@ export function commandsFor(cwd: string): Promise<Command[]> {
   if (hit && Date.now() - hit.at < TTL) return hit.list;
   const list = probe(cwd).catch((e) => { cache.delete(cwd); throw e; });
   cache.delete(cwd);
-  cache.set(cwd, { at: Date.now(), list });
+  const entry: { at: number; list: Promise<Command[]>; skills?: Set<string> } = { at: Date.now(), list };
+  list.then((l) => { entry.skills = new Set(l.filter((c) => !c.builtin).map((c) => c.name)); }, () => {});
+  cache.set(cwd, entry);
   if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value!); // Map keeps insertion order: drop the oldest
   return list;
 }
+
+/** Skill names in `cwd` if they've been looked up already (the app does when the / picker opens), else null. */
+export const knownSkills = (cwd: string): Set<string> | null => cache.get(cwd)?.skills ?? null;
 
 export type Model = { value: string; displayName: string; description: string; efforts: string[] };
 let models: Promise<Model[]> | undefined;

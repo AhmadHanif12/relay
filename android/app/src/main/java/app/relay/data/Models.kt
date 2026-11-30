@@ -171,9 +171,24 @@ data class ChatState(
 fun ChatItem.Approval.expired(waiting: Set<String>?) = result == null && waiting != null && id !in waiting
 
 /** Put "/name " at the start of [text], replacing a leading /command if there is one. */
+/** Adds "/name" after any leading commands ("/a /b rest"), so several skills can be stacked; no-op if already there. */
 fun withCommand(text: String, name: String): String {
-    val rest = if (text.startsWith("/")) text.substringAfter(' ', "") else text
-    return "/$name " + rest.trimStart()
+    if (Regex("(^|\\s)/${Regex.escape(name)}(\\s|$)").containsMatchIn(text)) return text
+    val lead = Regex("^(/[^\\s/]+\\s+)*").find(text)?.value.orEmpty()
+    return lead + "/$name " + text.drop(lead.length).trimStart()
+}
+
+/** The "/query" typed right before [cursor], at the start or after a space (not a path like a/b): the query, or null. */
+fun slashQuery(text: String, cursor: Int): String? =
+    Regex("(?:^|\\s)/([^\\s/]*)$").find(text.take(cursor.coerceIn(0, text.length)))?.groupValues?.get(1)
+
+/** Puts "/name " in place of the "/query" before [cursor] (or at the cursor if none). Returns the new text and cursor. */
+fun insertCommand(text: String, cursor: Int, name: String): Pair<String, Int> {
+    val c = cursor.coerceIn(0, text.length)
+    val q = slashQuery(text, c)
+    val pre = text.take(if (q != null) c - q.length - 1 else c).let { if (it.isEmpty() || it.last().isWhitespace()) it else "$it " }
+    val ins = "/$name "
+    return (pre + ins + text.drop(c).trimStart()) to (pre.length + ins.length)
 }
 
 /** A sessions-list row: [s] at [depth], or (kids != null) the "N sub-sessions" toggle under [s]. */

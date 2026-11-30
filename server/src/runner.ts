@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
-import { modelList } from './commands.js';
+import { modelList, knownSkills } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
@@ -185,7 +185,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
   setStatus(sessionId, 'running');
   // Only text the user typed may pull other sessions' transcripts in; reports from sub-sessions stay as written.
-  const body = from === 'user' ? withMentions(text, sessionId) : text;
+  const body = from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text;
   const content = images.length
     ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
        ...(body ? [{ type: 'text' as const, text: body }] : [])]
@@ -324,6 +324,17 @@ function withMentions(text: string, self: string): string {
   });
   if (!blocks.length) return plain;
   return `${plain}\n\n<relay_context>\nThe user tagged these Relay sessions. Use read_session for more of a transcript, message_session to send one a message.\n${blocks.join('\n')}\n</relay_context>`;
+}
+
+// Claude Code runs only a leading /command. Skills named later in the message ("/a do x, then /b") get a note so
+// Claude loads them too. Only names known to be skills here, when the list has been fetched; otherwise any /word.
+export function withSkills(body: string, typed: string, cwd: string): string {
+  const known = knownSkills(cwd);
+  const names = [...typed.matchAll(/(?:^|\s)\/([\w.:-]+)(?=\s|$)/g)].map((m) => m[1]);
+  const lead = typed.trimStart().match(/^\/([\w.:-]+)/)?.[1];
+  const extra = [...new Set(names)].filter((n) => n !== lead && (!known || known.has(n)));
+  if (!extra.length) return body;
+  return `${body}\n\n<relay_skills>In this message the user also asked for these skills: ${extra.map((n) => `/${n}`).join(', ')}. Load each with the Skill tool and use it for its part of the request.</relay_skills>`;
 }
 
 function reportToParent(childId: string, text: string | undefined, error: boolean) {

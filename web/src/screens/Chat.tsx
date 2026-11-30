@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
-import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, MentionPicker, useMentions, withChips } from '@/components/pickers';
+import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
@@ -392,10 +392,16 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
   const commands = useCommands(base, cwd);
-  const q = slashQuery(text);
   const at = useMentions(text, setText, field);
-  const pick = (name: string) => { buzz(10); setText(`/${name} `); field.current?.focus(); };
-  const toggleSlash = () => { setText(q !== null ? '' : '/'); field.current?.focus(); };
+  // "/" at the start or after a space opens the picker for that word; picking replaces only that word,
+  // so several skills fit in one message.
+  const q = at.query === null ? slashQuery(text, at.caret) : null;
+  const pick = (name: string) => { buzz(10); const r = insertCommand(text, at.caret, name); at.place(r.text, r.caret); };
+  const toggleSlash = () => {
+    if (q !== null) { const start = at.caret - q.length - 1; at.place(text.slice(0, start) + text.slice(at.caret), start); return; }
+    const pre = text.slice(0, at.caret), ins = !pre || /\s$/.test(pre) ? '/' : ' /';
+    at.place(pre + ins + text.slice(at.caret), at.caret + ins.length);
+  };
   const att = useAttachments();
   const [sending, setSending] = useState(false);
   const canSend = (!!text.trim() || att.items.length > 0) && !sending;

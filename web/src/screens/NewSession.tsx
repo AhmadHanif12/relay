@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
-import { Options, PickerRow, Radio, SlashPicker, slashQuery, MentionPicker, useMentions } from '@/components/pickers';
+import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
 import { useMachines, machineName } from '@/machines';
@@ -43,11 +43,13 @@ export default function NewSession() {
   const close = (o: boolean) => { if (!o) setSheet(null); };
   const commands = useCommands(base, folder);
   const skills = commands.filter((c) => !c.builtin);
-  const q = slashQuery(prompt);
   const at = useMentions(prompt, setPrompt, first);
-  // Replace any leading /command so chips swap rather than stack.
+  const q = at.query === null ? slashQuery(prompt, at.caret) : null;
+  // Chips stack: "/a /b rest".
   const pickSkill = (name: string) => {
-    setPrompt((p) => `/${name} ${p.replace(/^\/\S*\s*/, '')}`); setSheet(null);
+    // Typed "/word": replace that word. Chip or sheet: add after any leading commands.
+    if (q !== null) { const r = insertCommand(prompt, at.caret, name); at.place(r.text, r.caret); } else setPrompt((p) => withCommand(p, name));
+    setSheet(null);
     requestAnimationFrame(() => first.current?.focus());
   };
 

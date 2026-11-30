@@ -26,3 +26,12 @@ test('session tools reach only own sub-sessions or user-tagged ones, never loose
   assert.match(reach('root', 'bypass', true)!, /looser/);         // steering a looser one is not
   assert.match(reach('root', 'stranger', false)!, /only reach/);
 });
+
+test('skills named after the leading command get a note; the leading one and paths do not', async () => {
+  const { withSkills } = await import('./runner.ts');
+  assert.equal(withSkills('x', '/prod-ssh check jobs', '/nowhere'), 'x');
+  assert.equal(withSkills('x', 'look at /etc/hosts', '/nowhere'), 'x');
+  const out = withSkills('x', '/prod-ssh check jobs, then /mattermost post it', '/nowhere');
+  assert.match(out, /<relay_skills>.*\/mattermost\./);
+  assert.doesNotMatch(out, /prod-ssh/);
+});

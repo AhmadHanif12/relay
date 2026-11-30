@@ -79,7 +79,8 @@ import app.relay.data.effortLabel
 import app.relay.data.effortOptions
 import app.relay.data.modelOptions
 import app.relay.data.windowLabel
-import app.relay.data.withCommand
+import app.relay.data.insertCommand
+import app.relay.data.slashQuery
 import app.relay.data.encodeMentions
 import app.relay.data.expired
 import app.relay.data.mentionQuery
@@ -796,7 +797,10 @@ private fun Composer(
     fun setText(s: String) = tf.setAll(s)
     var forced by remember { mutableStateOf(false) }  // opened with the "/" button over non-slash text
     var hidden by remember { mutableStateOf(false) }  // dismissed with back until the text changes
-    val slashing = text.startsWith("/") && text.none { it.isWhitespace() }
+    // "/" typed at the start or after a space opens the picker for that word; mid-message only if a command matches
+    // (so "/etc" in prose doesn't). Picking replaces just that word, so several skills can go in one message.
+    val sq = if (tf.selection.collapsed) slashQuery(text, tf.selection.start) else null
+    val slashing = sq != null && (text.trimStart().startsWith("/$sq") || commands.orEmpty().any { it.name.contains(sq, ignoreCase = true) })
     val picking = (slashing || forced) && !hidden
     val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
     val mq = if (tf.selection.collapsed && !picking) mentionQuery(text, tf.selection.start) else null
@@ -854,9 +858,11 @@ private fun Composer(
             enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
             exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + fadeOut(Motion.snappy()),
         ) {
-            SkillPicker(commands, if (slashing) text.drop(1) else "") { c ->
+            SkillPicker(commands, if (slashing) sq.orEmpty() else "") { c ->
                 haptic(HapticFeedbackType.TextHandleMove)
-                setText(withCommand(text, c.name)); forced = false
+                val (t, at) = insertCommand(text, tf.selection.start, c.name)
+                tf.edit { replace(0, length, t); selection = TextRange(at) }
+                forced = false
                 focus.requestFocus()
             }
         }

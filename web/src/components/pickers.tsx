@@ -51,7 +51,24 @@ export const Radio = ({ on }: { on: boolean }) => (
 );
 
 /** `/foo` typed alone at the start of a field → "foo"; anything else → null (picker closed). */
-export const slashQuery = (text: string) => text.match(/^\/(\S*)$/)?.[1] ?? null;
+/** The "/query" typed right before the caret, at the start or after a space (not a path like a/b), or null. */
+export const slashQuery = (text: string, caret = text.length) => text.slice(0, caret).match(/(?:^|\s)\/([^\s/]*)$/)?.[1] ?? null;
+
+/** Puts "/name " in place of the "/query" before the caret (or at the caret), so several skills can go in one message. */
+export function insertCommand(text: string, caret: number, name: string) {
+  const q = slashQuery(text, caret);
+  let pre = text.slice(0, q !== null ? caret - q.length - 1 : caret);
+  if (pre && !/\s$/.test(pre)) pre += ' ';
+  const ins = `/${name} `;
+  return { text: pre + ins + text.slice(caret).trimStart(), caret: pre.length + ins.length };
+}
+
+/** Adds "/name" after any leading commands ("/a /b rest"); no-op if it's already there. */
+export function withCommand(text: string, name: string) {
+  if (new RegExp(`(^|\\s)/${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`).test(text)) return text;
+  const lead = text.match(/^(\/[^\s/]+\s+)*/)?.[0] ?? '';
+  return lead + `/${name} ` + text.slice(lead.length).trimStart();
+}
 
 /** Name hits rank above description hits; sections keep skills before built-ins. */
 function filter(cmds: Command[], q: string) {
@@ -108,6 +125,9 @@ export function useMentions(text: string, setText: (t: string) => void, field: R
   };
   return {
     query,
+    caret,
+    /** Sets text and caret together (used by the / picker). */
+    place,
     track: (e: { currentTarget: HTMLTextAreaElement | HTMLInputElement }) => setCaret(e.currentTarget.selectionStart ?? 0),
     pick: (s: Session) => {
       const start = caret - query!.length - 1;
