@@ -1,4 +1,4 @@
-import { query, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
+import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
 import { modelList } from './commands.js';
-import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, type Event } from './db.js';
+import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -26,6 +26,7 @@ export function subscribe(sessionId: string, fn: Listener) {
 }
 
 function emit(sessionId: string, type: string, data: unknown) {
+  if (!sessions.get(sessionId)) return; // deleted: a closing CLI's last words go nowhere
   const e = events.append(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
 }
@@ -190,6 +191,23 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
        ...(body ? [{ type: 'text' as const, text: body }] : [])]
     : body;
   r.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+}
+
+/** Deletes a session and its sub-sessions for good: stops them, drops their history, images and Claude Code transcripts. */
+export async function removeTree(rootId: string): Promise<{ sessions: number; images: number }> {
+  const ids = [rootId];
+  for (let i = 0; i < ids.length; i++) ids.push(...sessions.children(ids[i]).map((c) => c.id));
+  let images = 0;
+  for (const id of ids.reverse()) { // children first
+    const s = sessions.get(id);
+    for (const [aid, p] of pending) if (p.sessionId === id) { pending.delete(aid); p.resolve({ behavior: 'deny', message: 'Session deleted' }); }
+    stop(id);
+    listeners.get(id)?.clear();
+    listeners.delete(id);
+    if (s?.sdk_session_id) await deleteSession(s.sdk_session_id, { dir: s.cwd }).catch(() => {}); // already gone is fine
+    images += removeSession(id);
+  }
+  return { sessions: ids.length, images };
 }
 
 export async function interrupt(sessionId: string) {

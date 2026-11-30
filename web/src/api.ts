@@ -22,7 +22,8 @@ export type InImage = { media_type: string; data: string }; // base64, no data: 
 export type Dir = { path: string; parent: string | null; dirs: string[] };
 
 async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
-  const r = await fetch(path, body === undefined ? undefined : {
+  // No body: GET, unless a method is named (DELETE).
+  const r = await fetch(path, body === undefined ? (method === 'POST' ? undefined : { method }) : {
     method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({}));
@@ -46,6 +47,8 @@ export const relay = (base: string) => {
     prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
+    /** Deletes the session and its sub-sessions for good, with their images. */
+    remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
     /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
     events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),

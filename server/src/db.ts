@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { homedir } from 'node:os';
-import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -67,6 +67,10 @@ const q = {
   eventsAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq`),
   shownAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? AND ${SHOWN} ORDER BY seq`),
   tasks: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type = 'system' AND json_extract(json, '$.subtype') GLOB 'task_*' ORDER BY seq`),
+  removeEvents: db.prepare(`DELETE FROM events WHERE session_id = ?`),
+  remove: db.prepare(`DELETE FROM sessions WHERE id = ?`),
+  imageEvents: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type IN ('relay_prompt', 'user') AND (json LIKE '%"images"%' OR json LIKE '%"image"%')`),
+  usedElsewhere: db.prepare(`SELECT 1 FROM events WHERE session_id <> ? AND instr(json, ?) > 0 LIMIT 1`),
   shownBefore: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq < ? AND ${SHOWN} ORDER BY seq DESC LIMIT ?`),
 };
 
@@ -89,16 +93,38 @@ export const sessions = {
 type Row = { seq: number; type: string; json: string };
 const row = (r: Row): Event => ({ seq: r.seq, type: r.type, data: JSON.parse(r.json) });
 
+// Uploads route wants a uuid shape.
+const hashId = (data: string) => { const h = createHash('sha1').update(data).digest('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
+
 /** Tool-result image -> file in uploads, named by content hash so every replay reuses it. "<id>.<ext>", or null if not a known base64 image. */
 function storeImage(b: any): string | null {
   const src = b?.source;
   const ext = IMAGE_TYPES[src?.media_type];
   if (src?.type !== 'base64' || !ext || typeof src.data !== 'string') return null;
-  const h = createHash('sha1').update(src.data).digest('hex');
-  const id = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; // uploads route wants a uuid shape
+  const id = hashId(src.data);
   const path = uploadPath({ id, media_type: src.media_type });
   if (!existsSync(path)) { mkdirSync(UPLOADS, { recursive: true }); writeFileSync(path, Buffer.from(src.data, 'base64')); }
   return `${id}.${ext}`;
+}
+
+/** Deletes a session's events and row, plus the image files only it used. Returns how many files were removed. */
+export function removeSession(id: string): number {
+  const files = new Set<string>();
+  for (const e of (q.imageEvents.all(id) as Row[]).map(row)) {
+    const d = e.data as any;
+    if (e.type === 'relay_prompt') for (const i of d.images ?? []) if (IMAGE_TYPES[i?.media_type]) files.add(uploadPath(i)); // pasted: unique per prompt
+    for (const b of Array.isArray(d.message?.content) ? d.message.content : []) for (const c of b?.type === 'tool_result' && Array.isArray(b.content) ? b.content : []) {
+      const src = c?.type === 'image' && c.source;
+      // Tool-result files are named by content hash, so another chat may show the same file: keep it if so.
+      if (src?.type === 'base64' && IMAGE_TYPES[src.media_type] && typeof src.data === 'string' && !q.usedElsewhere.get(id, src.data.slice(0, 2000))) {
+        files.add(uploadPath({ id: hashId(src.data), media_type: src.media_type }));
+      }
+    }
+  }
+  db.transaction(() => { q.removeEvents.run(id); q.remove.run(id); })();
+  let n = 0;
+  for (const f of files) if (existsSync(f)) { rmSync(f, { force: true }); n++; }
+  return n;
 }
 
 /** Wire copy of an event for chat clients: drops what they never draw. A tool result's `tool_use_result` repeats

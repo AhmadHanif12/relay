@@ -100,6 +100,8 @@ class RelayApi private constructor(val base: String) {
         }, client = slowHttp)).jsonObject["answer"]?.jsonPrimitive?.contentOrNull.orEmpty()
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
+    /** Deletes the session and its sub-sessions for good, with their images. */
+    suspend fun delete(id: String) { call("/api/sessions/$id", null, "DELETE") }
     suspend fun tasks(id: String): List<BgTask> = get("/api/sessions/$id/tasks")
     suspend fun events(id: String, before: Long, limit: Int): EventPage = get("/api/sessions/$id/events?before=$before&limit=$limit")
     /** null = no output yet (404). */
@@ -116,7 +118,7 @@ class RelayApi private constructor(val base: String) {
     // ponytail: blocking execute() on IO, not cancellable mid-flight; switch to enqueue if that matters.
     private suspend fun call(path: String, body: JsonElement?, method: String = "POST", client: OkHttpClient = http): String = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(base + path)
-        if (body != null) req.method(method, body.toString().toRequestBody(jsonType))
+        if (body != null) req.method(method, body.toString().toRequestBody(jsonType)) else if (method != "POST") req.method(method, null)
         client.newCall(req.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) {

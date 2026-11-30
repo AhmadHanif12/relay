@@ -68,7 +68,7 @@ function tree(sessions: Session[]) {
   return { roots: sessions.filter((s) => !s.parent_id || !ids.has(s.parent_id)), kids };
 }
 
-type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void; onRename: (s: Session) => void; folder?: boolean };
+type Ctx = { m: Machine; home?: string; stagger: boolean; kids: Map<string, Session[]>; onStop: (s: Session) => void; onArchive: (s: Session) => void; onDelete: (s: Session) => void; onRename: (s: Session) => void; folder?: boolean };
 
 function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: boolean; stagger: boolean }) {
   const home = useHome(m.url);
@@ -87,6 +87,13 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
     try { await relay(m.url).archive(s.id); toast('Archived', { description: s.title, duration: 2000 }); }
     catch (e) { toast.error((e as Error).message); qc.invalidateQueries({ queryKey: key }); }
   };
+  const remove = async (s: Session) => {
+    if (!confirm(`Delete "${s.title}"${kids.get(s.id)?.length ? ' and its sub-sessions' : ''}? Its chat and images are removed for good.`)) return;
+    qc.setQueryData<Session[]>(key, (old) => old?.filter((x) => x.id !== s.id && x.parent_id !== s.id));
+    buzz();
+    try { await relay(m.url).remove(s.id); toast('Deleted', { description: s.title, duration: 2000 }); }
+    catch (e) { toast.error(`Couldn't delete: ${(e as Error).message}`); qc.invalidateQueries({ queryKey: key }); }
+  };
   const [renaming, setRenaming] = useState<Session | null>(null);
   const rename = async (s: Session, title: string) => {
     setRenaming(null);
@@ -102,7 +109,7 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
     </Sheet>
   );
   const stop = async (s: Session) => { buzz(); await relay(m.url).interrupt(s.id).catch((e) => toast.error(e.message)); q.refetch(); };
-  const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive, onRename: setRenaming };
+  const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive, onDelete: remove, onRename: setRenaming };
   const rows = (list: Session[], offset = 0) => list.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={ctx} />);
 
   if (multi) {
@@ -245,9 +252,9 @@ const RowSkeleton = () => (
   </div>
 );
 
-const ACTIONS_W = 228;
+const ACTIONS_W = 304;
 
-function Row({ s, c: { m, home, onStop, onArchive, onRename, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
+function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
   const models = useModels(m.url);
   const run = s.status === 'running';
   const [scope, animate] = useAnimate();
@@ -268,6 +275,9 @@ function Row({ s, c: { m, home, onStop, onArchive, onRename, folder }, child }: 
         </button>
         <button onClick={() => onArchive(s)} className="flex flex-1 flex-col items-center justify-center gap-1 bg-rust text-xs font-semibold text-white">
           <Icon.Archive />Archive
+        </button>
+        <button onClick={() => { snap(false); onDelete(s); }} className="flex flex-1 flex-col items-center justify-center gap-1 bg-bad text-xs font-semibold text-white">
+          <Icon.Trash />Delete
         </button>
       </div>
       <motion.a ref={scope} href={`#/m/${m.id}/s/${s.id}`} draggable={false}

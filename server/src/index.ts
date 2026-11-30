@@ -3,12 +3,13 @@ import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
+import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events, slim } from './db.js';
 import { HOME, insideRoot, listDirs } from './fsguard.js';
-import { sendPrompt, interrupt, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
+import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList } from './commands.js';
 
@@ -72,7 +73,7 @@ app.addHook('onRequest', async (req, reply) => {
   if (origin) {
     if (!goodOrigin(origin)) return deny('origin', { origin });
     reply.header('access-control-allow-origin', origin).header('vary', 'origin')
-      .header('access-control-allow-methods', 'GET,POST,PATCH,OPTIONS').header('access-control-allow-headers', 'content-type');
+      .header('access-control-allow-methods', 'GET,POST,PATCH,DELETE,OPTIONS').header('access-control-allow-headers', 'content-type');
     if (req.method === 'OPTIONS') return reply.code(204).send();
   }
   // No Origin on cross-site GETs (<img>, no-cors fetch), but browsers mark them: only plain page navigations may come from elsewhere.
@@ -247,6 +248,13 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
 });
 
+// Delete for good: the session, its sub-sessions, their history and the images only they used.
+app.delete('/api/sessions/:id', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  return { ok: true, ...(await removeTree(id)) };
+});
+
 // Older history, a page at a time: drawable events before ?before=seq; `before` in the reply is the next cursor (0 = start reached).
 const pageSize = (v: unknown) => Math.min(500, Math.max(1, Number(v) || 150));
 app.get('/api/sessions/:id/events', async (req, reply) => {
@@ -299,6 +307,9 @@ if (existsSync(webDist)) {
 // connect and fake the owner header. Otherwise loopback TCP (Windows, dev).
 const SOCKET = process.env.RELAY_SOCKET;
 if (SOCKET) {
+  // Remove only a stale socket: if something answers on it, another Relay owns it.
+  const live = await new Promise<boolean>((res) => { const c = connect(SOCKET).once('connect', () => { c.destroy(); res(true); }).once('error', () => res(false)); });
+  if (live) { app.log.error({ socket: SOCKET }, 'another Relay is already listening on this socket; unset RELAY_SOCKET or pick another path'); process.exit(1); }
   rmSync(SOCKET, { force: true });
   const mask = process.umask(0o177);
   try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }

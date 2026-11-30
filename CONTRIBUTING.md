@@ -28,12 +28,12 @@ npm test -w server
 
 ```bash
 cd server
-RELAY_DATA=/tmp/relay-dev PORT=8789 npx tsx src/index.ts
-tailscale serve --bg --https=8443 http://127.0.0.1:8789   # reach it from your phone at https://<machine>.<tailnet>.ts.net:8443
-tailscale serve --https=8443 off                          # when done
+env -u RELAY_SOCKET RELAY_DATA=/tmp/relay-dev PORT=8789 npx tsx src/index.ts   # never share the real server's socket
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8789   # reach it from your phone at https://<machine>.<tailnet>.ts.net:8443
+sudo tailscale serve --https=8443 off                          # when done
 ```
 
-Restarting the real `relay` service ends every running session, including any you are using to work on Relay.
+(`sudo` because the real server is served from a socket, which only root may change.) Restarting the real `relay` service ends every running session, including any you are using to work on Relay.
 
 **Web:** `npm run dev -w web` (Vite on :5173, proxies to :8787 with your Tailscale login as the owner header).
 

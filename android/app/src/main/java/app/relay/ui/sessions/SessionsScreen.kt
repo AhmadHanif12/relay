@@ -32,6 +32,8 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
@@ -160,6 +162,23 @@ class SessionsViewModel : ViewModel() {
         }
     }
 
+    fun delete(s: Session) {
+        archived += s.key
+        byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.filter { it.key != s.key && it.parentId != s.id }) }
+        viewModelScope.launch {
+            try {
+                Machines[s.machineId].api.delete(s.id)
+                toasts.trySend("Deleted")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                archived -= s.key
+                toasts.trySend("Couldn't delete: ${e.message ?: "unknown error"}")
+                load()
+            }
+        }
+    }
+
     /** Optimistic; a failed PATCH toasts and reloads. */
     fun rename(s: Session, title: String) {
         byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.map { if (it.key == s.key) it.copy(title = title) else it }) }
@@ -220,6 +239,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
     var openRow by remember { mutableStateOf<String?>(null) }
     var menuFor by remember { mutableStateOf<Session?>(null) }   // long-pressed row
     var renaming by remember { mutableStateOf<Session?>(null) }
+    var deleting by remember { mutableStateOf<Session?>(null) }  // asks before deleting for good
     val onMenu: (Session) -> Unit = { menuFor = it }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val isOpen: (Session) -> Boolean = { it.key in vm.expanded }
@@ -389,7 +409,14 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: () -> Unit, onMachines: () 
         }
 
         menuFor?.let { s ->
-            SessionMenu(s, onDismiss = { menuFor = null }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) })
+            SessionMenu(s, onDismiss = { menuFor = null }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) }, onDelete = { deleting = s })
+        }
+        deleting?.let { s ->
+            AlertDialog(onDismissRequest = { deleting = null }, containerColor = Relay.Ivory,
+                title = { Text("Delete this session?", style = Type.sheetTitle, color = Relay.Ink) },
+                text = { Text("\"${s.label}\", its sub-sessions, chat history and images are removed from the computer for good. This can't be undone.", style = Type.small, color = Relay.Body) },
+                confirmButton = { TextButton(onClick = { deleting = null; vm.delete(s) }) { Text("Delete", color = Relay.Bad, fontWeight = FontWeight.SemiBold) } },
+                dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel", color = Relay.Ink) } })
         }
         renaming?.let { s -> RenameSheet(s.label, onDismiss = { renaming = null }) { vm.rename(s, it) } }
 
@@ -616,10 +643,10 @@ private fun SessionRow(
     }
 }
 
-/** Long-press menu: Rename, Stop (when running), Archive. */
+/** Long-press menu: Rename, Stop (when running), Archive, Delete. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit) {
+private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit, onStop: () -> Unit, onArchive: () -> Unit, onDelete: () -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
@@ -628,14 +655,14 @@ private fun SessionMenu(s: Session, onDismiss: () -> Unit, onRename: () -> Unit,
         Text(s.label, style = Type.sheetTitle, color = Relay.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().card()) {
-            val rows = listOfNotNull("Rename" to onRename, if (s.running) "Stop" to onStop else null, "Archive" to onArchive)
+            val rows = listOfNotNull("Rename" to onRename, if (s.running) "Stop" to onStop else null, "Archive" to onArchive, "Delete" to onDelete)
             rows.forEachIndexed { i, (label, act) ->
                 if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                 Text(label, Modifier.fillMaxWidth().stagger(i).pressable {
                     haptic(HapticFeedbackType.TextHandleMove)
                     scope.hideThen(state) { onDismiss(); act() }
                 }.heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 15.dp),
-                    style = Type.rowTitle.copy(color = if (label == "Archive") Relay.Bad else Relay.Ink))
+                    style = Type.rowTitle.copy(color = if (label == "Delete") Relay.Bad else Relay.Ink))
             }
         }
     }
