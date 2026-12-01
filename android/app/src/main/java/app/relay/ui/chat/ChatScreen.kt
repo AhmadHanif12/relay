@@ -515,6 +515,15 @@ private fun SettingsSheet(
                     sheetScope.launch { runCatching { api.prompt(s.id, "/compact") }; onDismiss() }
                 }
             }
+            // Same conversation in a terminal on the computer: the CLI resumes it by its own id.
+            s.sdkSessionId?.let { sid ->
+                SectionLabel("Continue on your computer", Modifier.padding(top = 10.dp))
+                Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Run this in a terminal on the computer to pick up this conversation there. Use one place at a time so the two don't drift apart.",
+                        style = Type.small.copy(lineHeight = 18.sp))
+                    app.relay.ui.machines.CommandBox("cd \"${s.cwd}\"; " + if (s.agent == "codex") "codex resume $sid" else "claude --resume $sid")
+                }
+            }
             SectionLabel("Plan usage", Modifier.padding(top = 10.dp))
             Column(Modifier.fillMaxWidth().card().padding(14.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 val p = plan

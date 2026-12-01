@@ -115,8 +115,12 @@ class MainActivity : ComponentActivity() {
                             composable("sessions") {
                                 CompositionLocalProvider(LocalNavScope provides this) {
                                     SessionsScreen(onOpen = { nav.navigate("chat/${it.machineId}/${it.id}") }, onNew = { m, cwd -> nav.navigate(if (m == null) "new" else "new?machine=$m&cwd=${android.net.Uri.encode(cwd)}") },
-                                        onMachines = { nav.navigate("machines") })
+                                        onMachines = { nav.navigate("machines") }, onResume = { nav.navigate("resume") })
                                 }
+                            }
+                            composable("resume") {
+                                app.relay.ui.sessions.ResumeScreen(onBack = { nav.popBackStack() },
+                                    onOpen = { m, id -> nav.navigate("chat/$m/$id") { popUpTo("sessions") } })
                             }
                             composable("new?machine={machine}&cwd={cwd}", listOf(
                                 navArgument("machine") { nullable = true }, navArgument("cwd") { nullable = true },

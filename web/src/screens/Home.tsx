@@ -60,11 +60,13 @@ export default function Home() {
         </main>
       </PullToRefresh>}
 
-      {!searching && <motion.a href="#/new" {...press} initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
-        className="absolute right-5 flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_4px_16px_rgba(180,83,47,.32)]"
-        style={{ bottom: 'max(28px, calc(env(safe-area-inset-bottom) + 12px))' }}>
-        <Icon.Plus />New session
-      </motion.a>}
+      {!searching && <motion.div initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
+        className="absolute right-5 flex items-center gap-2.5" style={{ bottom: 'max(28px, calc(env(safe-area-inset-bottom) + 12px))' }}>
+        {machines.length > 0 && <motion.a href="#/resume" {...press} className="flex h-13 items-center rounded-full border border-line bg-surface px-5 text-[15px] font-semibold text-ink shadow-[0_4px_16px_rgb(var(--shadow-color)/.08)]">Resume</motion.a>}
+        <motion.a href="#/new" {...press} className="flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_4px_16px_rgba(180,83,47,.32)]">
+          <Icon.Plus />New session
+        </motion.a>
+      </motion.div>}
     </div>
   );
 }
@@ -362,3 +364,44 @@ export const RunningRing = () => (
     </motion.span>
   </>
 );
+
+/** Claude Code sessions started outside Relay on every machine, searchable; picking one brings it into Relay. */
+export function Resume() {
+  const machines = useMachines((s) => s.machines);
+  const multi = machines.length > 1;
+  const [query, setQuery] = useState('');
+  const [q, setQ] = useState('');
+  useEffect(() => { const t = setTimeout(() => setQ(query.trim()), 250); return () => clearTimeout(t); }, [query]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const rs = useQueries({ queries: machines.map((m) => ({ queryKey: [m.url, 'outside', q], queryFn: () => relay(m.url).outsideSessions(q), staleTime: 5000 })) });
+  const hits = rs.flatMap((r, i) => (r.data ?? []).map((o) => ({ o, m: machines[i] }))).sort((a, b) => b.o.updated_at - a.o.updated_at);
+  const open = async (m: Machine, id: string) => {
+    setBusy(id);
+    try { const s = await relay(m.url).resumeOutside(id); location.hash = `#/m/${m.id}/s/${s.id}`; }
+    catch (e) { toast.error((e as Error).message); setBusy(null); }
+  };
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex items-center pt-5 pr-2 pb-1 pl-4" style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}>
+        <SearchBar value={query} onChange={setQuery} placeholder="Search terminal sessions" onClose={() => history.back()} />
+      </header>
+      <p className="px-5 py-2 text-[13px] text-muted">Claude Code sessions from your terminal or desktop app. Close it there before continuing here.</p>
+      <main className="no-scrollbar flex flex-1 flex-col overflow-y-auto px-5 pb-10">
+        {rs.some((r) => r.isPending) && !hits.length ? <List><Skeleton className="m-3.5 h-10" /><Skeleton className="m-3.5 h-10" /></List>
+          : !hits.length ? <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">
+            {rs.length && rs.every((r) => r.isError) ? `Couldn't load: ${(rs[0].error as Error)?.message ?? 'error'}` : q ? `Nothing matches "${q}".` : 'No sessions outside Relay yet.'}</p>
+          : <List>{hits.map(({ o, m }) => (
+            <button key={`${m.id}/${o.id}`} disabled={!!busy} onClick={() => open(m, o.id)}
+              className={cn('flex flex-col gap-0.5 bg-surface p-3.5 text-left text-ink active:bg-paper', busy && busy !== o.id && 'opacity-50')}>
+              <span className="flex w-full items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[14.5px] font-medium"><Mark text={o.title} q={q} /></span>
+                <span className="shrink-0 text-xs text-muted tabular-nums">{busy === o.id ? 'Opening…' : ago(o.updated_at)}</span>
+              </span>
+              <span className="w-full truncate font-mono text-[11.5px] text-muted">{o.source}{multi ? ` · ${machineName(m)}` : ''} · {o.cwd}</span>
+              {o.snippet && <span className="line-clamp-2 text-[13px] text-body"><Mark text={o.snippet} q={q} /></span>}
+            </button>
+          ))}</List>}
+      </main>
+    </div>
+  );
+}

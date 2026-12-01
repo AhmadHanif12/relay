@@ -379,7 +379,7 @@ private fun Step(n: Int, text: String, extra: (@Composable () -> Unit)? = null) 
 }
 
 @Composable
-private fun CommandBox(cmd: String, share: String) {
+fun CommandBox(cmd: String, share: String? = null) {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val haptic = rememberHaptics()
@@ -392,7 +392,7 @@ private fun CommandBox(cmd: String, share: String) {
                 clipboard.setText(AnnotatedString(cmd)); haptic(HapticFeedbackType.TextHandleMove)
                 copied = true; scope.launch { delay(1500); copied = false }
             }
-            CodeAction(G.SHARE, "Send to computer", Relay.CodeText) {
+            if (share != null) CodeAction(G.SHARE, "Send to computer", Relay.CodeText) {
                 ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, share), "Send the install command"))
             }
         }

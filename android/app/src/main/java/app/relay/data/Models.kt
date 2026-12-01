@@ -27,6 +27,7 @@ data class Session(
     val waiting: JsonElement? = null,
     val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
     val agent: String = "claude",            // claude | codex
+    @SerialName("sdk_session_id") val sdkSessionId: String? = null, // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
     val running get() = status == "running"
@@ -39,6 +40,11 @@ data class Session(
 
 @Serializable
 data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
+
+/** A Claude Code session started outside Relay (terminal, desktop app), from GET /api/outside-sessions. */
+@Serializable
+data class Outside(val id: String, val title: String, val cwd: String, val source: String,
+    @SerialName("updated_at") val updatedAt: Long, val snippet: String? = null)
 
 /** Another computer of the owner on the tailnet (`/api/peers`); it may or may not run Relay. */
 @Serializable

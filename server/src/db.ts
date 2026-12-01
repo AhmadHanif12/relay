@@ -62,6 +62,8 @@ const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, status, created_at, updated_at)
     VALUES (@id, @parent_id, NULL, @cwd, @title, @agent, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
+  bySdk: db.prepare(`SELECT * FROM sessions WHERE sdk_session_id = ? ORDER BY created_at LIMIT 1`),
+  sdkIds: db.prepare(`SELECT sdk_session_id AS s FROM sessions WHERE sdk_session_id IS NOT NULL`),
   list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
   archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
   children: db.prepare(`SELECT * FROM sessions WHERE parent_id = ? ORDER BY created_at`),
@@ -87,6 +89,8 @@ export const sessions = {
     q.insert.run({ parent_id: null, agent: 'claude', ...s, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
+  bySdk: (sdkId: string) => q.bySdk.get(sdkId) as Session | undefined,
+  sdkIds: () => new Set((q.sdkIds.all() as { s: string }[]).map((r) => r.s)),
   list: () => q.list.all() as Session[],
   archive: (id: string) => q.archive.run(id).changes > 0,
   children: (id: string) => q.children.all(id) as Session[],

@@ -12,6 +12,7 @@ import { ContextView, ContextReportCard, parseContextReport, type ContextReport 
 import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
 import { effortOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
+import { CodeBox } from '@/screens/Machines';
 import { useMachine, type Machine } from '@/machines';
 import { useAttachments, AttachButton, Thumbs, ImageGrid, uploadUrl } from '@/components/images';
 import { useChat, openSession, closeSession, addPending, arrived, loadOlder, loadAll, type RelayEvent } from '@/store';
@@ -652,6 +653,11 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
                 <PickerRow label="Compact conversation" value="" hint="Summarize earlier messages to free up context"
                   onClick={async () => { await relay(base).prompt(session.id, '/compact').catch((e) => toast.error((e as Error).message)); onOpenChange(false); }} />
               </div>
+              {session.sdk_session_id && <section className="flex flex-col gap-2">
+                <h2 className="section-label">Continue on your computer</h2>
+                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Use one place at a time so the two don't drift apart.</p>
+                <CodeBox cmd={`cd "${session.cwd}"; ${session.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${session.sdk_session_id}`} />
+              </section>}
               <UsageCard base={base} open={open} agent={session.agent ?? 'claude'} />
             </div>
           ) : (

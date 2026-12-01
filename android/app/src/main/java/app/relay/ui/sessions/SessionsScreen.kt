@@ -220,7 +220,7 @@ private val ACTIONS_W = 152.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: String?) -> Unit, onMachines: () -> Unit) {
+fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: String?) -> Unit, onMachines: () -> Unit, onResume: () -> Unit) {
     val vm: SessionsViewModel = viewModel()
     val machines by Machines.list.collectAsState()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -418,7 +418,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
             }
         }
 
-        // New session pill
+        // Resume (sessions from the terminal) + New session pills
         if (!searching) Row(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
@@ -426,7 +426,15 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                 .graphicsLayer {
                     val v = fabIn.value
                     translationY = (1f - v) * 100.dp.toPx(); alpha = v.coerceIn(0f, 1f)
-                }
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+        if (machines.isNotEmpty()) Text("Resume", color = Relay.Ink, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.pressable(onClick = onResume).glow(Relay.Line).background(Relay.Surface, CircleShape)
+                .border(1.dp, Relay.Line, CircleShape).height(52.dp).wrapContentHeight().padding(horizontal = 20.dp))
+        Row(
+            Modifier
                 .pressable(onClick = if (machines.isEmpty()) onMachines else ({ onNew(null, null) }))
                 .glow(Relay.Rust)
                 .background(Relay.Rust, CircleShape)
@@ -437,6 +445,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
         ) {
             Glyph(Color.White, 18.dp, plusPath)
             Text(if (machines.isEmpty()) "Add a machine" else "New session", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
         }
 
         menuFor?.let { s ->
@@ -870,5 +879,68 @@ private fun Welcome(onMachines: () -> Unit, modifier: Modifier) {
         Text("Connect your computer", style = Type.sheetTitle, color = Relay.Ink)
         Text("Relay runs coding sessions on your own computer. Install the Relay server there, then add its address here.", style = Type.small.copy(fontSize = 14.sp, lineHeight = 20.sp))
         PrimaryButton("Add a machine", onClick = onMachines)
+    }
+}
+
+/**
+ * Claude Code sessions started outside Relay (terminal, desktop app) on every machine, newest first,
+ * searchable. Picking one brings it into Relay and opens the chat; the server resumes the same conversation.
+ */
+@Composable
+fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> Unit) {
+    val machines by Machines.list.collectAsState()
+    val multi = machines.size > 1
+    var query by rememberSaveable { mutableStateOf("") }
+    val q = query.trim()
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val results by produceState<List<Pair<Machine, app.relay.data.Outside>>?>(null, q, machines) {
+        value = null; error = null
+        if (q.isNotEmpty()) delay(250)
+        val each = coroutineScope { machines.map { m -> async { runCatching { m.api.outsideSessions(q).map { m to it } } } }.awaitAll() }
+        if (each.isNotEmpty() && each.all { it.isFailure }) error = each.first().exceptionOrNull()?.message ?: "Couldn't load sessions"
+        value = each.flatMap { it.getOrDefault(emptyList()) }.sortedByDescending { it.second.updatedAt }
+    }
+    Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
+        SearchBar(query, { query = it }, "Search terminal sessions", onClose = onBack,
+            Modifier.statusBarsPadding().padding(start = 16.dp, end = 8.dp, top = 20.dp, bottom = 4.dp))
+        Text("Claude Code sessions from your terminal or desktop app. Close it there before continuing here.",
+            style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        val list = results
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp,
+            bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())) {
+            when {
+                list == null -> item("sk") { SkeletonCard(3, Modifier) }
+                list.isEmpty() -> item("none") {
+                    Text(error?.let { "Couldn't load: $it" } ?: if (q.isEmpty()) "No sessions outside Relay yet." else "Nothing matches \"$q\".",
+                        style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.fillMaxWidth().card().padding(16.dp))
+                }
+                else -> itemsIndexed(list, key = { _, (m, o) -> m.id + o.id }) { i, (m, o) ->
+                    Column(Modifier.animateItem().fillMaxWidth().cardSlice(i == 0, i == list.lastIndex)
+                        .pressable(busy == null) {
+                            busy = o.id
+                            scope.launch {
+                                runCatching { m.api.resumeOutside(o.id) }
+                                    .onSuccess { onOpen(m.id, it.id) }
+                                    .onFailure { error = it.message ?: "Couldn't resume" }
+                                busy = null
+                            }
+                        }
+                        .graphicsLayer { alpha = if (busy != null && busy != o.id) 0.5f else 1f }
+                        .padding(horizontal = 16.dp, vertical = 13.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(highlight(o.title, q), Modifier.weight(1f), style = Type.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(if (busy == o.id) "Opening…" else ago(o.updatedAt), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
+                        }
+                        Text(listOfNotNull(o.source, if (multi) m.name else null, o.cwd).joinToString(" · "), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        o.snippet?.let { Text(highlight(it, q), style = Type.small.copy(fontSize = 13.sp, color = Relay.Body), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+            }
+        }
+        if (list != null && list.isNotEmpty()) error?.let {
+            Text(it, style = Type.small.copy(color = Relay.Bad), modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp).navigationBarsPadding())
+        }
     }
 }

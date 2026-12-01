@@ -11,6 +11,7 @@ import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
+import { outsideSessions, outsideSession, outsideEvents, modelAlias } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -134,6 +135,21 @@ app.get('/api/file', async (req, reply) => {
   return reply.header('content-type', mimeOf(f.name)).header('content-length', f.size)
     .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`)
     .header('cache-control', 'private, no-store').send(createReadStream(f.path));
+});
+
+// Claude Code sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
+app.get('/api/outside-sessions', async (req) => outsideSessions(String((req.query as { q?: unknown }).q ?? '').slice(0, 200), sessions.sdkIds()));
+app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const have = sessions.bySdk(id);
+  if (have) return have; // already brought in: open that one
+  const o = await outsideSession(id);
+  if (!o || !insideRoot(o.cwd)) return reply.code(404).send({ error: 'session not found' });
+  const rid = randomUUID();
+  sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: 'acceptEdits', effort: null, compact_window: null, title: o.title });
+  sessions.update(rid, { sdk_session_id: o.id });
+  for (const e of await outsideEvents(o)) events.append(rid, e.type, e.data);
+  return sessions.get(rid);
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));
@@ -362,4 +378,6 @@ if (SOCKET) {
   try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
+// Index outside Claude Code sessions in the background so the first Resume opens fast.
+setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 app.log.info({ owner: OWNER }, 'relay up');

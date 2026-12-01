@@ -1,0 +1,123 @@
+// Claude Code sessions started outside Relay (terminal, desktop app, IDE): list, search and bring one into Relay.
+// Claude Code keeps every conversation as ~/.claude/projects/<folder>/<session id>.jsonl; Relay resumes by that id.
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { insideRoot } from './fsguard.js';
+
+const ROOT = process.env.RELAY_CLAUDE_PROJECTS ?? join(homedir(), '.claude', 'projects');
+const TEXT_CAP = 400_000; // searchable characters kept per session
+
+export type Outside = { id: string; file: string; cwd: string; title: string; source: string; updated_at: number; size: number; text: string; model: string | null };
+
+const cache = new Map<string, Outside | null>(); // file -> parsed (null: not a usable session); refreshed when mtime/size change
+const stamp = new Map<string, string>();
+
+const isWrapper = (t: string) => /^\s*<(command-|local-command-|bash-|system-reminder|user-memory-input|task-notification)/.test(t);
+/** The words a person typed: string content, or the text blocks of a user message without tool results. */
+function promptText(content: unknown): string | null {
+  if (typeof content === 'string') return isWrapper(content) ? null : content;
+  if (!Array.isArray(content) || content.some((b) => b?.type === 'tool_result')) return null;
+  const t = content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
+  return t && !isWrapper(t) ? t : null;
+}
+const replyText = (content: unknown) => Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '';
+
+function parse(file: string, raw: string, mtime: number, size: number): Outside | null {
+  let id = '', cwd = '', source = '', aiTitle = '', first = '', model: string | null = null;
+  const text: string[] = []; let len = 0;
+  for (const line of raw.split('\n')) {
+    // Most lines are tool traffic and attachments; only parse the few kinds we use.
+    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"type":"ai-title"'))) continue;
+    let o: any;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.isSidechain) continue;
+    id ||= o.sessionId ?? '';
+    if (!cwd && o.cwd) cwd = o.cwd;
+    if (!source && o.entrypoint) source = o.entrypoint;
+    if (o.type === 'ai-title' && o.aiTitle) aiTitle = o.aiTitle;
+    const add = (t: string) => { if (len < TEXT_CAP) { text.push(t); len += t.length; } };
+    // A continued session opens with the summary of the previous one: searchable, but not a title.
+    if (o.type === 'user' && !o.isMeta) { const t = promptText(o.message?.content); if (t && !t.startsWith('[Request interrupted')) { if (!t.startsWith('This session is being continued')) first ||= t; add(t); } }
+    if (o.type === 'assistant') { const t = replyText(o.message?.content); if (t) add(t); if (o.message?.model) model = o.message.model; }
+  }
+  if (!id || !cwd || !(first || text.length)) return null;
+  return { id, file, cwd, source, updated_at: mtime, size, model, title: (aiTitle || first || 'Continued session').replace(/\s+/g, ' ').trim().slice(0, 80), text: text.join('\n') };
+}
+
+/** Every outside session, newest first. Files are re-read only when they change. */
+async function all(): Promise<Outside[]> {
+  let dirs: string[] = [];
+  try { dirs = await readdir(ROOT); } catch { return []; }
+  const seen = new Set<string>();
+  for (const d of dirs) {
+    let names: string[] = [];
+    try { names = (await readdir(join(ROOT, d))).filter((n) => n.endsWith('.jsonl')); } catch { continue; }
+    for (const n of names) {
+      const file = join(ROOT, d, n);
+      seen.add(file);
+      try {
+        const st = await stat(file);
+        const key = `${st.mtimeMs}:${st.size}`;
+        if (stamp.get(file) === key) continue;
+        cache.set(file, parse(file, await readFile(file, 'utf8'), Math.round(st.mtimeMs), st.size));
+        stamp.set(file, key);
+      } catch { cache.delete(file); stamp.delete(file); }
+    }
+  }
+  for (const f of cache.keys()) if (!seen.has(f)) { cache.delete(f); stamp.delete(f); }
+  return [...cache.values()].filter((s): s is Outside => !!s).sort((a, b) => b.updated_at - a.updated_at);
+}
+
+const SOURCES: Record<string, string> = { cli: 'Terminal', 'claude-desktop': 'Desktop app', 'claude-vscode': 'VS Code', 'claude-jetbrains': 'JetBrains' };
+const label = (s: string) => SOURCES[s] ?? (s ? s.replace(/^claude-/, '').replace(/^\w/, (c) => c.toUpperCase()) : 'Terminal');
+
+function snippet(text: string, at: number) {
+  const s = Math.max(0, at - 40);
+  return (s > 0 ? '…' : '') + text.slice(s, at + 80).replace(/\*\*|`|^#+ |\|/gm, '').replace(/\s+/g, ' ').trim() + (at + 80 < text.length ? '…' : '');
+}
+
+/** Sessions not made by Relay (SDK entry points are apps like Relay; `inRelay` = ids Relay already runs), matching `q`. */
+export async function outsideSessions(q: string, inRelay: Set<string>, limit = 60) {
+  const needle = q.trim().toLowerCase();
+  const out = [];
+  for (const s of await all()) {
+    if (s.source.startsWith('sdk') || inRelay.has(s.id) || !insideRoot(s.cwd)) continue;
+    let sn: string | null = null;
+    if (needle) {
+      const inTitle = s.title.toLowerCase().includes(needle) || s.cwd.toLowerCase().includes(needle);
+      const at = s.text.toLowerCase().indexOf(needle);
+      if (!inTitle && at < 0) continue;
+      if (at >= 0) sn = snippet(s.text, at);
+    }
+    out.push({ id: s.id, title: s.title, cwd: s.cwd, source: label(s.source), updated_at: s.updated_at, snippet: sn });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export async function outsideSession(id: string) {
+  return (await all()).find((s) => s.id === id && !s.source.startsWith('sdk')) ?? null;
+}
+
+/** The conversation as Relay events: prompts as relay_prompt, Claude's messages and tool results as the SDK shapes Relay stores. */
+export async function outsideEvents(s: Outside): Promise<{ type: string; data: unknown }[]> {
+  const ev: { type: string; data: unknown }[] = [];
+  for (const line of (await readFile(s.file, 'utf8')).split('\n')) {
+    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"'))) continue;
+    let o: any;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.isSidechain || o.isMeta || !o.message) continue;
+    if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: s.id } });
+    else {
+      const t = promptText(o.message.content);
+      if (t) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' } });
+      else if (Array.isArray(o.message.content) && o.message.content.some((b: any) => b?.type === 'tool_result'))
+        ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: s.id } });
+    }
+  }
+  return ev;
+}
+
+/** "claude-sonnet-5-5" -> "sonnet"; Relay stores Claude models as aliases. */
+export const modelAlias = (m: string | null) => (m && ['opus', 'sonnet', 'haiku', 'fable'].find((a) => m.includes(a))) || 'opus';
