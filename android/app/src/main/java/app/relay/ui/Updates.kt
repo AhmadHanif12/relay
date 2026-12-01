@@ -124,8 +124,15 @@ fun UpdateSection() {
         }
         (s as? State.Downloading)?.let { ProgressLine(it.progress, Modifier.padding(top = 12.dp, end = 4.dp)) }
         (s as? State.Ready)?.notes?.lines()?.map { it.trim().removePrefix("- ") }?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }?.let { notes ->
+            // Release notes: first lines, "Show more" opens the rest in place.
+            var open by remember(notes) { mutableStateOf(false) }
+            var cut by remember(notes) { mutableStateOf(false) }
             Text(notes.joinToString("\n") { "• $it" }, Modifier.padding(top = 10.dp, end = 4.dp), style = Type.small.copy(lineHeight = 18.sp, color = Relay.Body),
-                maxLines = 6, overflow = TextOverflow.Ellipsis)
+                maxLines = if (open) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
+                onTextLayout = { if (!open) cut = it.hasVisualOverflow })
+            if (cut || open) Text(if (open) "Show less" else "Show more",
+                Modifier.padding(top = 4.dp).clip(RoundedCornerShape(8.dp)).pressable { open = !open }.padding(vertical = 6.dp, horizontal = 2.dp),
+                style = Type.small.copy(fontWeight = FontWeight.SemiBold, color = Relay.RustText))
         }
     }
 }
