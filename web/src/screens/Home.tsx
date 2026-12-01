@@ -343,7 +343,7 @@ function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder },
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
-          <span className="rounded-full bg-paper px-2 py-0.5 text-[11.5px] font-medium text-body">{modelLabel(models, s.model)}</span>
+          <span className="rounded-full bg-paper px-2 py-0.5 text-[11.5px] font-medium text-body">{s.agent === 'codex' ? `Codex · ${s.model}` : modelLabel(models, s.model)}</span>
           <span className="text-xs text-muted tabular-nums">{ago(s.updated_at)}</span>
         </div>
       </motion.a>

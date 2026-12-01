@@ -1,19 +1,25 @@
 // Codex sessions: one `codex app-server` per machine, spoken to over its JSON-RPC WebSocket.
 // Codex's thread items are written into the session log in the same shapes Claude Code produces
 // (assistant text, tool_use / tool_result, result), so the apps draw both agents with one reducer.
-// The server listens on loopback with a token, so a laptop can attach to the same live threads:
-//   ssh -L 8790:127.0.0.1:8790 <this machine>, then: codex --remote ws://127.0.0.1:8790 --remote-auth-token-env TOKEN
+// Linux/macOS: the server listens on a unix socket only this user can open (Codex keeps it in a 0700 dir),
+// so a laptop can attach to the same live threads over SSH:
+//   ssh -N -L /tmp/relay-codex.sock:<relay data dir>/codex.sock <this machine>
+//   codex --remote unix:///tmp/relay-codex.sock
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import WebSocket from 'ws';
 import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
+const UNIX = process.platform !== 'win32';
+export const SOCKET = join(dataDir, 'codex.sock');
 const PORT = Number(process.env.RELAY_CODEX_PORT) || 8790;
-const WS_URL = `ws://127.0.0.1:${PORT}`;
 const TOKEN_FILE = join(dataDir, 'codex.token');
+// ponytail: Windows gets loopback TCP + a token, as Relay itself does there; another local account could squat the port first.
+const LISTEN = UNIX ? ['--listen', `unix://${SOCKET}`] : ['--listen', `ws://127.0.0.1:${PORT}`, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE];
 
 // Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a mode change applies to the next one.
 const WRITE = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
@@ -32,59 +38,62 @@ let conn: Promise<Rpc> | undefined;
 let child: ChildProcess | undefined;
 let stderrTail = '';
 
-/** The token a client needs to attach to this machine's Codex server. Created once, readable only by this user. */
-export function token(): string {
+/** Windows only: the token a client needs for the loopback port. Created once, readable only by this user. */
+function token(): string {
   if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, randomBytes(24).toString('hex'), { mode: 0o600 });
   return readFileSync(TOKEN_FILE, 'utf8').trim();
 }
 
-const ready = () => fetch(`http://127.0.0.1:${PORT}/readyz`).then((r) => r.ok, () => false);
+const dial = () => new Promise<WebSocket | null>((res) => {
+  const ws = UNIX ? new WebSocket(`ws+unix://${SOCKET}:/`) : new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Authorization: `Bearer ${token()}` } });
+  ws.once('open', () => res(ws));
+  ws.once('error', () => res(null));
+});
 const connect = () => (conn ??= open().catch((e) => { conn = undefined; throw e; }));
 
 async function open(): Promise<Rpc> {
-  const tok = token();
-  // ponytail: an app-server already on the port (left by a dev run) is reused; it must hold the same token.
-  if (!(await ready())) {
+  // On a unix socket, a server that answers is this user's own (left by a dev run or a restart): reuse it.
+  let ws = UNIX ? await dial() : null;
+  if (!ws) {
+    if (UNIX) rmSync(SOCKET, { force: true });
+    if (!UNIX) token();
     stderrTail = '';
-    const p = spawn(BIN, ['app-server', '--listen', WS_URL, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const p = spawn(BIN, ['app-server', ...LISTEN], { stdio: ['ignore', 'ignore', 'pipe'] });
     child = p;
     p.stderr!.on('data', (d) => { stderrTail = (stderrTail + d).slice(-2000); });
-    const exited = new Promise<void>((r) => p.once('exit', () => { if (child === p) child = undefined; r(); }));
     p.once('error', (e) => { stderrTail += String(e); });
-    let up = false;
-    for (let i = 0; i < 60 && !up && child === p; i++) up = await Promise.race([new Promise<boolean>((r) => setTimeout(() => ready().then(r), 250)), exited.then(() => false)]);
-    if (!up) { p.kill(); throw new Error(`Codex didn't start (${BIN} app-server). ${stderrTail.trim().split('\n').pop() ?? ''}`.trim()); }
+    p.once('exit', () => { if (child === p) child = undefined; });
+    for (let i = 0; i < 60 && !ws && child === p; i++) { await new Promise((r) => setTimeout(r, 250)); ws = await dial(); }
+    if (!ws) { p.kill(); throw new Error(`Codex didn't start (${BIN} app-server). ${stderrTail.trim().split('\n').pop() ?? ''}`.trim()); }
   }
-  // Node's WebSocket (undici) takes headers as a second-argument option.
-  const ws = new WebSocket(WS_URL, { headers: { Authorization: `Bearer ${tok}` } } as never);
-  await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error('Could not connect to Codex')); });
+  const sock = ws;
   let next = 0;
   const waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
   const rpc: Rpc = {
     call: (method, params) => new Promise((res, rej) => {
-      if (ws.readyState !== WebSocket.OPEN) return rej(new Error('Codex connection closed'));
-      const id = ++next; waiting.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params }));
+      if (sock.readyState !== WebSocket.OPEN) return rej(new Error('Codex connection closed'));
+      const id = ++next; waiting.set(id, { res, rej }); sock.send(JSON.stringify({ id, method, params }));
     }),
-    reply: (id, result, error) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(error ? { id, error } : { id, result })); },
+    reply: (id, result, error) => { if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(error ? { id, error } : { id, result })); },
   };
-  ws.onmessage = (ev) => {
+  sock.on('message', (data) => {
     let m: any;
-    try { m = JSON.parse(String(ev.data)); } catch { return; }
+    try { m = JSON.parse(String(data)); } catch { return; }
     if (m.id !== undefined && !m.method) {
       const w = waiting.get(m.id); waiting.delete(m.id);
       return m.error ? w?.rej(new Error(m.error.message ?? 'Codex error')) : w?.res(m.result);
     }
     if (m.id !== undefined) return onRequest(rpc, m.id, m.method, m.params ?? {});
     onNotify(m.method, m.params ?? {});
-  };
-  ws.onclose = () => {
+  });
+  sock.on('close', () => {
     conn = undefined;
     for (const w of waiting.values()) w.rej(new Error('Codex connection closed'));
     waiting.clear();
     lost();
-  };
+  });
   await rpc.call('initialize', { clientInfo: { name: 'relay', title: 'Relay', version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } });
-  ws.send(JSON.stringify({ method: 'initialized' }));
+  sock.send(JSON.stringify({ method: 'initialized' }));
   return rpc;
 }
 
@@ -126,6 +135,8 @@ export async function send(sessionId: string, text: string, images: Image[]) {
     if (!s) return;
     const rpc = await connect();
     const t = await load(rpc, s);
+    // The apps' "Compact conversation" sends /compact, a Claude Code command; Codex has its own call.
+    if (text.trim() === '/compact' && !images.length && !t.turnId) { await rpc.call('thread/compact/start', { threadId: t.threadId }); return; }
     const input = [
       ...images.map((i) => ({ type: 'localImage', path: uploadPath(i) })),
       ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
@@ -175,6 +186,18 @@ export function modelList(): Promise<CodexModel[]> {
   return models;
 }
 
+/** ChatGPT plan limits for Codex, in the shape of Claude's plan usage. null = unknown (not a ChatGPT login, or Codex down). */
+export async function planUsage() {
+  try {
+    const r = (await (await connect()).call('account/rateLimits/read')).rateLimits;
+    const label = (mins: number) => (mins === 300 ? 'Current session (5 hours)' : mins === 10080 ? 'This week' : mins % 1440 ? `${mins / 60} hours` : `${mins / 1440} days`);
+    const windows = [r?.primary, r?.secondary].filter((w) => w && w.usedPercent != null).map((w) => ({
+      label: label(w.windowDurationMins), used: Math.round(w.usedPercent), resetsAt: w.resetsAt ? new Date(w.resetsAt * 1000).toISOString() : null,
+    }));
+    return { plan: r?.planType ?? null, windows };
+  } catch { return null; }
+}
+
 // ---------------------------------------------------------------- Codex -> Relay events
 const assistant = (t: Thread, content: unknown[]) =>
   emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
@@ -205,6 +228,7 @@ function use(t: Thread, item: any) {
 function started(t: Thread, item: any) {
   t.items.set(item.id, item);
   if (item.type === 'agentMessage') partial(t.sessionId, { type: 'message_start' });
+  else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
   else use(t, item);
 }
 
@@ -234,6 +258,8 @@ function completed(t: Thread, item: any) {
     case 'webSearch':
       use(t, item);
       return toolResult(t, item.id, '', false);
+    case 'contextCompaction':
+      return emit(t.sessionId, 'relay_compact', { state: 'success' });
   }
 }
 
@@ -271,7 +297,12 @@ function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
   const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown) =>
-    asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => { asks.delete(id); rpc.reply(id, answer(a)); }));
+    asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => {
+      asks.delete(id);
+      rpc.reply(id, answer(a));
+      // Codex's decline carries no text: the reason the user typed goes in as a message to the running turn.
+      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined that. ${a.message.trim()}`, []);
+    }));
   switch (method) {
     case 'item/commandExecution/requestApproval':
       return go('Bash', { command: p.command ?? '', ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));

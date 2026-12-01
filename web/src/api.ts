@@ -1,7 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
 
+export type Agent = 'claude' | 'codex';
+export const AGENTS: { key: Agent; label: string; desc: string }[] = [
+  { key: 'claude', label: 'Claude Code', desc: 'Anthropic' },
+  { key: 'codex', label: 'Codex', desc: 'OpenAI, uses your ChatGPT plan' },
+];
 export type Session = {
-  id: string; cwd: string; title: string; model: string; permission_mode: string;
+  id: string; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string;
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
@@ -10,7 +15,7 @@ export type Session = {
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
-export type Model = { value: string; displayName: string; description: string; efforts: string[] };
+export type Model = { value: string; displayName: string; description: string; efforts: string[]; isDefault?: boolean };
 export type Context = { totalTokens: number; maxTokens: number; percentage: number; model: string; categories: { name: string; tokens: number; kind: 'used' | 'free' | 'buffer' | 'deferred' }[] };
 export type Task = {
   id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
@@ -41,13 +46,13 @@ export const relay = (base: string) => {
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string) => r<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),
-    create: (b: { cwd: string; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
+    create: (b: { cwd: string; agent: Agent; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
     patch: (id: string, b: Settings & { title?: string }) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
     context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
     commands: (cwd: string) => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
-    models: () => r<Model[]>('/api/models'),
-    /** Claude plan limits; empty windows = not a Claude plan login or unknown. */
-    usage: () => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>('/api/usage'),
+    models: (agent: Agent = 'claude') => r<Model[]>(`/api/models?agent=${agent}`),
+    /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
+    usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
     prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
@@ -71,10 +76,12 @@ const FALLBACK_MODELS: Model[] = [
   { value: 'sonnet', displayName: 'Sonnet', description: 'Fast and strong for everyday coding', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'haiku', displayName: 'Haiku', description: 'Quickest, for small tasks', efforts: [] },
 ];
-export const useModels = (base: string) => {
-  const { data } = useQuery({ queryKey: [base, 'models'], queryFn: () => relay(base).models(), staleTime: Infinity });
-  return data?.length ? data : FALLBACK_MODELS; // ponytail: fallback doubles as the loading placeholder
+export const useModels = (base: string, agent: Agent = 'claude') => {
+  const { data } = useQuery({ queryKey: [base, 'models', agent], queryFn: () => relay(base).models(agent), staleTime: Infinity });
+  return data?.length ? data : agent === 'claude' ? FALLBACK_MODELS : []; // ponytail: fallback doubles as the loading placeholder
 };
+/** The model a new session gets when none is picked. */
+export const defaultModel = (agent: Agent, models: Model[]) => (agent === 'claude' ? 'opus' : models.find((m) => m.isDefault)?.value ?? models[0]?.value ?? '');
 export const modelLabel = (models: Model[], k: string) => {
   const n = models.find((m) => m.value === k)?.displayName ?? k;
   return n.replace(/ \(.*\)$/, ''); // "Default (recommended)" -> "Default"

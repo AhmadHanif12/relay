@@ -199,7 +199,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   if (sessions.get(sessionId)?.agent === 'codex') {
     emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
     setStatus(sessionId, 'running');
-    void codex.send(sessionId, from === 'user' ? withMentions(text, sessionId) : text, images);
+    void codex.send(sessionId, from === 'user' ? withMentions(text, sessionId, false) : text, images);
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
@@ -337,7 +337,8 @@ export function transcriptOf(id: string, turns = 6, maxChars = 6000): string {
   return text.trim();
 }
 
-function withMentions(text: string, self: string): string {
+/** `tools` = the session has read_session / message_session (Codex sessions don't yet). */
+function withMentions(text: string, self: string, tools = true): string {
   const ids = new Set<string>();
   const plain = text.replace(MENTION, (_m, title: string, id: string) => { if (id !== self) ids.add(id); return `@${title}`; });
   const blocks = [...ids].flatMap((id) => {
@@ -347,7 +348,8 @@ function withMentions(text: string, self: string): string {
       `Recent conversation (newest last):\n${transcriptOf(id) || '(empty)'}\n</tagged_session>`];
   });
   if (!blocks.length) return plain;
-  return `${plain}\n\n<relay_context>\nThe user tagged these Relay sessions. Use read_session for more of a transcript, message_session to send one a message.\n${blocks.join('\n')}\n</relay_context>`;
+  const how = tools ? ' Use read_session for more of a transcript, message_session to send one a message.' : ' Their recent conversation is below; you cannot message them.';
+  return `${plain}\n\n<relay_context>\nThe user tagged these Relay sessions.${how}\n${blocks.join('\n')}\n</relay_context>`;
 }
 
 // Claude Code runs only a leading /command. Skills named later in the message ("/a do x, then /b") get a note so

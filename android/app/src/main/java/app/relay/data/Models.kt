@@ -14,7 +14,7 @@ data class Session(
     val id: String,
     val cwd: String,
     val title: String,
-    val model: String,                       // a value from /api/models
+    val model: String,                       // a value from /api/models?agent=
     @SerialName("permission_mode") val permissionMode: String,
     val effort: String? = null,              // null = model default
     @SerialName("compact_window") val compactWindow: String? = null, // null | auto | token count
@@ -26,6 +26,7 @@ data class Session(
     /** Pending approval ids (GET /api/sessions/:id) or their count (GET /api/sessions). */
     val waiting: JsonElement? = null,
     val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
+    val agent: String = "claude",            // claude | codex
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
     val running get() = status == "running"
@@ -58,7 +59,10 @@ data class EventPage(val events: List<Event>, val before: Long)
 data class Command(val name: String, val description: String = "", val argumentHint: String = "", val builtin: Boolean = false)
 
 @Serializable
-data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList())
+data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList(), val isDefault: Boolean = false)
+
+/** Agents a session can run: key -> label, description. */
+val AGENTS = listOf(Option("claude", "Claude Code", "Anthropic"), Option("codex", "Codex", "OpenAI, uses your ChatGPT plan"))
 
 @Serializable
 data class ContextCategory(val name: String, val tokens: Long, val kind: String) // used | free | buffer | deferred

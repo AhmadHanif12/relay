@@ -140,7 +140,8 @@ app.get('/api/models', async (req, reply) => {
   if (!AGENTS.has(agent)) return reply.code(400).send({ error: 'unknown agent' });
   try { return await models(agent); } catch (e) { return reply.code(502).send({ error: (e as Error).message }); }
 });
-app.get('/api/usage', async () => (await planUsage()) ?? { plan: null, windows: [] });
+app.get('/api/usage', async (req) =>
+  (await ((req.query as { agent?: string }).agent === 'codex' ? codex.planUsage() : planUsage())) ?? { plan: null, windows: [] });
 
 app.patch('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
