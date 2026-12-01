@@ -55,7 +55,7 @@ export type Agent = 'claude' | 'codex';
 
 // Event types a chat client draws (plus relay_status for the running dot). Everything else (system
 // init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
-const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
+const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_file', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
   'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
