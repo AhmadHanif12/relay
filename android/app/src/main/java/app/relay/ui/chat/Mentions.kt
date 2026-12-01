@@ -14,7 +14,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldState
@@ -61,14 +63,20 @@ fun mentionInput(titles: () -> Collection<String>, onEdit: (textChanged: Boolean
     }
 }
 
-/** Prompt text with `@[Title](session:id)` tokens drawn as clay chips that open the session. */
+// A `/skill` word: at the start or after a space, and followed by a space or the end (so not a path like /etc/hosts).
+// ponytail: by shape, not checked against the folder's skill list; a lone "/word" in prose gets a chip too.
+private val TOKEN = Regex("${MENTION.pattern}|(?<=^|\\s)/([\\w.:-]+)(?=\\s|$)")
+
+/** Prompt text with `@[Title](session:id)` tokens drawn as clay chips that open the session, and `/skill` words as skill chips. */
 fun mentionText(text: String, onOpen: (String) -> Unit): AnnotatedString = buildAnnotatedString {
     var last = 0
     val chip = TextLinkStyles(SpanStyle(color = Relay.RustText, background = Relay.RustTint, fontWeight = FontWeight.Medium))
-    for (m in MENTION.findAll(text)) {
+    val skill = SpanStyle(color = Relay.RustText, background = Relay.RustTint, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+    for (m in TOKEN.findAll(text)) {
         appendLinked(text.substring(last, m.range.first))
         val id = m.groupValues[2]
-        withLink(LinkAnnotation.Clickable("s:$id", chip) { onOpen(id) }) { append(" @${m.groupValues[1]} ") }
+        if (id.isNotEmpty()) withLink(LinkAnnotation.Clickable("s:$id", chip) { onOpen(id) }) { append(" @${m.groupValues[1]} ") }
+        else withStyle(skill) { append(" /${m.groupValues[3]} ") }
         last = m.range.last + 1
     }
     appendLinked(text.substring(last))
