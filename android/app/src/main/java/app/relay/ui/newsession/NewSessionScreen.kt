@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.sp
 import app.relay.data.Dir
 import app.relay.data.Command
 import app.relay.data.WINDOWS
+import app.relay.data.AGENTS
 import app.relay.data.effortLabel
 import app.relay.data.effortOptions
 import app.relay.data.modelLabel
@@ -136,7 +137,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class SheetKind { Machine, Model, Effort, Window, Mode, Folder }
+private enum class SheetKind { Machine, Agent, Model, Effort, Window, Mode, Folder }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -166,11 +167,18 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
         loading = false
     }
 
+    var agent by rememberSaveable { mutableStateOf("claude") }
+    val claude = agent == "claude"
     var model by rememberSaveable { mutableStateOf("opus") }
     var mode by rememberSaveable { mutableStateOf("acceptEdits") }     // never default to bypass
     var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
-    val models = rememberModels(api)
+    val models = rememberModels(api, agent)
+    // Switching agent (or Codex's list arriving): fall back to that agent's default model.
+    LaunchedEffect(models) {
+        if (models.isNotEmpty() && models.none { it.value == model })
+            model = if (claude) "opus" else models.firstOrNull { it.isDefault }?.value ?: models.first().value
+    }
     val pf = rememberTextFieldState()
     val prompt = pf.text.toString()
     val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
@@ -183,14 +191,15 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     val folders = (listOfNotNull(browsed) + recent + listOfNotNull(home)).distinct()
     val att = app.relay.ui.chat.rememberAttachments()
     LaunchedEffect(att.error) { att.error?.let { error = it; att.error = null } }
-    val canStart = folder != null && (prompt.isNotBlank() || att.items.isNotEmpty()) && !att.busy && !busy
+    val canStart = folder != null && models.any { it.value == model } && (prompt.isNotBlank() || att.items.isNotEmpty()) && !att.busy && !busy
     val modelInfo = models.find { it.value == model }
     // Drop an effort the newly picked model doesn't support.
     LaunchedEffect(modelInfo) { if (effort != null && modelInfo != null && effort !in modelInfo.efforts) effort = null }
 
     var skills by remember { mutableStateOf<List<Command>?>(null) }
     var allSkills by remember { mutableStateOf(false) }
-    LaunchedEffect(folder, api) { skills = null; skills = folder?.let { f -> attempt { api.commands(f) } }?.filter { !it.builtin } }
+    // ponytail: Codex skills aren't listed yet, so Codex sessions get no skill chips.
+    LaunchedEffect(folder, api, claude) { skills = null; skills = folder?.takeIf { claude }?.let { f -> attempt { api.commands(f) } }?.filter { !it.builtin } }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory).imePadding()) {
         // Header
@@ -234,12 +243,16 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
             Section("Setup") {
                 Column(Modifier.fillMaxWidth().card()) {
                     val p = MODES.first { it.key == mode }
-                    PickerRow("Model", modelInfo?.displayName ?: modelLabel(model), null) { sheet = SheetKind.Model }
+                    PickerRow("Agent", AGENTS.first { it.key == agent }.label, null) { sheet = SheetKind.Agent }
+                    HorizontalDivider(color = Relay.LineSoft)
+                    PickerRow("Model", modelInfo?.displayName ?: if (claude) modelLabel(model) else "Loading…", null) { sheet = SheetKind.Model }
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Effort", effortLabel(effort), null) { sheet = SheetKind.Effort }
                     HorizontalDivider(color = Relay.LineSoft)
-                    PickerRow("Context", windowLabel(window), "Auto-compact at") { sheet = SheetKind.Window }
-                    HorizontalDivider(color = Relay.LineSoft)
+                    if (claude) {
+                        PickerRow("Context", windowLabel(window), "Auto-compact at") { sheet = SheetKind.Window }
+                        HorizontalDivider(color = Relay.LineSoft)
+                    }
                     PickerRow("Permissions", p.label, p.desc) { sheet = SheetKind.Mode }
                 }
             }
@@ -320,7 +333,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window, att.items.map { it.out }).id)
+                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false
@@ -332,6 +345,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
 
     when (sheet) {
         SheetKind.Machine -> OptionSheet("Machine", machines.map { Option(it.id, it.name, it.url.substringAfter("://")) }, machine.id, onDismiss = { sheet = null }) { machineId = it }
+        SheetKind.Agent -> OptionSheet("Agent", AGENTS, agent, onDismiss = { sheet = null }) { if (it != agent) { agent = it; effort = null } }
         SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { model = it }
         SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { effort = it.ifEmpty { null } }
         SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }

@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
+import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Agent, type Model, type Session, type Settings, type Task } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -118,7 +118,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
   const { events, streaming, pending, connected, connects, caughtUp, sessionId, older, head } = useChat();
   const mine = sessionId === `${base}|${id}`;
-  const models = useModels(base);
+  const models = useModels(base, session?.agent);
   const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
   const [settings, setSettings] = useState(false);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
@@ -313,7 +313,8 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       <AnimatePresence>
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
-      <Composer key={id} base={base} id={id}cwd={session?.cwd} home={home} running={running} suggestion={suggestion}>
+      {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
+      <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
@@ -617,7 +618,7 @@ function ModeStrip({ base, session, onModes }: { base: string; session: Session;
 }
 
 function SettingsSheet({ base, open, onOpenChange, session }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
-  const models = useModels(base);
+  const models = useModels(base, session.agent);
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
   const patch = useSessionPatch(base, session);
@@ -640,14 +641,14 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
                 <PickerRow label="Model" value={modelLabel(models, session.model)} onClick={() => setView('model')} />
                 <PickerRow label="Effort" value={effortLabel(session.effort)} onClick={() => setView('effort')} />
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
-                <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />
+                {session.agent !== 'codex' && <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />}
               </div>
               <ContextCard base={base} id={session.id} open={open} />
               <div className="overflow-hidden rounded-2xl border border-line bg-surface">
                 <PickerRow label="Compact conversation" value="" hint="Summarize earlier messages to free up context"
                   onClick={async () => { await relay(base).prompt(session.id, '/compact').catch((e) => toast.error((e as Error).message)); onOpenChange(false); }} />
               </div>
-              <UsageCard base={base} open={open} />
+              <UsageCard base={base} open={open} agent={session.agent ?? 'claude'} />
             </div>
           ) : (
             <>
@@ -665,8 +666,8 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
   );
 }
 
-function UsageCard({ base, open }: { base: string; open: boolean }) {
-  const { data, error, isPending } = useQuery({ queryKey: [base, 'usage'], queryFn: () => relay(base).usage(), enabled: open, staleTime: 30_000 });
+function UsageCard({ base, open, agent }: { base: string; open: boolean; agent: Agent }) {
+  const { data, error, isPending } = useQuery({ queryKey: [base, 'usage', agent], queryFn: () => relay(base).usage(agent), enabled: open, staleTime: 30_000 });
   const reset = (iso: string | null) => {
     if (!iso) return null;
     const d = new Date(iso), soon = d.getTime() - Date.now() < 20 * 3600_000;
@@ -684,7 +685,7 @@ function UsageCard({ base, open }: { base: string; open: boolean }) {
             </div>
             {reset(w.resetsAt) && <span className="text-[12.5px] text-muted">{reset(w.resetsAt)}</span>}
           </div>
-        )) : data ? <p className="text-[13px] text-muted">Not available for this login (plan limits only apply to Claude subscriptions).</p>
+        )) : data ? <p className="text-[13px] text-muted">Not available for this login (plan limits apply to Claude and ChatGPT subscriptions).</p>
           : error ? <p className="text-[13px] text-muted">Couldn't load usage: {error.message}</p>
           : isPending && <div className="flex flex-col gap-2"><Skeleton className="h-4 w-1/2" /><Skeleton className="h-2 w-full rounded-full" /></div>}
       </div>

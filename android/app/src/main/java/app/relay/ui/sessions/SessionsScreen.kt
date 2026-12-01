@@ -669,7 +669,7 @@ private fun SessionRow(
             }
 
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(modelLabel(s.model), fontFamily = Inter, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Relay.Body,
+                Text(if (s.agent == "codex") "Codex · ${s.model}" else modelLabel(s.model), fontFamily = Inter, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = Relay.Body,
                     modifier = Modifier.clip(CircleShape).background(Relay.Paper).padding(horizontal = 8.dp, vertical = 2.dp))
                 Text(ago(s.updatedAt), style = Type.small.copy(fontSize = 12.sp, fontFeatureSettings = "tnum"))
             }

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { insideRoot } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
+import * as codex from './codex.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -25,11 +26,14 @@ export function subscribe(sessionId: string, fn: Listener) {
   return () => set.delete(fn);
 }
 
-function emit(sessionId: string, type: string, data: unknown) {
+export function emit(sessionId: string, type: string, data: unknown) {
   if (!sessions.get(sessionId)) return; // deleted: a closing CLI's last words go nowhere
   const e = events.append(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
 }
+
+/** A live-only streaming event (token deltas), never stored. */
+export const partial = (sessionId: string, data: unknown) => listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data }));
 
 // ---------------------------------------------------------------- notifications
 // One machine-wide stream for the phone's background service: only what's worth a notification.
@@ -42,7 +46,7 @@ const noticeListeners = new Set<(n: Notice) => void>();
 export function subscribeNotices(fn: (n: Notice) => void) {
   noticeListeners.add(fn);
   // Catch the subscriber up on approvals still waiting (phone was offline / service restarted).
-  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, !!p.suggestions?.length));
+  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length));
   return () => noticeListeners.delete(fn);
 }
 const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
@@ -135,7 +139,7 @@ async function pump(sessionId: string, r: Runner) {
         const ev = m.event;
         if (ev.type === 'message_start') inflight = '';
         else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') inflight += ev.delta.text;
-        listeners.get(sessionId)?.forEach((fn) => fn({ type: 'partial', data: ev }));
+        partial(sessionId, ev);
         continue;
       }
       if (m.type === 'assistant') {
@@ -148,10 +152,7 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
-        setStatus(sessionId, 'idle');
-        const failed = m.subtype !== 'success' || !!m.is_error;
-        reportToParent(sessionId, r.lastText, failed);
-        notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (r.lastText ?? '').slice(0, 300), error: failed });
+        turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
         r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
       }
     }
@@ -164,9 +165,16 @@ async function pump(sessionId: string, r: Runner) {
   }
 }
 
-function setStatus(sessionId: string, status: string) {
+export function setStatus(sessionId: string, status: string) {
   sessions.update(sessionId, { status });
   emit(sessionId, 'relay_status', { status });
+}
+
+/** A turn finished (either agent): idle, tell the parent session, notify the phone. */
+export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean) {
+  setStatus(sessionId, 'idle');
+  reportToParent(sessionId, lastText, failed);
+  notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (lastText ?? '').slice(0, 300), error: failed });
 }
 
 function stop(sessionId: string) {
@@ -188,6 +196,12 @@ export function saveImages(list: { media_type: string; data: string }[]): Image[
 }
 
 export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
+  if (sessions.get(sessionId)?.agent === 'codex') {
+    emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+    setStatus(sessionId, 'running');
+    void codex.send(sessionId, from === 'user' ? withMentions(text, sessionId) : text, images);
+    return;
+  }
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
   emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
@@ -212,13 +226,15 @@ export async function removeTree(rootId: string): Promise<{ sessions: number; im
     stop(id);
     listeners.get(id)?.clear();
     listeners.delete(id);
-    if (s?.sdk_session_id) await deleteSession(s.sdk_session_id, { dir: s.cwd }).catch(() => {}); // already gone is fine
+    if (s?.agent === 'codex') await codex.remove(s);
+    else if (s?.sdk_session_id) await deleteSession(s.sdk_session_id, { dir: s.cwd }).catch(() => {}); // already gone is fine
     images += removeSession(id);
   }
   return { sessions: ids.length, images };
 }
 
 export async function interrupt(sessionId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.interrupt(sessionId);
   await runners.get(sessionId)?.q.interrupt();
 }
 
@@ -243,57 +259,86 @@ const MENTION_IDS = /\(session:([0-9a-f-]{36})\)/g;
 const badMention = (caller: string, text: string) => [...text.matchAll(MENTION_IDS)].map((m) => m[1]).find((id) => reach(caller, id, false));
 
 const depth = (id: string) => { let d = 0; for (let s = sessions.get(id); s?.parent_id; s = sessions.get(s.parent_id)) d++; return d; };
-const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
-const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+type ToolOut = { text: string; isError?: boolean };
+const ok = (text: string): ToolOut => ({ text });
+const fail = (text: string): ToolOut => ({ text, isError: true });
 
-/** In-process MCP tools that let a session spawn and steer its own sub-sessions. */
+export const RELAY_INSTRUCTIONS = 'Relay sub-sessions: start_session runs an independent Relay session (Claude Code or Codex, its own context) that the user can open on their phone. ' +
+  'When it finishes a turn its final message is delivered back to you as a user message starting with "[Sub-session". Use it for parallelizable, self-contained work, ' +
+  'or start one with the other agent for a second opinion.';
+
+// One definition per tool, served to Claude Code as in-process MCP and to Codex as dynamic tools.
+const TOOLS = [
+  { name: 'start_session', description: 'Start a sub-session: a separate Relay session that works on a self-contained task in parallel and reports its final message back to you when done. Returns its id.',
+    args: z.object({
+      prompt: z.string().min(1).describe('Complete brief for the sub-session: it does not see this conversation.'),
+      title: z.string().max(80).optional().describe('Short title shown in the app'),
+      cwd: z.string().optional().describe('Absolute folder to work in; defaults to this session\'s folder'),
+      agent: z.enum(['claude', 'codex']).optional().describe('Which agent runs it (claude = Claude Code, codex = Codex); defaults to this session\'s agent. Pick the other one for a second opinion.'),
+      model: z.string().optional().describe('Model for that agent (Claude: opus, sonnet, haiku, fable); defaults to this session\'s model for the same agent, else that agent\'s default'),
+    }) },
+  { name: 'message_session', description: 'Send a message to another Relay session (a sub-session or one the user tagged), by id. It runs as a new turn there.',
+    args: z.object({ id: z.string(), text: z.string().min(1) }) },
+  { name: 'read_session', description: 'Read the recent transcript of another Relay session (sub-session or tagged), by id.',
+    args: z.object({ id: z.string(), turns: z.number().int().min(1).max(50).optional().describe('How many recent exchanges (default 10)') }) },
+] as const;
+
+/** The relay tools for Codex's thread/start. */
+export const codexTools = () => TOOLS.map((t) => ({ type: 'function', name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.args) }));
+
+/** Runs one relay tool for session `callerId` (either agent). Bad input and refusals come back as isError, never thrown. */
+export async function relayTool(callerId: string, name: string, raw: unknown): Promise<ToolOut> {
+  const def = TOOLS.find((t) => t.name === name);
+  if (!def) return fail(`unknown tool "${name}"`);
+  const parsed = def.args.safeParse(raw ?? {});
+  if (!parsed.success) return fail(`bad arguments: ${parsed.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ')}`);
+  const a = parsed.data as any;
+  if (name === 'message_session') {
+    const why = reach(callerId, a.id, true) ?? (badMention(callerId, a.text) ? 'the message tags a session this session cannot reach' : null);
+    if (why) return fail(why);
+    try { sendPrompt(a.id, a.text); } catch (e) { return fail((e as Error).message); }
+    return ok('Sent.');
+  }
+  if (name === 'read_session') {
+    const why = reach(callerId, a.id, false);
+    if (why) return fail(why);
+    const t = sessions.get(a.id)!;
+    return ok(`Session "${t.title}" (${t.agent === 'codex' ? 'Codex' : 'Claude Code'}, ${t.status}, ${t.cwd})\n\n${transcriptOf(a.id, a.turns ?? 10, 20000) || '(empty)'}`);
+  }
+  // start_session
+  const p = sessions.get(callerId);
+  if (!p) return fail('parent session gone');
+  if (depth(callerId) + 1 > MAX_DEPTH) return fail(`sub-sessions can nest at most ${MAX_DEPTH} deep`);
+  if (sessions.children(callerId).length >= MAX_CHILDREN) return fail(`at most ${MAX_CHILDREN} sub-sessions per session`);
+  const cwd = insideRoot(a.cwd ?? p.cwd);
+  if (!cwd) return fail('cwd must be a folder under the home directory');
+  if (badMention(callerId, a.prompt)) return fail('the prompt tags a session this session cannot reach');
+  const agent: 'claude' | 'codex' = a.agent ?? p.agent;
+  const same = agent === p.agent;
+  let models: { value: string; isDefault?: boolean }[];
+  try { models = agent === 'codex' ? await codex.modelList() : await modelList(); } catch (e) { return fail(`${agent === 'codex' ? 'Codex' : 'Claude Code'} is not available here: ${(e as Error).message}`); }
+  const model: string | undefined = a.model ?? (same ? p.model : agent === 'codex' ? (models.find((m) => m.isDefault) ?? models[0])?.value : 'opus');
+  if (!model || !models.some((m) => m.value === model)) return fail(`unknown model "${model ?? ''}" for ${agent}`);
+  if (agent === 'claude') try { makeRoom(); } catch (e) { return fail((e as Error).message); }
+  const id = randomUUID();
+  // Children never escalate: a bypass parent still spawns acceptEdits children.
+  const permission_mode = p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
+  sessions.create({ id, parent_id: callerId, cwd, agent, model, permission_mode, effort: same ? p.effort : null, compact_window: same && agent === 'claude' ? p.compact_window : null,
+    title: (a.title ?? a.prompt).replace(/\s+/g, ' ').slice(0, 80) });
+  emit(callerId, 'relay_child', { id, title: sessions.get(id)!.title, status: 'running' });
+  sendPrompt(id, a.prompt);
+  return ok(`Started ${agent === 'codex' ? 'Codex' : 'Claude Code'} sub-session ${id}. Its result will arrive as a "[Sub-session" message; keep working on other things meanwhile.`);
+}
+
+/** In-process MCP tools that let a Claude Code session spawn and steer its own sub-sessions. */
 function relayTools(parentId: string) {
   return createSdkMcpServer({
     name: 'relay',
-    instructions: 'Relay sub-sessions: start_session runs an independent Claude Code session (its own context) that the user can open on their phone. ' +
-      'When it finishes a turn its final message is delivered back to you as a user message starting with "[Sub-session". Use it for parallelizable, self-contained work.',
-    tools: [
-      tool('start_session', 'Start a sub-session: a separate Claude Code session that works on a self-contained task in parallel and reports its final message back to you when done. Returns its id.', {
-        prompt: z.string().min(1).describe('Complete brief for the sub-session: it does not see this conversation.'),
-        title: z.string().max(80).optional().describe('Short title shown in the app'),
-        cwd: z.string().optional().describe('Absolute folder to work in; defaults to this session\'s folder'),
-        model: z.string().optional().describe('Model alias (opus, sonnet, haiku, fable); defaults to this session\'s model'),
-      }, async (a) => {
-        const p = sessions.get(parentId);
-        if (!p) return fail('parent session gone');
-        if (depth(parentId) + 1 > MAX_DEPTH) return fail(`sub-sessions can nest at most ${MAX_DEPTH} deep`);
-        if (sessions.children(parentId).length >= MAX_CHILDREN) return fail(`at most ${MAX_CHILDREN} sub-sessions per session`);
-        const cwd = insideRoot(a.cwd ?? p.cwd);
-        if (!cwd) return fail('cwd must be a folder under the home directory');
-        if (a.model && !(await modelList()).some((m) => m.value === a.model)) return fail(`unknown model "${a.model}"`);
-        if (badMention(parentId, a.prompt)) return fail('the prompt tags a session this session cannot reach');
-        try { makeRoom(); } catch (e) { return fail((e as Error).message); }
-        const id = randomUUID();
-        // Children never escalate: a bypass parent still spawns acceptEdits children.
-        const permission_mode = p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
-        sessions.create({ id, parent_id: parentId, cwd, model: a.model ?? p.model, permission_mode, effort: p.effort, compact_window: p.compact_window,
-          title: (a.title ?? a.prompt).replace(/\s+/g, ' ').slice(0, 80) });
-        emit(parentId, 'relay_child', { id, title: sessions.get(id)!.title, status: 'running' });
-        sendPrompt(id, a.prompt);
-        return ok(`Started sub-session ${id}. Its result will arrive as a "[Sub-session" message; keep working on other things meanwhile.`);
-      }),
-      tool('message_session', 'Send a message to another Relay session (a sub-session or one the user tagged), by id. It runs as a new turn there.', {
-        id: z.string(), text: z.string().min(1),
-      }, async (a) => {
-        const why = reach(parentId, a.id, true) ?? (badMention(parentId, a.text) ? 'the message tags a session this session cannot reach' : null);
-        if (why) return fail(why);
-        try { sendPrompt(a.id, a.text); } catch (e) { return fail((e as Error).message); }
-        return ok('Sent.');
-      }),
-      tool('read_session', 'Read the recent transcript of another Relay session (sub-session or tagged), by id.', {
-        id: z.string(), turns: z.number().int().min(1).max(50).optional().describe('How many recent exchanges (default 10)'),
-      }, async (a) => {
-        const why = reach(parentId, a.id, false);
-        if (why) return fail(why);
-        const t = sessions.get(a.id)!;
-        return ok(`Session "${t.title}" (${t.status}, ${t.cwd})\n\n${transcriptOf(a.id, a.turns ?? 10, 20000) || '(empty)'}`);
-      }),
-    ],
+    instructions: RELAY_INSTRUCTIONS,
+    tools: TOOLS.map((t) => tool(t.name, t.description, t.args.shape as any, async (a: unknown) => {
+      const r = await relayTool(parentId, t.name, a);
+      return { content: [{ type: 'text' as const, text: r.text }], ...(r.isError ? { isError: true } : {}) };
+    })),
   });
 }
 
@@ -305,12 +350,13 @@ const MENTION = /@\[([^\]\n]{1,120})\]\(session:([0-9a-f-]{36})\)/g;
 /** Last `turns` prompts and replies of a session, from its event log. */
 export function transcriptOf(id: string, turns = 6, maxChars = 6000): string {
   const out: string[] = [];
+  const who = sessions.get(id)?.agent === 'codex' ? 'Codex' : 'Claude';
   for (const e of events.after(id, 0)) {
     const d = e.data as any;
     if (e.type === 'relay_prompt') out.push(`User: ${d.text}${d.images?.length ? ` [${d.images.length} image(s)]` : ''}`);
     else if (e.type === 'assistant') {
       const t = (d.message?.content ?? []).flatMap((b: any) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
-      if (t) out.push(`Claude: ${t}`);
+      if (t) out.push(`${who}: ${t}`);
     }
   }
   let text = '';
@@ -356,7 +402,10 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
 
 // ---------------------------------------------------------------- approvals
 // Anything the permission mode doesn't auto-allow lands here and waits for the phone.
-type Pending = { sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void };
+type Pending = {
+  sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void;
+  canAlways?: boolean; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
+};
 const pending = new Map<string, Pending>();
 
 export const waitingOn = (sessionId: string) => [...pending].filter(([, p]) => p.sessionId === sessionId).map(([id]) => id);
@@ -374,6 +423,16 @@ function askPhone(sessionId: string): CanUseTool {
   });
 }
 
+/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. Returns its id. */
+export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void): string {
+  const id = randomUUID();
+  pending.set(id, { sessionId, tool, input, canAlways, respond, resolve: () => {} });
+  notice(approvalNotice(sessionId, id, tool, input, canAlways));
+  emit(sessionId, 'relay_approval', { id, tool, input, canAlways });
+  return id;
+}
+export const cancelAsk = (id: string) => settle(id, 'cancelled', { behavior: 'deny', message: 'Cancelled' });
+
 function settle(id: string, decision: string, r: PermissionResult, extra: Record<string, unknown> = {}) {
   const p = pending.get(id);
   if (!p) return false;
@@ -390,6 +449,11 @@ export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: s
 export function answerApproval(sessionId: string, id: string, a: Answer): boolean {
   const p = pending.get(id);
   if (!p || p.sessionId !== sessionId) return false;
+  if (p.respond) {
+    p.respond(a);
+    return settle(id, a.decision === 'deny' ? 'deny' : a.always ? 'always' : 'allow', { behavior: 'deny', message: '' },
+      { ...(a.message ? { message: a.message } : {}), ...(a.answers ? { answers: a.answers } : {}) });
+  }
   if (a.decision === 'deny')
     return settle(id, 'deny', { behavior: 'deny', message: a.message?.trim() || 'The user denied this action.' }, a.message ? { message: a.message } : {});
   const updatedPermissions: PermissionUpdate[] = [];
@@ -430,6 +494,7 @@ export type BtwTurn = { q: string; a: string };
  */
 export async function btw(sessionId: string, text: string, history: BtwTurn[]): Promise<string> {
   const s = sessions.get(sessionId)!;
+  if (s.agent === 'codex') throw new Error('Side questions are not available for Codex sessions yet');
   const prior = history.map((h) => `Earlier side question: ${h.q}\nYour answer: ${h.a}`).join('\n\n');
   const q = query({
     prompt: (prior ? `${prior}\n\nNew side question: ` : '') + text,
@@ -459,6 +524,7 @@ export async function btw(sessionId: string, text: string, history: BtwTurn[]): 
 
 /** Context window breakdown, only while the CLI for this session is running. */
 export async function contextUsage(sessionId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.contextUsage(sessionId);
   let r = runners.get(sessionId);
   if (!r) {
     // Wake the CLI on the saved transcript just to measure it (no API call); it idles out like any runner.
@@ -479,4 +545,4 @@ export async function stopTask(sessionId: string, taskId: string) {
   return true;
 }
 
-export const isLive = (sessionId: string) => runners.has(sessionId);
+export const isLive = (sessionId: string) => runners.has(sessionId) || codex.isLive(sessionId);
