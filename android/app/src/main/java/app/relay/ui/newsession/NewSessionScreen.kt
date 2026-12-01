@@ -111,7 +111,7 @@ import app.relay.ui.OptionSheet
 import app.relay.ui.PickerRow
 import app.relay.ui.Radio
 import app.relay.ui.hideThen
-import app.relay.ui.rememberModels
+import app.relay.ui.rememberModelsState
 import app.relay.ui.stagger
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -173,7 +173,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     var mode by rememberSaveable { mutableStateOf("acceptEdits") }     // never default to bypass
     var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
-    val models = rememberModels(api, agent)
+    val (models, modelsError) = rememberModelsState(api, agent)
     // Switching agent (or Codex's list arriving): fall back to that agent's default model.
     LaunchedEffect(models) {
         if (models.isNotEmpty() && models.none { it.value == model })
@@ -245,7 +245,8 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                     val p = MODES.first { it.key == mode }
                     PickerRow("Agent", AGENTS.first { it.key == agent }.label, null) { sheet = SheetKind.Agent }
                     HorizontalDivider(color = Relay.LineSoft)
-                    PickerRow("Model", modelInfo?.displayName ?: if (claude) modelLabel(model) else "Loading…", null) { sheet = SheetKind.Model }
+                    PickerRow("Model", modelInfo?.displayName ?: if (claude) modelLabel(model) else if (modelsError != null) "Unavailable" else "Loading…",
+                        if (modelInfo == null && !claude) modelsError else null) { sheet = SheetKind.Model }
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Effort", effortLabel(effort), null) { sheet = SheetKind.Effort }
                     HorizontalDivider(color = Relay.LineSoft)

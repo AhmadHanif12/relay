@@ -58,12 +58,15 @@ async function open(): Promise<Rpc> {
     if (UNIX) rmSync(SOCKET, { force: true });
     if (!UNIX) token();
     stderrTail = '';
+    let missing = false;
     const p = spawn(BIN, ['app-server', ...LISTEN], { stdio: ['ignore', 'ignore', 'pipe'] });
     child = p;
     p.stderr!.on('data', (d) => { stderrTail = (stderrTail + d).slice(-2000); });
-    p.once('error', (e) => { stderrTail += String(e); });
+    // Not installed / not on PATH: fail now, not after the 15 s start-up wait.
+    p.once('error', (e: NodeJS.ErrnoException) => { stderrTail += String(e); if (child === p) child = undefined; if (e.code === 'ENOENT') missing = true; });
     p.once('exit', () => { if (child === p) child = undefined; });
     for (let i = 0; i < 60 && !ws && child === p; i++) { await new Promise((r) => setTimeout(r, 250)); ws = await dial(); }
+    if (missing) throw new Error(`Codex isn't installed on this computer (Relay looked for "${BIN}" on its PATH). Install it with npm install -g @openai/codex, run codex login, then try again.`);
     if (!ws) { p.kill(); throw new Error(`Codex didn't start (${BIN} app-server). ${stderrTail.trim().split('\n').pop() ?? ''}`.trim()); }
   }
   const sock = ws;
