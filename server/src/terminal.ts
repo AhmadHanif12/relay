@@ -4,6 +4,8 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { insideRoot } from './fsguard.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const ROOT = process.env.RELAY_CLAUDE_PROJECTS ?? join(homedir(), '.claude', 'projects');
 const TEXT_CAP = 400_000; // searchable characters kept per session
@@ -83,6 +85,7 @@ function snippet(text: string, at: number) {
 /** Sessions not made by Relay (SDK entry points are apps like Relay; `inRelay` = ids Relay already runs), matching `q`. */
 export async function outsideSessions(q: string, inRelay: Set<string>, limit = 60) {
   const needle = q.trim().toLowerCase();
+  const busy = await openElsewhere();
   const out = [];
   for (const s of await all()) {
     if (s.source.startsWith('sdk') || inRelay.has(s.id) || !insideRoot(s.cwd)) continue;
@@ -93,7 +96,7 @@ export async function outsideSessions(q: string, inRelay: Set<string>, limit = 6
       if (!inTitle && at < 0) continue;
       if (at >= 0) sn = snippet(s.text, at);
     }
-    out.push({ id: s.id, title: s.title, cwd: s.cwd, source: label(s.source), updated_at: s.updated_at, snippet: sn });
+    out.push({ id: s.id, title: s.title, cwd: s.cwd, source: label(s.source), updated_at: s.updated_at, snippet: sn, open_in: busy.get(s.id) ?? null });
     if (out.length >= limit) break;
   }
   return out;
@@ -124,3 +127,25 @@ export async function outsideEvents(s: Outside): Promise<{ type: string; data: u
 
 /** "claude-sonnet-5-5" -> "sonnet"; Relay stores Claude models as aliases. */
 export const modelAlias = (m: string | null) => (m && ['opus', 'sonnet', 'haiku', 'fable'].find((a) => m.includes(a))) || 'opus';
+
+/**
+ * Sessions a Claude Code process outside Relay holds open, id -> 'desktop app' | 'terminal'. The desktop app keeps a
+ * process per opened session with the chat in memory; it won't see messages sent from Relay until it restarts.
+ * ponytail: ps only (Linux, macOS); Windows returns nothing, add a Get-CimInstance Win32_Process query if needed there.
+ */
+let psCache: { at: number; map: Map<string, string> } | null = null;
+export async function openElsewhere(): Promise<Map<string, string>> {
+  if (psCache && Date.now() - psCache.at < 3000) return psCache.map;
+  const map = new Map<string, string>();
+  if (process.platform !== 'win32') {
+    const out = await promisify(execFile)('ps', ['-ww', '-eo', 'ppid=,args='], { maxBuffer: 16 << 20 }).then((r) => r.stdout, () => '');
+    for (const line of out.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+(.*)$/);
+      if (!m || Number(m[1]) === process.pid) continue; // Relay's own Claude processes
+      const id = m[2].match(/--resume[= ]([0-9a-f]{8}-[0-9a-f-]{27})/)?.[1];
+      if (id) map.set(id, m[2].includes('ccd-cli') ? 'desktop app' : 'terminal');
+    }
+  }
+  psCache = { at: Date.now(), map };
+  return map;
+}

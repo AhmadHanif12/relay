@@ -159,7 +159,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { store.poke() }
     val state by store.state.collectAsState()
     var session by remember(sessionId) { mutableStateOf<Session?>(null) }
-    LaunchedEffect(sessionId, state.settingsBump) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it } }
+    // Re-read every 10s too, so the "open on your computer" warning follows the desktop app / terminal.
+    LaunchedEffect(sessionId, state.settingsBump) { while (true) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it }; delay(10_000) } }
     val parentId = session?.parentId
     val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
@@ -417,6 +418,12 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         AnimatedVisibility(agents.isNotEmpty(), Modifier.fillMaxWidth(), enter = expandVertically(Motion.snappy()) + fadeIn(Motion.snappy()),
             exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy())) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
+        }
+        session?.openIn?.let { where ->
+            Text("This chat is also open in the $where on your computer. It won't see messages sent from here, so close it there first" +
+                if (where == "desktop app") " (quit the app, then reopen it to continue there)." else ".",
+                style = Type.small.copy(fontSize = 13.sp, color = Relay.Amber, lineHeight = 18.sp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp))
         }
         Composer(
             api = api, sessionId = sessionId,

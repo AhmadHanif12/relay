@@ -952,6 +952,7 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
                         }
                         Text(listOfNotNull(o.source, if (multi) m.name else null, o.cwd).joinToString(" · "), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         o.snippet?.let { Text(highlight(it, q), style = Type.small.copy(fontSize = 13.sp, color = Relay.Body), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                        o.openIn?.let { Text("Open in the $it. Close it there before continuing here.", style = Type.small.copy(fontSize = 12.5.sp, color = Relay.Amber)) }
                     }
                 }
             }

@@ -11,7 +11,7 @@ import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
-import { outsideSessions, outsideSession, outsideEvents, modelAlias } from './terminal.js';
+import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -245,7 +245,10 @@ app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: i
 
 app.get('/api/sessions/:id', async (req, reply) => {
   const s = sessions.get((req.params as { id: string }).id);
-  return s ? { ...s, live: isLive(s.id), waiting: waitingOn(s.id) } : reply.code(404).send({ error: 'not found' });
+  if (!s) return reply.code(404).send({ error: 'not found' });
+  // Also open in the desktop app or a terminal: that copy won't see what's sent from here.
+  const open_in = s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in };
 });
 
 app.post('/api/sessions', async (req, reply) => {

@@ -118,7 +118,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const base = m.url;
   const home = useHome(base);
   const qc = useQueryClient();
-  const { data: session, dataUpdatedAt } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id) });
+  const { data: session, dataUpdatedAt } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id), refetchInterval: 10_000 });
   const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
   const { events, streaming, pending, connected, connects, caughtUp, sessionId, older, head } = useChat();
   const mine = sessionId === `${base}|${id}`;
@@ -318,6 +318,8 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
+      {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
+        This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>

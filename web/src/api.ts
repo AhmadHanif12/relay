@@ -10,11 +10,12 @@ export type Session = {
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
   sdk_session_id?: string | null; // the CLI's own session/thread id, for resuming in a terminal
+  open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
   waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
 };
 /** A Claude Code session started outside Relay (terminal, desktop app). */
-export type Outside = { id: string; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null };
+export type Outside = { id: string; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };

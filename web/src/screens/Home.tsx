@@ -407,6 +407,7 @@ export function Resume() {
               </span>
               <span className="w-full truncate font-mono text-[11.5px] text-muted">{o.source}{multi ? ` · ${machineName(m)}` : ''} · {o.cwd}</span>
               {o.snippet && <span className="line-clamp-2 text-[13px] text-body"><Mark text={o.snippet} q={q} /></span>}
+              {o.open_in && <span className="text-[12.5px] text-amber">Open in the {o.open_in}. Close it there before continuing here.</span>}
             </button>
           ))}</List>}
       </main>
