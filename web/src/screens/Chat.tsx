@@ -313,7 +313,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       <AnimatePresence>
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
-      <Composer base={base} id={id} cwd={session?.cwd} home={home} running={running} suggestion={suggestion}>
+      <Composer key={id} base={base} id={id}cwd={session?.cwd} home={home} running={running} suggestion={suggestion}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
@@ -469,7 +469,13 @@ function useDictation(onText: (s: string) => void) {
 
 function Composer({ base, id, cwd, home, running, suggestion, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; children?: React.ReactNode }) {
   const api = relay(base);
-  const [text, setText] = useState('');
+  // Unsent text survives leaving the chat (and reloads); one entry per session, cleared when sent or emptied.
+  // ponytail: drafts of deleted sessions stay behind (a few bytes each); prune on delete if it ever matters.
+  const draftKey = `relay.draft.${id}`;
+  const [text, setText] = useState(() => { try { return localStorage.getItem(draftKey) ?? ''; } catch { return ''; } });
+  useEffect(() => {
+    try { if (text.trim()) localStorage.setItem(draftKey, text); else localStorage.removeItem(draftKey); } catch { /* private mode */ }
+  }, [draftKey, text]);
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
   const commands = useCommands(base, cwd);
