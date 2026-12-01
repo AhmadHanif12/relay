@@ -163,8 +163,10 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val parentId = session?.parentId
     val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
-    val commands by produceState<List<Command>?>(null, cwd) { if (cwd != null) value = runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
-    val models = rememberModels(api)
+    val codex = session?.agent == "codex"
+    // ponytail: Codex skills aren't listed yet, so a Codex session's picker offers no Claude commands.
+    val commands by produceState<List<Command>?>(null, cwd, codex) { if (cwd != null) value = if (codex) emptyList() else runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
+    val models = rememberModels(api, session?.agent ?: "claude")
     var settingsOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<String?>(null) }
@@ -469,7 +471,7 @@ private fun SettingsSheet(
     var planMsg by remember { mutableStateOf<String?>(null) }
     val sheetScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
-        try { plan = api.usage() } catch (e: CancellationException) { throw e } catch (e: Exception) { planMsg = e.message ?: "Couldn't load usage" }
+        try { plan = api.usage(s.agent) } catch (e: CancellationException) { throw e } catch (e: Exception) { planMsg = e.message ?: "Couldn't load usage" }
     }
     LaunchedEffect(Unit) {
         try { ctx = api.context(s.id) } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -489,8 +491,10 @@ private fun SettingsSheet(
                 PickerRow("Effort", effortLabel(s.effort), null) { sub = "effort" }
                 HorizontalDivider(color = Relay.LineSoft)
                 PickerRow("Permissions", modeLabel(s.permissionMode), null) { sub = "mode" }
-                HorizontalDivider(color = Relay.LineSoft)
-                PickerRow("Auto-compact at", windowLabel(s.compactWindow), null) { sub = "window" }
+                if (s.agent != "codex") {
+                    HorizontalDivider(color = Relay.LineSoft)
+                    PickerRow("Auto-compact at", windowLabel(s.compactWindow), null) { sub = "window" }
+                }
             }
             SectionLabel("Context", Modifier.padding(top = 10.dp))
             Box(Modifier.fillMaxWidth().card().padding(14.dp).animateContentSize(Motion.snappy())) {
@@ -516,7 +520,7 @@ private fun SettingsSheet(
                 val p = plan
                 when {
                     p != null && p.windows.isNotEmpty() -> p.windows.forEach { UsageRow(it) }
-                    p != null -> Text("Not available for this login (plan limits only apply to Claude subscriptions).", style = Type.small)
+                    p != null -> Text("Not available for this login (plan limits apply to Claude and ChatGPT subscriptions).", style = Type.small)
                     planMsg != null -> Text(planMsg!!, style = Type.small)
                     else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Skeleton(Modifier.fillMaxWidth(0.5f).height(14.dp))
@@ -597,9 +601,10 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
         }
         Box(Modifier.padding(start = 4.dp).size(36.dp).clip(CircleShape).pressable(onClick = onFind).semantics { contentDescription = "Find in chat" },
             contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.SEARCH, Relay.Ink, 19.dp) }
-        Text("btw", Modifier.padding(start = 4.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
-            .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
-            fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
+        if (session?.agent != "codex") // side chat forks a Claude transcript; Codex has none yet
+            Text("btw", Modifier.padding(start = 4.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
+                .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
+                fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
     }
 }
 

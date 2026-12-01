@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, MODES, WINDOWS, AGENTS, type Agent } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
@@ -31,9 +31,12 @@ export default function NewSession() {
   const recentQ = useQuery({ queryKey: [base, 'recent-folders'], queryFn: api.recentFolders });
   const recent = recentQ.data ?? [];
   const [cwd, setCwd] = useState<string | null>(pre.get('cwd'));
-  const [sheet, setSheet] = useState<'machine' | 'folder' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
-  const models = useModels(base);
-  const [model, setModel] = useState('opus');
+  const [sheet, setSheet] = useState<'machine' | 'folder' | 'agent' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
+  const [agent, setAgent] = useState<Agent>('claude');
+  const claude = agent === 'claude';
+  const models = useModels(base, agent);
+  const [picked, setModel] = useState<string | null>(null); // null = the agent's default
+  const model = picked ?? defaultModel(agent, models);
   const [mode, setMode] = useState('acceptEdits');
   const [effort, setEffort] = useState<string | null>(null);
   const [win, setWin] = useState<string | null>(null);
@@ -44,7 +47,7 @@ export default function NewSession() {
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
-  const commands = useCommands(base, folder);
+  const commands = useCommands(base, claude ? folder : null); // ponytail: Codex skills aren't listed yet
   const skills = commands.filter((c) => !c.builtin);
   const at = useMentions(prompt, setPrompt, first);
   const q = at.query === null ? slashQuery(prompt, at.caret) : null;
@@ -57,7 +60,7 @@ export default function NewSession() {
   };
 
   const start = useMutation({
-    mutationFn: async () => api.create({ cwd: folder!, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), effort, compact_window: win }),
+    mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), effort, compact_window: claude ? win : null }),
     onSuccess: (s) => { att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 
@@ -101,10 +104,11 @@ export default function NewSession() {
         <section className="flex flex-col gap-2">
           <h2 className="section-label">Setup</h2>
           <div className="overflow-hidden rounded-2xl border border-line bg-surface">
-            <PickerRow label="Model" value={modelLabel(models, model)} onClick={() => setSheet('model')} />
+            <PickerRow label="Agent" value={AGENTS.find((a) => a.key === agent)!.label} onClick={() => setSheet('agent')} />
+            <PickerRow label="Model" value={model ? modelLabel(models, model) : 'Loading…'} onClick={() => setSheet('model')} />
             <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
             <PickerRow label="Permissions" value={MODES.find((m) => m.key === mode)!.label} hint={MODES.find((m) => m.key === mode)!.desc} onClick={() => setSheet('mode')} />
-            <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />
+            {claude && <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />}
           </div>
         </section>
 
@@ -145,7 +149,7 @@ export default function NewSession() {
       </main>
 
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-b from-ivory/0 to-ivory to-30% px-5 pt-3" style={{ paddingBottom: 'max(28px, env(safe-area-inset-bottom))' }}>
-        <Button size="lg" className="w-full" disabled={!folder || (!prompt.trim() && !att.items.length) || start.isPending} onClick={() => start.mutate()}>
+        <Button size="lg" className="w-full" disabled={!folder || !model || (!prompt.trim() && !att.items.length) || start.isPending} onClick={() => start.mutate()}>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span key={start.isPending ? 'p' : 'i'} initial={{ y: 14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -14, opacity: 0 }} className="flex items-center gap-2">
               {start.isPending ? 'Starting…' : <>Start on {name}<Icon.Arrow /></>}
@@ -157,6 +161,9 @@ export default function NewSession() {
       <Sheet open={sheet === 'machine'} onOpenChange={close} title="Machine">
         <Options options={machines.map((m) => ({ key: m.id, label: machineName(m), desc: new URL(m.url).host }))} value={machine.id}
           onPick={(k) => { if (k !== mid) { setMid(k); setCwd(null); } setSheet(null); }} />
+      </Sheet>
+      <Sheet open={sheet === 'agent'} onOpenChange={close} title="Agent">
+        <Options options={AGENTS} value={agent} onPick={(k) => { if (k !== agent) { setAgent(k as Agent); setModel(null); setEffort(null); } setSheet(null); }} />
       </Sheet>
       <Sheet open={sheet === 'model'} onOpenChange={close} title="Model">
         <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={model}

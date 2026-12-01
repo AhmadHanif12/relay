@@ -67,21 +67,22 @@ class RelayApi private constructor(val base: String) {
     /** URL to download one file from this machine. */
     fun fileUrl(path: String) = "$base/api/file?path=" + URLEncoder.encode(path, "UTF-8").replace("+", "%20")
     suspend fun recentFolders(): List<String> = get("/api/recent-folders")
-    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList()): Session =
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList(), agent: String = "claude"): Session =
         json.decodeFromString(call("/api/sessions", buildJsonObject {
-            put("cwd", cwd); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
+            put("cwd", cwd); put("agent", agent); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
             put("effort", effort); put("compact_window", compactWindow); images(images)
         }))
     /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
     suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
     suspend fun commands(cwd: String): List<Command> = get("/api/commands?cwd=" + URLEncoder.encode(cwd, "UTF-8").replace("+", "%20"))
     suspend fun context(id: String): ContextUsage = get("/api/sessions/$id/context")
-    /** Last successful /api/models, for labels. */
-    @Volatile var cachedModels: List<ModelInfo>? = null
-        private set
-    /** Claude plan limits; empty windows = not a Claude plan login or unknown. */
-    suspend fun usage(): PlanUsage = get("/api/usage")
-    suspend fun models(): List<ModelInfo> = cachedModels ?: get<List<ModelInfo>>("/api/models").also { cachedModels = it; lastModels = it }
+    private val modelCache = java.util.concurrent.ConcurrentHashMap<String, List<ModelInfo>>()
+    /** Last successful /api/models for [agent], for labels. */
+    fun cachedModels(agent: String = "claude"): List<ModelInfo>? = modelCache[agent]
+    /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
+    suspend fun usage(agent: String = "claude"): PlanUsage = get("/api/usage?agent=$agent")
+    suspend fun models(agent: String = "claude"): List<ModelInfo> = modelCache[agent]
+        ?: get<List<ModelInfo>>("/api/models?agent=$agent").also { modelCache[agent] = it; if (agent == "claude") lastModels = it }
     suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList()) {
         call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images) })
     }

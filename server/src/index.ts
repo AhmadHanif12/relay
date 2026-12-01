@@ -12,13 +12,18 @@ import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
+import * as codex from './codex.js';
+import type { Agent } from './db.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const MODES = new Set(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']);
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-const validModel = async (m: string) => (await modelList()).some((x) => x.value === m);
-// null = model default / 'auto' window; otherwise an effort level or a token count >= 100k.
-const validEffort = (e: unknown) => e === null || (typeof e === 'string' && EFFORTS.has(e));
+const AGENTS = new Set<Agent>(['claude', 'codex']);
+const models = (agent: Agent) => (agent === 'codex' ? codex.modelList() : modelList());
+const validModel = async (m: string, agent: Agent = 'claude') => (await models(agent)).some((x) => x.value === m);
+// null = model default / 'auto' window; otherwise an effort level (Codex: one the model lists) or a token count >= 100k.
+const validEffort = async (e: unknown, agent: Agent = 'claude', model = '') => e === null ||
+  (typeof e === 'string' && (agent === 'codex' ? !!(await codex.modelList()).find((x) => x.value === model)?.efforts.includes(e) : EFFORTS.has(e)));
 type InImage = { media_type: string; data: string };
 const MAX_IMAGES = 8;
 // The bytes must really be the declared image type (checked by magic number), not just claim to be.
@@ -139,8 +144,13 @@ app.get('/api/commands', async (req, reply) => {
   return commandsFor(cwd);
 });
 
-app.get('/api/models', async () => modelList());
-app.get('/api/usage', async () => (await planUsage()) ?? { plan: null, windows: [] });
+app.get('/api/models', async (req, reply) => {
+  const agent = ((req.query as { agent?: string }).agent ?? 'claude') as Agent;
+  if (!AGENTS.has(agent)) return reply.code(400).send({ error: 'unknown agent' });
+  try { return await models(agent); } catch (e) { return reply.code(502).send({ error: (e as Error).message }); }
+});
+app.get('/api/usage', async (req) =>
+  (await ((req.query as { agent?: string }).agent === 'codex' ? codex.planUsage() : planUsage())) ?? { plan: null, windows: [] });
 
 app.patch('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
@@ -152,10 +162,15 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     sessions.update(id, { title });
   }
   const p: Parameters<typeof applySettings>[1] = {};
-  if (b.model !== undefined) { if (!(await validModel(b.model))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
+  const { agent, model: curModel } = sessions.get(id)!;
+  if (b.model !== undefined) { if (!(await validModel(b.model, agent))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
   if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
-  if (b.effort !== undefined) { if (!validEffort(b.effort)) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
-  if (b.compact_window !== undefined) { if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' }); p.compact_window = b.compact_window; }
+  if (b.effort !== undefined) { if (!(await validEffort(b.effort, agent, p.model ?? curModel))) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
+  if (b.compact_window !== undefined) {
+    if (agent === 'codex' && b.compact_window !== null) return reply.code(400).send({ error: 'Codex sessions have no auto-compact setting' });
+    if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' });
+    p.compact_window = b.compact_window;
+  }
   const cur = sessions.get(id)! as Record<string, unknown>;
   for (const k of Object.keys(p) as (keyof typeof p)[]) if (cur[k] === p[k]) delete p[k];
   if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id) }; // no-op: no note in the chat
@@ -218,16 +233,22 @@ app.get('/api/sessions/:id', async (req, reply) => {
 });
 
 app.post('/api/sessions', async (req, reply) => {
-  const b = req.body as { cwd?: string; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[] };
-  const effort = b.effort ?? null, compact_window = b.compact_window ?? null;
+  const b = req.body as { cwd?: string; agent?: Agent; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[] };
+  const agent = b.agent ?? 'claude';
+  if (!AGENTS.has(agent)) return reply.code(400).send({ error: 'unknown agent' });
+  const effort = b.effort ?? null, compact_window = agent === 'codex' ? null : b.compact_window ?? null;
   const cwd = b.cwd && insideRoot(b.cwd);
-  const model = b.model ?? 'opus';
+  let model = b.model;
+  if (!model && agent === 'codex') {
+    try { model = (await codex.modelList()).find((m) => m.isDefault)?.value; } catch (e) { return reply.code(502).send({ error: (e as Error).message }); }
+  }
+  model ??= 'opus';
   const permission_mode = b.permission_mode ?? 'acceptEdits';
   const prompt = b.prompt?.trim() ?? '';
-  if (!cwd || !(await validModel(model)) || !MODES.has(permission_mode) || !validEffort(effort) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length))
+  if (!cwd || !(await validModel(model, agent)) || !MODES.has(permission_mode) || !(await validEffort(effort, agent, model)) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length))
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || 'Image' });
+  sessions.create({ id, cwd, agent, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || 'Image' });
   sendPrompt(id, prompt, 'user', saveImages(b.images ?? []));
   return sessions.get(id);
 });

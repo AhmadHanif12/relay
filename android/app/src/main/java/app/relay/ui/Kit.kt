@@ -330,10 +330,12 @@ fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float
     }
 }
 
-/** [api]'s /api/models, with the hardcoded fallback until (or if never) it answers. */
+/** [api]'s /api/models for [agent]; for Claude, the hardcoded fallback until (or if never) it answers. */
 @Composable
-fun rememberModels(api: RelayApi): List<ModelInfo> =
-    produceState(api.cachedModels ?: FALLBACK_MODELS, api) { value = api.cachedModels ?: FALLBACK_MODELS; runCatching { api.models() }.getOrNull()?.let { value = it } }.value
+fun rememberModels(api: RelayApi, agent: String = "claude"): List<ModelInfo> {
+    val start = api.cachedModels(agent) ?: if (agent == "claude") FALLBACK_MODELS else emptyList()
+    return produceState(start, api, agent) { value = start; runCatching { api.models(agent) }.getOrNull()?.let { value = it } }.value
+}
 
 /** Rename: prefilled field, Save PATCHes {title} (optimistic, via the caller). */
 @OptIn(ExperimentalMaterial3Api::class)
