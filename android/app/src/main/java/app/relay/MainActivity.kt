@@ -1,5 +1,8 @@
 package app.relay
 
+import app.relay.update.Updater
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import android.Manifest
 import android.content.Intent
 import android.os.Build
@@ -43,7 +46,15 @@ class MainActivity : ComponentActivity() {
     override fun onStart() { super.onStart(); Notices.started++ }
     override fun onStop() { Notices.started--; super.onStop() }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); openFrom(intent) }
+    override fun onResume() {
+        super.onResume()
+        Updater.resume(this)
+        lifecycleScope.launch { Updater.checkQuietly(this@MainActivity, 60 * 60 * 1000L) }
+    }
     private fun openFrom(i: Intent?) {
+        if (runCatching { i?.getBooleanExtra(Updater.EXTRA_UPDATE, false) }.getOrNull() == true) {
+            i!!.removeExtra(Updater.EXTRA_UPDATE); Updater.start(this); return
+        }
         // Exported activity: ignore extras that don't name a saved machine and a UUID session.
         val m = runCatching { i?.getStringExtra(Notices.EXTRA_MACHINE) }.getOrNull() ?: return
         i!!.removeExtra(Notices.EXTRA_MACHINE)
@@ -59,6 +70,7 @@ class MainActivity : ComponentActivity() {
         Machines.init(applicationContext)
         Appearance.init(applicationContext)
         Notices.channels(this)
+        Updater.channel(this)
         if (savedInstanceState == null) openFrom(intent)
         val prefs = getSharedPreferences("relay", MODE_PRIVATE)
         if (Build.VERSION.SDK_INT >= 33 && !Notices.permitted(this) && !prefs.getBoolean("asked_notify", false)) {

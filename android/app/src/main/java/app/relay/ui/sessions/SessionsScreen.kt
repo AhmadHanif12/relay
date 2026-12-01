@@ -322,6 +322,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 120.dp + navBottom),
                 ) {
+                    item("update") { app.relay.ui.UpdateBanner(Modifier.animateItem()) }
                     var gi = 0 // global row index, for the stagger delay
                     fun group(rows: List<TreeRow>, home: String?) {
                         val base = gi; gi += rows.size

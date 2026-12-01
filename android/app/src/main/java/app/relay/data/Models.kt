@@ -39,6 +39,10 @@ data class Session(
 @Serializable
 data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
 
+/** Another computer of the owner on the tailnet (`/api/peers`); it may or may not run Relay. */
+@Serializable
+data class Peer(val name: String, val url: String, val os: String)
+
 @Serializable
 data class Dir(val path: String, val parent: String? = null, val dirs: List<String>)
 

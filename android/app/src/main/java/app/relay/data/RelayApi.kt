@@ -56,6 +56,7 @@ class RelayApi private constructor(val base: String) {
     @Volatile private var homeDir: String? = null
 
     suspend fun sessions(): List<Session> = get("/api/sessions")
+    suspend fun peers(): List<Peer> = get("/api/peers")
     suspend fun search(q: String): List<Session> = get("/api/search?q=${java.net.URLEncoder.encode(q, "UTF-8")}")
     suspend fun session(id: String): Session = get("/api/sessions/$id")
     /** 3s timeout: used to validate a URL and as the online probe. */

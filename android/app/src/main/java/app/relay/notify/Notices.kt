@@ -155,6 +155,8 @@ class NoticeService : Service() {
         ServiceCompat.startForeground(this, Notices.ID_CONN, Notices.connection(this),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING else 0)
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
+        // New app releases: checked here too so the notification arrives while Relay is closed.
+        scope.launch { while (true) { app.relay.update.Updater.checkQuietly(this@NoticeService, 6 * 60 * 60 * 1000L); delay(60 * 60 * 1000L) } }
         scope.launch {
             Machines.list.collect { list ->
                 val keys = list.map { it.id to it.url }.toSet()
@@ -247,6 +249,7 @@ class NoticeReceiver : BroadcastReceiver() {
 
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) app.relay.update.Updater.updated(ctx)
             if (Notices.background(ctx) && Notices.permitted(ctx)) runCatching { Notices.sync(ctx) }
             return
         }

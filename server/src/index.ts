@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
@@ -103,6 +103,18 @@ app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
 });
 
 app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1 }));
+// The owner's other computers that are online on the tailnet; the app probes each for Relay to offer one-tap add.
+app.get('/api/peers', () => new Promise((done) => {
+  execFile('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 5000 }, (err, out) => {
+    if (err) return done([]);
+    try {
+      const st = JSON.parse(out);
+      done(Object.values<{ HostName: string; DNSName: string; OS: string; Online: boolean; UserID: number }>(st.Peer ?? {})
+        .filter((p) => p.Online && p.UserID === st.Self?.UserID && ['linux', 'macOS', 'windows'].includes(p.OS) && p.DNSName)
+        .map((p) => ({ name: p.HostName, url: `https://${p.DNSName.replace(/\.$/, '')}`, os: p.OS })));
+    } catch { done([]); }
+  });
+}));
 
 app.get('/api/fs', async (req, reply) => {
   const p = (req.query as { path?: string }).path || HOME;
