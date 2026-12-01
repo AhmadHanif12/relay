@@ -79,10 +79,13 @@ const FALLBACK_MODELS: Model[] = [
   { value: 'sonnet', displayName: 'Sonnet', description: 'Fast and strong for everyday coding', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'haiku', displayName: 'Haiku', description: 'Quickest, for small tasks', efforts: [] },
 ];
-export const useModels = (base: string, agent: Agent = 'claude') => {
-  const { data } = useQuery({ queryKey: [base, 'models', agent], queryFn: () => relay(base).models(agent), staleTime: Infinity });
-  return data?.length ? data : agent === 'claude' ? FALLBACK_MODELS : []; // ponytail: fallback doubles as the loading placeholder
+/** Models for `agent`, plus the error that stopped them loading (e.g. Codex not installed on that computer). */
+export const useModelList = (base: string, agent: Agent = 'claude') => {
+  const { data, error } = useQuery({ queryKey: [base, 'models', agent], queryFn: () => relay(base).models(agent), staleTime: Infinity, retry: agent === 'claude' ? 3 : 1 });
+  // ponytail: fallback doubles as the loading placeholder
+  return { models: data?.length ? data : agent === 'claude' ? FALLBACK_MODELS : [], error: error as Error | null };
 };
+export const useModels = (base: string, agent: Agent = 'claude') => useModelList(base, agent).models;
 /** The model a new session gets when none is picked. */
 export const defaultModel = (agent: Agent, models: Model[]) => (agent === 'claude' ? 'opus' : models.find((m) => m.isDefault)?.value ?? models[0]?.value ?? '');
 export const modelLabel = (models: Model[], k: string) => {

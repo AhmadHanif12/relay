@@ -332,9 +332,16 @@ fun Glyph(d: String, color: Color = Relay.Muted, size: Dp = 18.dp, stroke: Float
 
 /** [api]'s /api/models for [agent]; for Claude, the hardcoded fallback until (or if never) it answers. */
 @Composable
-fun rememberModels(api: RelayApi, agent: String = "claude"): List<ModelInfo> {
+fun rememberModels(api: RelayApi, agent: String = "claude"): List<ModelInfo> = rememberModelsState(api, agent).first
+
+/** Models for [agent], plus the error that stopped them loading (e.g. Codex not installed on that computer). */
+@Composable
+fun rememberModelsState(api: RelayApi, agent: String = "claude"): Pair<List<ModelInfo>, String?> {
     val start = api.cachedModels(agent) ?: if (agent == "claude") FALLBACK_MODELS else emptyList()
-    return produceState(start, api, agent) { value = start; runCatching { api.models(agent) }.getOrNull()?.let { value = it } }.value
+    return produceState(start to null as String?, api, agent) {
+        value = start to null
+        value = try { api.models(agent) to null } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { start to (e.message ?: "Couldn't load models") }
+    }.value
 }
 
 /** Rename: prefilled field, Save PATCHes {title} (optimistic, via the caller). */

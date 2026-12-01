@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, MODES, WINDOWS, AGENTS, type Agent } from '@/api';
+import { relay, fileUrl, useHome, useModelList, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, MODES, WINDOWS, AGENTS, type Agent } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
@@ -34,7 +34,7 @@ export default function NewSession() {
   const [sheet, setSheet] = useState<'machine' | 'folder' | 'agent' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
   const [agent, setAgent] = useState<Agent>('claude');
   const claude = agent === 'claude';
-  const models = useModels(base, agent);
+  const { models, error: modelsError } = useModelList(base, agent);
   const [picked, setModel] = useState<string | null>(null); // null = the agent's default
   const model = picked ?? defaultModel(agent, models);
   const [mode, setMode] = useState('acceptEdits');
@@ -105,7 +105,8 @@ export default function NewSession() {
           <h2 className="section-label">Setup</h2>
           <div className="overflow-hidden rounded-2xl border border-line bg-surface">
             <PickerRow label="Agent" value={AGENTS.find((a) => a.key === agent)!.label} onClick={() => setSheet('agent')} />
-            <PickerRow label="Model" value={model ? modelLabel(models, model) : 'Loading…'} onClick={() => setSheet('model')} />
+            <PickerRow label="Model" value={model ? modelLabel(models, model) : modelsError ? 'Unavailable' : 'Loading…'} hint={model ? undefined : modelsError?.message}
+              onClick={() => setSheet('model')} />
             <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
             <PickerRow label="Permissions" value={MODES.find((m) => m.key === mode)!.label} hint={MODES.find((m) => m.key === mode)!.desc} onClick={() => setSheet('mode')} />
             {claude && <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />}
