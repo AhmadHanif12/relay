@@ -195,3 +195,7 @@ cd android && ./gradlew :app:assembleRelease   # needs JDK 17+, ANDROID_HOME=~/A
 
 Each server also serves the latest release APK at `https://<machine>.<tailnet>.ts.net/relay.apk`,
 so a phone on the tailnet can download and sideload it directly.
+
+## License
+
+[MIT](LICENSE)

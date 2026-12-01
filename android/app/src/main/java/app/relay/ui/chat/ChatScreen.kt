@@ -63,6 +63,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.activity.compose.BackHandler
 import androidx.core.content.ContextCompat
+import android.content.Context
 import android.content.pm.PackageManager
 import android.Manifest
 import androidx.compose.animation.Crossfade
@@ -889,7 +890,16 @@ private fun Composer(
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
 ) {
     val att = rememberAttachments()
-    val tf = rememberTextFieldState()
+    val ctx = LocalContext.current
+    // Unsent text survives leaving the chat (and app restarts); one entry per session, cleared when sent or emptied.
+    // ponytail: drafts of deleted sessions stay behind (a few bytes each); prune on delete if it ever matters.
+    val drafts = remember { ctx.getSharedPreferences("relay.drafts", Context.MODE_PRIVATE) }
+    val tf = rememberTextFieldState(drafts.getString(sessionId, null) ?: "")
+    LaunchedEffect(sessionId) {
+        snapshotFlow { tf.text.toString() }.collect { t ->
+            drafts.edit().apply { if (t.isBlank()) remove(sessionId) else putString(sessionId, t) }.apply()
+        }
+    }
     val text = tf.text.toString()
     fun setText(s: String) = tf.setAll(s)
     var forced by remember { mutableStateOf(false) }  // opened with the "/" button over non-slash text
@@ -913,7 +923,6 @@ private fun Composer(
     val blocked = empty || att.busy || sending
     // Voice input, in-app: words stream into the box; the mic sits in the send slot while the box is empty.
     val dict = rememberDictation({ setText(it) }, { err = it })
-    val ctx = LocalContext.current
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) dict.start(text) else err = "Relay needs microphone access for voice input"
     }
