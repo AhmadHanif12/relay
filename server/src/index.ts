@@ -157,7 +157,11 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   if (b.model !== undefined) { if (!(await validModel(b.model, agent))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
   if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
   if (b.effort !== undefined) { if (!(await validEffort(b.effort, agent, p.model ?? curModel))) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
-  if (b.compact_window !== undefined) { if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' }); p.compact_window = b.compact_window; }
+  if (b.compact_window !== undefined) {
+    if (agent === 'codex' && b.compact_window !== null) return reply.code(400).send({ error: 'Codex sessions have no auto-compact setting' });
+    if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' });
+    p.compact_window = b.compact_window;
+  }
   const cur = sessions.get(id)! as Record<string, unknown>;
   for (const k of Object.keys(p) as (keyof typeof p)[]) if (cur[k] === p[k]) delete p[k];
   if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id) }; // no-op: no note in the chat

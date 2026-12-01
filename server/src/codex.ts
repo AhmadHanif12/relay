@@ -11,7 +11,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, type Image, type Answer } from './runner.js';
+import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -33,7 +33,7 @@ const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalP
 const policy = (mode: string) => POLICY[mode] ?? POLICY.default;
 
 // ---------------------------------------------------------------- connection
-type Rpc = { call: (method: string, params?: unknown) => Promise<any>; reply: (id: unknown, result?: unknown, error?: { code: number; message: string }) => void };
+export type Rpc = { call: (method: string, params?: unknown) => Promise<any>; reply: (id: unknown, result?: unknown, error?: { code: number; message: string }) => void };
 let conn: Promise<Rpc> | undefined;
 let child: ChildProcess | undefined;
 let stderrTail = '';
@@ -98,10 +98,11 @@ async function open(): Promise<Rpc> {
 }
 
 // ---------------------------------------------------------------- threads
-type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
+type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
 const asks = new Map<unknown, string>();             // JSON-RPC request id -> Relay approval id
+const planAsks = new Map<string, string>();          // sessionId -> the "plan ready" card waiting after a plan-mode turn
 
 const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk_session_id; return t ? threads.get(t) : undefined; };
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
@@ -115,21 +116,29 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
     const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy };
     p = (s.sdk_session_id
       ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
-      : rpc.call('thread/start', { ...base, serviceName: 'relay' })
+      // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
+      : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then((r) => {
-      const threadId: string = r.thread.id;
-      if (!s.sdk_session_id) sessions.update(s.id, { sdk_session_id: threadId });
-      const t: Thread = { sessionId: s.id, threadId, mine: new Set(), items: new Map(), used: new Set() };
-      threads.set(threadId, t);
-      return t;
+      if (!s.sdk_session_id) sessions.update(s.id, { sdk_session_id: r.thread.id });
+      return track(s.id, r.thread.id);
     }).finally(() => loading.delete(s.id));
     loading.set(s.id, p);
   }
   return p;
 }
 
+/** Starts following a loaded Codex thread for a session. */
+export function track(sessionId: string, threadId: string): Thread {
+  const t: Thread = { sessionId, threadId, mine: new Set(), items: new Map(), used: new Set() };
+  threads.set(threadId, t);
+  return t;
+}
+
 /** Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown. */
 export async function send(sessionId: string, text: string, images: Image[]) {
+  // A new message answers a waiting "plan ready" card by moving on: it expires.
+  const plan = planAsks.get(sessionId);
+  if (plan) { planAsks.delete(sessionId); cancelAsk(plan); }
   try {
     const s = sessions.get(sessionId);
     if (!s) return;
@@ -220,6 +229,7 @@ function use(t: Thread, item: any) {
     c.kind?.type === 'add' ? { file_path: c.path, content: patchInput([c]).new_string } : patchInput([c])));
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
   else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query })];
+  else if (item.type === 'dynamicToolCall') blocks = [block(item.id, `mcp__relay__${item.tool}`, item.arguments ?? {})];
   if (!blocks.length) return;
   t.used.add(item.id);
   assistant(t, blocks);
@@ -258,9 +268,19 @@ function completed(t: Thread, item: any) {
     case 'webSearch':
       use(t, item);
       return toolResult(t, item.id, '', false);
+    case 'dynamicToolCall':
+      use(t, item);
+      return toolResult(t, item.id, (item.contentItems ?? []).map((c: any) => c?.text ?? '').join('\n'), item.success === false);
     case 'contextCompaction':
       return emit(t.sessionId, 'relay_compact', { state: 'success' });
   }
+}
+
+/** This turn's tokens in the shape of Claude's result usage: thread totals now minus at turn start. */
+export function turnUsage(now: any, before: any) {
+  if (!now) return undefined;
+  const d = (k: string) => Math.max(0, (now[k] ?? 0) - (before?.[k] ?? 0));
+  return { input_tokens: Math.max(0, d('inputTokens') - d('cachedInputTokens')), cache_read_input_tokens: d('cachedInputTokens'), output_tokens: d('outputTokens') };
 }
 
 function finish(t: Thread, turn: any) {
@@ -268,18 +288,34 @@ function finish(t: Thread, turn: any) {
   t.items.clear(); t.used.clear();
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });
-  emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false, result: t.lastText ?? '' });
+  const usage = turnUsage(t.usage?.total, t.usageAtStart);
+  emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
+    result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
+  const planned = turn.status === 'completed' && sessions.get(t.sessionId)?.permission_mode === 'plan' ? t.lastText?.trim() : undefined;
   turnEnded(t.sessionId, t.lastText, failed);
   t.lastText = undefined;
+  if (planned) offerPlan(t.sessionId, planned);
 }
 
-function onNotify(method: string, p: any) {
+/** Codex has no ExitPlanMode tool: after a plan-mode turn, its answer becomes the same "plan ready" card Claude's gets. */
+function offerPlan(sessionId: string, plan: string) {
+  planAsks.set(sessionId, ask(sessionId, 'ExitPlanMode', { plan }, false, (a) => {
+    planAsks.delete(sessionId);
+    if (a.decision === 'deny') { if (a.message?.trim()) sendPrompt(sessionId, a.message.trim()); return; } // keep planning, with the user's notes
+    const mode = a.mode && a.mode !== 'plan' ? a.mode : 'acceptEdits';
+    sessions.update(sessionId, { permission_mode: mode });
+    emit(sessionId, 'relay_settings', { permission_mode: mode });
+    sendPrompt(sessionId, 'The plan is approved. Go ahead and implement it.');
+  }));
+}
+
+export function onNotify(method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
   if (!t) return;
   switch (method) {
     case 'turn/started':
-      t.turnId = p.turn?.id; t.lastText = undefined;
+      t.turnId = p.turn?.id; t.lastText = undefined; t.usageAtStart = t.usage?.total;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
       return;
     case 'item/started': return started(t, p.item);
@@ -293,7 +329,7 @@ function onNotify(method: string, p: any) {
 // ---------------------------------------------------------------- approvals
 const decision = (a: Answer) => (a.decision === 'deny' ? 'decline' : a.always ? 'acceptForSession' : 'accept');
 
-function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
+export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
   const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown) =>
@@ -313,7 +349,23 @@ function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       return go('AskUserQuestion', { questions: qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: q.options ?? [] })) }, false,
         (a) => ({ answers: Object.fromEntries(qs.map((q) => [q.id, { answers: a.decision === 'deny' || !a.answers?.[q.question] ? [] : [a.answers[q.question]] }])) }));
     }
-    default: // permission escalations, MCP elicitations: not offered on the phone yet
+    case 'item/permissions/requestApproval': {
+      // Grant exactly what was asked (for this turn, or the session with "always"); deny = grant nothing.
+      const want = p.permissions ?? {};
+      const granted = Object.fromEntries(Object.entries(want).filter(([, v]) => v != null));
+      return go('Permissions', { ...(p.reason ? { reason: p.reason } : {}), ...granted }, true,
+        (a) => ({ permissions: a.decision === 'deny' ? {} : granted, scope: a.always ? 'session' : 'turn' }));
+    }
+    case 'item/tool/call':
+      // Relay's own tools (start_session, message_session, read_session), run for this session.
+      return void relayTool(t.sessionId, p.tool, p.arguments).catch((e) => ({ text: String((e as Error)?.message ?? e), isError: true }))
+        .then((r) => rpc.reply(id, { contentItems: [{ type: 'inputText', text: r.text }], success: !r.isError }));
+    case 'mcpServer/elicitation/request':
+      // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
+      emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
+      return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+    default:
+      emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
       return rpc.reply(id, undefined, { code: -32601, message: `Relay does not handle ${method}` });
   }
 }
