@@ -2,7 +2,7 @@
 // Claude Code keeps every conversation as ~/.claude/projects/<folder>/<session id>.jsonl; Relay resumes by that id.
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { insideRoot } from './fsguard.js';
 
 const ROOT = process.env.RELAY_CLAUDE_PROJECTS ?? join(homedir(), '.claude', 'projects');
@@ -24,7 +24,10 @@ function promptText(content: unknown): string | null {
 const replyText = (content: unknown) => Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '';
 
 function parse(file: string, raw: string, mtime: number, size: number): Outside | null {
-  let id = '', cwd = '', source = '', aiTitle = '', first = '', model: string | null = null;
+  // The file name is the session's id (what `claude --resume` takes). A continued session's file opens with
+  // lines copied from its parent, which carry the parent's sessionId, so that field can't be trusted.
+  const id = basename(file, '.jsonl');
+  let cwd = '', source = '', aiTitle = '', first = '', model: string | null = null;
   const text: string[] = []; let len = 0;
   for (const line of raw.split('\n')) {
     // Most lines are tool traffic and attachments; only parse the few kinds we use.
@@ -32,7 +35,6 @@ function parse(file: string, raw: string, mtime: number, size: number): Outside 
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
     if (o.isSidechain) continue;
-    id ||= o.sessionId ?? '';
     if (!cwd && o.cwd) cwd = o.cwd;
     if (!source && o.entrypoint) source = o.entrypoint;
     if (o.type === 'ai-title' && o.aiTitle) aiTitle = o.aiTitle;

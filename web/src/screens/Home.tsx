@@ -22,6 +22,7 @@ export default function Home() {
   if (qs.some((q) => q.data)) queueMicrotask(() => { firstPaint.current = false; });
   const shown = machines.map((m, i) => [m, qs[i]] as const).filter(([m]) => !multi || !filter || filter === m.id);
   const [searching, setSearching] = useState(false);
+  const [newMenu, setNewMenu] = useState(false);
   const [query, setQuery] = useState('');
   const [q, setQ] = useState(''); // debounced
   useEffect(() => { const t = setTimeout(() => setQ(query.trim()), 250); return () => clearTimeout(t); }, [query]);
@@ -60,13 +61,20 @@ export default function Home() {
         </main>
       </PullToRefresh>}
 
-      {!searching && <motion.div initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
-        className="absolute right-5 flex items-center gap-2.5" style={{ bottom: 'max(28px, calc(env(safe-area-inset-bottom) + 12px))' }}>
-        {machines.length > 0 && <motion.a href="#/resume" {...press} className="flex h-13 items-center rounded-full border border-line bg-surface px-5 text-[15px] font-semibold text-ink shadow-[0_4px_16px_rgb(var(--shadow-color)/.08)]">Resume</motion.a>}
-        <motion.a href="#/new" {...press} className="flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_4px_16px_rgba(180,83,47,.32)]">
-          <Icon.Plus />New session
-        </motion.a>
-      </motion.div>}
+      {!searching && <motion.button {...press} onClick={() => setNewMenu(true)} initial={{ y: 80, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ ...spring, delay: 0.15 }}
+        className="absolute right-5 flex h-13 items-center gap-2 rounded-full bg-rust pr-5 pl-4 text-[15px] font-semibold text-white shadow-[0_4px_16px_rgba(180,83,47,.32)]"
+        style={{ bottom: 'max(28px, calc(env(safe-area-inset-bottom) + 12px))' }}>
+        <Icon.Plus />New
+      </motion.button>}
+      <Sheet open={newMenu} onOpenChange={setNewMenu} title="New">
+        <div className="mx-5 mb-6 overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
+          {([['#/new', 'New session', 'Start a fresh chat in a folder'], ['#/resume', 'Resume a session', 'Continue one from your terminal or desktop app']] as const).map(([href, t, d]) => (
+            <a key={href} href={href} onClick={() => setNewMenu(false)} className="flex flex-col gap-0.5 p-3.5 active:bg-paper">
+              <span className="text-[15px] font-medium text-ink">{t}</span><span className="text-[13px] text-muted">{d}</span>
+            </a>
+          ))}
+        </div>
+      </Sheet>
     </div>
   );
 }

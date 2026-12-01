@@ -246,6 +246,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
     var menuFor by remember { mutableStateOf<Session?>(null) }   // long-pressed row
     var renaming by remember { mutableStateOf<Session?>(null) }
     var deleting by remember { mutableStateOf<Session?>(null) }  // asks before deleting for good
+    var newMenu by remember { mutableStateOf(false) }
     val onMenu: (Session) -> Unit = { menuFor = it }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val isOpen: (Session) -> Boolean = { it.key in vm.expanded }
@@ -418,7 +419,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
             }
         }
 
-        // Resume (sessions from the terminal) + New session pills
+        // New pill: opens a menu with New session / Resume a session
         if (!searching) Row(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
@@ -426,16 +427,8 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                 .graphicsLayer {
                     val v = fabIn.value
                     translationY = (1f - v) * 100.dp.toPx(); alpha = v.coerceIn(0f, 1f)
-                },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-        if (machines.isNotEmpty()) Text("Resume", color = Relay.Ink, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.pressable(onClick = onResume).glow(Relay.Line).background(Relay.Surface, CircleShape)
-                .border(1.dp, Relay.Line, CircleShape).height(52.dp).wrapContentHeight().padding(horizontal = 20.dp))
-        Row(
-            Modifier
-                .pressable(onClick = if (machines.isEmpty()) onMachines else ({ onNew(null, null) }))
+                }
+                .pressable(onClick = if (machines.isEmpty()) onMachines else ({ newMenu = true }))
                 .glow(Relay.Rust)
                 .background(Relay.Rust, CircleShape)
                 .height(52.dp)
@@ -444,9 +437,9 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Glyph(Color.White, 18.dp, plusPath)
-            Text(if (machines.isEmpty()) "Add a machine" else "New session", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(if (machines.isEmpty()) "Add a machine" else "New", color = Color.White, fontFamily = Inter, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
-        }
+        if (newMenu) NewMenu(onDismiss = { newMenu = false }, onNew = { onNew(null, null) }, onResume = onResume)
 
         menuFor?.let { s ->
             SessionMenu(s, onDismiss = { menuFor = null }, onNew = { onNew(s.machineId, s.cwd) }, onRename = { renaming = s }, onStop = { vm.stop(s) }, onArchive = { vm.archive(s) }, onDelete = { deleting = s })
@@ -722,6 +715,30 @@ private fun SearchResults(results: List<Session>?, error: String?, q: String, mu
     }
 }
 
+/** The New pill's menu: start a session, or pick up one from the terminal / desktop app. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewMenu(onDismiss: () -> Unit, onNew: () -> Unit, onResume: () -> Unit) {
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).navigationBarsPadding().fillMaxWidth().card()) {
+            listOf(
+                Triple("New session", "Start a fresh chat in a folder", onNew),
+                Triple("Resume a session", "Continue one from your terminal or desktop app", onResume),
+            ).forEachIndexed { i, (title, desc, act) ->
+                if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                Column(Modifier.fillMaxWidth().stagger(i).pressable { scope.hideThen(state) { onDismiss(); act() } }
+                    .padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = Type.rowTitle, color = Relay.Ink)
+                    Text(desc, style = Type.small.copy(fontSize = 13.sp))
+                }
+            }
+        }
+    }
+}
+
 /** Long-press menu: New session here, Rename, Stop (when running), Archive, Delete. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -900,7 +917,7 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
         if (q.isNotEmpty()) delay(250)
         val each = coroutineScope { machines.map { m -> async { runCatching { m.api.outsideSessions(q).map { m to it } } } }.awaitAll() }
         if (each.isNotEmpty() && each.all { it.isFailure }) error = each.first().exceptionOrNull()?.message ?: "Couldn't load sessions"
-        value = each.flatMap { it.getOrDefault(emptyList()) }.sortedByDescending { it.second.updatedAt }
+        value = each.flatMap { it.getOrDefault(emptyList()) }.distinctBy { it.first.id + it.second.id }.sortedByDescending { it.second.updatedAt }
     }
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
         SearchBar(query, { query = it }, "Search terminal sessions", onClose = onBack,

@@ -24,15 +24,17 @@ function session(id: string, entrypoint: string, prompt: string, reply: string) 
 test('outside sessions: listed, filtered, searched and converted', async () => {
   try {
     mkdirSync(join(root, 'proj'));
-    writeFileSync(join(root, 'proj', 'a.jsonl'), session('aaa', 'claude-desktop', 'fix the payroll export', 'Done, the export works.'));
-    writeFileSync(join(root, 'proj', 'b.jsonl'), session('bbb', 'sdk-ts', 'made by relay', 'ok'));
-    writeFileSync(join(root, 'proj', 'c.jsonl'), session('ccc', 'cli', 'hello', 'hi there'));
+    writeFileSync(join(root, 'proj', 'aaa.jsonl'), session('aaa', 'claude-desktop', 'fix the payroll export', 'Done, the export works.'));
+    writeFileSync(join(root, 'proj', 'bbb.jsonl'), session('bbb', 'sdk-ts', 'made by relay', 'ok'));
+    writeFileSync(join(root, 'proj', 'ccc.jsonl'), session('ccc', 'cli', 'hello', 'hi there'));
+    // A continued session's file starts with lines copied from its parent, carrying the parent's sessionId.
+    writeFileSync(join(root, 'proj', 'ddd.jsonl'), session('ccc', 'cli', 'hello', 'hi there'));
 
     const all = await outsideSessions('', new Set());
-    assert.deepEqual(all.map((s) => s.id).sort(), ['aaa', 'ccc']); // sdk-ts skipped
+    assert.deepEqual(all.map((s) => s.id).sort(), ['aaa', 'ccc', 'ddd']); // sdk-ts skipped, ids from file names
     assert.equal(all.find((s) => s.id === 'aaa')!.source, 'Desktop app');
     assert.equal(all.find((s) => s.id === 'ccc')!.title, 'Title ccc');
-    assert.deepEqual((await outsideSessions('', new Set(['ccc']))).map((s) => s.id), ['aaa']); // already in Relay
+    assert.deepEqual((await outsideSessions('', new Set(['ccc']))).map((s) => s.id).sort(), ['aaa', 'ddd']); // already in Relay
 
     const hit = await outsideSessions('EXPORT works', new Set());
     assert.deepEqual(hit.map((s) => s.id), ['aaa']);
