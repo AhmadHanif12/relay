@@ -657,6 +657,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Context -> ContextCard(it.report, modifier.entrance(fresh))
         is ChatItem.Child -> ChildCard(it, modifier.entrance(fresh)) { onOpen(it.id) }
         is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
+        is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
     }
 }

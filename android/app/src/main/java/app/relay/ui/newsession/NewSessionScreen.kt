@@ -416,7 +416,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
 
     LaunchedEffect(path, reload) {
         failed = false
-        try { dir = api.fs(path) } catch (e: CancellationException) { throw e } catch (e: Exception) { failed = true }
+        try { dir = api.fs(path, files = true) } catch (e: CancellationException) { throw e } catch (e: Exception) { failed = true }
         refreshing = false
     }
     fun go(p: String, fwd: Boolean) { haptic(HapticFeedbackType.TextHandleMove); forward = fwd; dir = null; failed = false; path = p }
@@ -482,12 +482,13 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
                             (slideOutHorizontally(Motion.snappy()) { -it * d / 3 } + fadeOut(Motion.snappy())) using SizeTransform(clip = false)
                     }) { v ->
                     val dirs = v.dir?.dirs?.filter { hidden || !it.startsWith(".") }.orEmpty()
+                    val files = v.dir?.files?.filter { hidden || !it.name.startsWith(".") }.orEmpty()
                     // LazyColumn wraps its content height up to the box, so the card hugs short lists.
                     LazyColumn(Modifier.padding(horizontal = 20.dp).fillMaxWidth().card()) {
                         when {
                             v.failed -> item { Text("Can't open that folder.", style = Type.small.copy(fontSize = 13.sp, color = Relay.Bad), modifier = Modifier.padding(16.dp)) }
                             v.dir == null -> items(6) { FolderSkeleton() }
-                            dirs.isEmpty() -> item { Text("No subfolders.", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.padding(16.dp)) }
+                            dirs.isEmpty() && files.isEmpty() -> item { Text("Empty folder.", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.padding(16.dp)) }
                             else -> itemsIndexed(dirs, key = { _, d -> d }) { i, d ->
                                 if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                                 Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).stagger(i)
@@ -498,6 +499,12 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
                                     Glyph(G.CHEVRON, size = 16.dp)
                                 }
                             }
+                        }
+                        // Files below the folders: tap to download to the phone.
+                        if (!v.failed && v.dir != null) itemsIndexed(files, key = { _, f -> "file:" + f.name }) { i, f ->
+                            if (i > 0 || dirs.isNotEmpty()) HorizontalDivider(color = Relay.LineSoft)
+                            app.relay.ui.FileRow(api, v.dir.path.trimEnd('/', '\\') + "/" + f.name, f.name, f.size,
+                                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 8.dp), hint = "Tap to download")
                         }
                     }
                 }

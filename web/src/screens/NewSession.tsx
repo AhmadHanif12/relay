@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
@@ -193,8 +194,9 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
   const [path, setPath] = useState(start);
   const [hidden, setHidden] = useState(false);
   const [dir, setDir] = useState(1);
-  const { data, isError, isPending, refetch } = useQuery({ queryKey: [base, 'fs', path ?? ''], queryFn: () => relay(base).fs(path) });
+  const { data, isError, isPending, refetch } = useQuery({ queryKey: [base, 'fs', path ?? ''], queryFn: () => relay(base).fs(path, true) });
   const dirs = (data?.dirs ?? []).filter((d) => hidden || !d.startsWith('.'));
+  const files = (data?.files ?? []).filter((f) => hidden || !f.name.startsWith('.'));
   const go = (p: string, d: number) => { setDir(d); setPath(p); };
   // Windows: chips to jump between home and drives; kept while the next folder loads.
   const [roots, setRoots] = useState<string[]>([]);
@@ -240,7 +242,11 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
                   <span className="text-muted"><Icon.Chevron /></span>
                 </motion.button>
               ))}
-              {data && !dirs.length && <div className="p-4 text-[13px] text-muted">No subfolders.</div>}
+              {files.map((f) => (
+                <FileRow key={'f:' + f.name} url={fileUrl(base, `${data!.path.replace(/[\\/]+$/, '')}/${f.name}`)} name={f.name} size={f.size}
+                  className="min-h-14 w-full border-b border-line-soft px-3.5 py-2 last:border-0" />
+              ))}
+              {data && !dirs.length && !files.length && <div className="p-4 text-[13px] text-muted">Empty folder.</div>}
             </motion.div>
           </AnimatePresence>
         </div>

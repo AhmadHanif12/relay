@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { insideRoot } from './fsguard.js';
+import { insideRoot, fileAt } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
 
@@ -108,7 +108,7 @@ function start(sessionId: string): Runner {
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
-      allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session'],
+      allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
       ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
     },
   });
@@ -251,7 +251,8 @@ function relayTools(parentId: string) {
   return createSdkMcpServer({
     name: 'relay',
     instructions: 'Relay sub-sessions: start_session runs an independent Claude Code session (its own context) that the user can open on their phone. ' +
-      'When it finishes a turn its final message is delivered back to you as a user message starting with "[Sub-session". Use it for parallelizable, self-contained work.',
+      'When it finishes a turn its final message is delivered back to you as a user message starting with "[Sub-session". Use it for parallelizable, self-contained work. ' +
+      'send_file puts a file from this computer in the chat so the user can download and open it on their phone; use it whenever they ask for a file (a PDF, an image, a report you made).',
     tools: [
       tool('start_session', 'Start a sub-session: a separate Claude Code session that works on a self-contained task in parallel and reports its final message back to you when done. Returns its id.', {
         prompt: z.string().min(1).describe('Complete brief for the sub-session: it does not see this conversation.'),
@@ -284,6 +285,15 @@ function relayTools(parentId: string) {
         if (why) return fail(why);
         try { sendPrompt(a.id, a.text); } catch (e) { return fail((e as Error).message); }
         return ok('Sent.');
+      }),
+      tool('send_file', 'Send a file from this computer to the user\'s phone: it appears in the chat as a card they tap to download and open. Use when the user asks for a file.', {
+        path: z.string().min(1).describe('Absolute path of the file'),
+      }, async (a) => {
+        let f;
+        try { f = fileAt(a.path); } catch { f = null; }
+        if (!f) return fail('not a file Relay can share (it must exist and be under the home folder, or on a drive on Windows)');
+        emit(parentId, 'relay_file', { path: f.path, name: f.name, size: f.size });
+        return ok(`Sent ${f.name} (${f.size} bytes) to the chat. The user can tap it to download.`);
       }),
       tool('read_session', 'Read the recent transcript of another Relay session (sub-session or tagged), by id.', {
         id: z.string(), turns: z.number().int().min(1).max(50).optional().describe('How many recent exchanges (default 10)'),

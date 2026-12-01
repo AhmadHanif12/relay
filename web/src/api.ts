@@ -21,7 +21,9 @@ export type TaskOutput = { size: number; truncated: boolean } & (
   { kind: 'text'; text: string } | { kind: 'transcript'; entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] });
 export type InImage = { media_type: string; data: string }; // base64, no data: prefix
 /** roots: home + each drive, only from Windows machines. */
-export type Dir = { path: string; parent: string | null; dirs: string[]; roots?: string[] };
+export type Dir = { path: string; parent: string | null; dirs: string[]; roots?: string[]; files?: { name: string; size: number }[] };
+/** Download link for one file on a machine. */
+export const fileUrl = (base: string, path: string) => `${base}/api/file?path=${encodeURIComponent(path)}`;
 
 async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
   // No body: GET, unless a method is named (DELETE).
@@ -40,7 +42,7 @@ export const relay = (base: string) => {
     sessions: () => r<Session[]>('/api/sessions'),
     search: (q: string) => r<Session[]>(`/api/search?q=${encodeURIComponent(q)}`),
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
-    fs: (path?: string) => r<Dir>(`/api/fs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+    fs: (path?: string, files = false) => r<Dir>(`/api/fs?${[path && `path=${encodeURIComponent(path)}`, files && 'files=1'].filter(Boolean).join('&')}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),
     create: (b: { cwd: string; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
     patch: (id: string, b: Settings & { title?: string }) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),

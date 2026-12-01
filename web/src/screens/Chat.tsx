@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Model, type Session, type Settings, type Task } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -23,7 +24,7 @@ import * as Icon from '@/icons';
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval;
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number };
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => !(b.type === 'image' && b.file)).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -58,6 +59,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       if (c) Object.assign(c, { title: data.title, status: data.status }, data.summary !== undefined && { summary: data.summary });
       else { const n: Child = { k: 'child', ...data }; children.set(data.id, n); items.push(n); }
     }
+    else if (type === 'relay_file') items.push({ k: 'file', path: data.path, name: data.name, size: data.size ?? 0 });
     else if (type === 'relay_approval') { const a: Approval = { k: 'approval', ...data }; approvals.set(data.id, a); items.push(a); }
     else if (type === 'relay_approval_result') { const a = approvals.get(data.id); if (a) a.result = data; }
     else if (type === 'relay_partial_text') items.push({ k: 'text', text: data.text });
@@ -66,6 +68,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
         const report = b.type === 'text' && data.message.model === '<synthetic>' ? parseContextReport(b.text) : null;
         if (report) items.push({ k: 'context', report });
         else if (b.type === 'text' && b.text.trim()) items.push({ k: 'text', text: b.text });
+        else if (b.type === 'tool_use' && b.name === 'mcp__relay__send_file') { /* shown by the relay_file card */ }
         else if (b.type === 'tool_use') { const t: Tool = { k: 'tool', id: b.id, name: b.name, input: b.input }; tools.set(b.id, t); items.push(t); }
       }
     } else if (type === 'user' && typeof data.message?.content === 'string') {
@@ -94,7 +97,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
 /** What find-in-chat matches: the words a person reads in the row. */
 const findText = (it: Item): string | undefined =>
   it.k === 'user' || it.k === 'text' || it.k === 'note' ? it.text : it.k === 'report' ? `${it.title}\n${it.text}`
-    : it.k === 'child' ? `${it.title}\n${it.summary ?? ''}` : it.k === 'tool' ? `${it.name} ${typeof it.input === 'object' ? Object.values(it.input ?? {}).filter((x) => typeof x === 'string').join(' ') : ''}` : undefined;
+    : it.k === 'file' ? it.name : it.k === 'child' ? `${it.title}\n${it.summary ?? ''}` : it.k === 'tool' ? `${it.name} ${typeof it.input === 'object' ? Object.values(it.input ?? {}).filter((x) => typeof x === 'string').join(' ') : ''}` : undefined;
 
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
 const seen = new Set<string>();
@@ -384,6 +387,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
     return <motion.div {...enter} className={BUBBLE}><BubbleBody text={it.text} images={it.images} mid={mid} /></motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
+  if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;

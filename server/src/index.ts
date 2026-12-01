@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events, slim, search } from './db.js';
-import { HOME, insideRoot, listDirs } from './fsguard.js';
+import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -117,9 +117,18 @@ app.get('/api/peers', () => new Promise((done) => {
 }));
 
 app.get('/api/fs', async (req, reply) => {
-  const p = (req.query as { path?: string }).path || HOME;
-  const r = listDirs(p);
+  const q = req.query as { path?: string; files?: string };
+  const r = listDirs(q.path || HOME, q.files === '1');
   return r ?? reply.code(400).send({ error: 'not a directory under home' });
+});
+
+// Download one file (folder browser, or a card from send_file). Same roots as browsing.
+app.get('/api/file', async (req, reply) => {
+  const f = fileAt(String((req.query as { path?: unknown }).path ?? ''));
+  if (!f) return reply.code(404).send({ error: 'no such file' });
+  return reply.header('content-type', mimeOf(f.name)).header('content-length', f.size)
+    .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`)
+    .header('cache-control', 'private, no-store').send(createReadStream(f.path));
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));

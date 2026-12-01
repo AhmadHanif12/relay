@@ -45,7 +45,10 @@ data class Peer(val name: String, val url: String, val os: String)
 
 @Serializable
 /** [roots]: places to jump to (home + each drive), only sent by Windows machines. */
-data class Dir(val path: String, val parent: String? = null, val dirs: List<String>, val roots: List<String> = emptyList())
+data class Dir(val path: String, val parent: String? = null, val dirs: List<String>, val roots: List<String> = emptyList(), val files: List<FileEntry> = emptyList())
+
+@Serializable
+data class FileEntry(val name: String, val size: Long)
 
 /** One row of the server's append-only events table, or a live-only frame (seq == null). */
 @Serializable
@@ -141,6 +144,8 @@ sealed interface ChatItem {
     data class Context(val report: ContextReport) : ChatItem
     /** A sub-session this one started (relay_child); one card per child id, latest status. */
     data class Child(val id: String, val title: String, val status: String, val summary: String) : ChatItem
+    /** A file Claude sent with send_file (relay_file): tap to download and open. */
+    data class File(val path: String, val name: String, val size: Long) : ChatItem
     /** Auto-delivered report from a sub-session (relay_prompt from=child). */
     data class Report(val title: String, val text: String) : ChatItem
     /** A tool waiting for the phone (relay_approval); [result] from relay_approval_result. */
@@ -155,6 +160,7 @@ fun ChatItem.findText(): String? = when (this) {
     is ChatItem.Text -> text
     is ChatItem.Report -> "$title\n$text"
     is ChatItem.Child -> "$title\n$summary"
+    is ChatItem.File -> name
     is ChatItem.Note -> text
     is ChatItem.Tool -> summary
     else -> null

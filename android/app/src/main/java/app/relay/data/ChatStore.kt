@@ -18,6 +18,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -423,6 +425,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                     d.str("summary")?.takeIf { it.isNotEmpty() } ?: old?.summary.orEmpty())
                 if (i == null) { children[id] = items.size; items += c } else items[i] = c
             }
+            "relay_file" -> items += ChatItem.File(d.str("path") ?: continue, d.str("name").orEmpty(), d?.get("size")?.jsonPrimitive?.longOrNull ?: 0)
             "relay_approval" -> {
                 val id = d.str("id") ?: continue
                 approvals[id] = items.size
@@ -451,6 +454,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                             val id = o.str("id").orEmpty()
                             val input = o["input"] ?: JsonObject(emptyMap())
                             val name = o.str("name").orEmpty()
+                            if (name == "mcp__relay__send_file") continue // the relay_file card shows it
                             if (name == "Write" && "/.claude/plans/" in input.obj.str("file_path").orEmpty()) planFile = input.obj.str("content")
                             tools[id] = items.size
                             items += ChatItem.Tool(id, toolLabel(name), toolSummary(name, input), pretty.encodeToString(JsonElement.serializer(), input), null)

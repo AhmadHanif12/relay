@@ -23,6 +23,8 @@ export const Copy = () => <I d="M9 9h10v10H9zM5 15V5h10" size={17} />;
 export const Image = () => <I d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 18M15.5 9.5h.01" size={20} />;
 export const Pencil = () => <I d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4" size={18} />;
 export const Mic = () => <I d="M9 6a3 3 0 016 0v5a3 3 0 01-6 0zM5 11a7 7 0 0014 0M12 18v3" size={20} w={2} />;
+export const Download = () => <I d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14" size={18} w={2} />;
+export const Doc = () => <I d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8zM14 3v5h5M9 13h6M9 17h4" size={19} />;
 export const Search = () => <I d="M11 18a7 7 0 110-14 7 7 0 010 14zM16 16l4 4" size={20} />;
 export const CaretUp = () => <I d="M6 15l6-6 6 6" size={18} w={2} />;
 export const CaretDown = () => <I d="M6 9l6 6 6-6" size={18} w={2} />;
