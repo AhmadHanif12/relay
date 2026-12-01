@@ -42,6 +42,9 @@ for (const col of ['effort', 'compact_window'])
 // Which CLI runs the session. For 'codex', sdk_session_id holds the Codex thread id.
 if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'agent'))
   db.exec(`ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude'`);
+// Bytes of the Claude Code transcript already checked for messages added outside Relay (desktop app, terminal).
+if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'synced_size'))
+  db.exec(`ALTER TABLE sessions ADD COLUMN synced_size INTEGER`);
 
 // Server just started: nothing can still be running.
 db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run();
@@ -49,6 +52,7 @@ db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run()
 export type Session = {
   id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string; agent: Agent;
   model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
+  synced_size?: number | null;
 };
 export type Event = { seq: number; type: string; data: unknown };
 export type Agent = 'claude' | 'codex';
@@ -95,6 +99,8 @@ export const sessions = {
   archive: (id: string) => q.archive.run(id).changes > 0,
   children: (id: string) => q.children.all(id) as Session[],
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
+  /** Not a user-visible change, so updated_at stays. */
+  setSynced: (id: string, size: number) => db.prepare(`UPDATE sessions SET synced_size = ? WHERE id = ?`).run(size, id),
   update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
     const keys = Object.keys(patch);
     db.prepare(`UPDATE sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @now WHERE id = @id`)

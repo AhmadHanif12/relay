@@ -2,6 +2,8 @@ import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMes
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
+import { transcriptFile, transcriptEvents } from './terminal.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot, fileAt } from './fsguard.js';
@@ -175,6 +177,39 @@ export function turnEnded(sessionId: string, lastText: string | undefined, faile
   setStatus(sessionId, 'idle');
   reportToParent(sessionId, lastText, failed);
   notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (lastText ?? '').slice(0, 300), error: failed });
+}
+
+/**
+ * Picks up messages added to the session's transcript outside Relay (desktop app, terminal) since the last look:
+ * they're added to the chat, and Relay's idle CLI, which holds the older chat in memory, is closed so the next
+ * prompt resumes from the file. Relay's own lines (entrypoint sdk-*) are skipped.
+ */
+const syncing = new Map<string, Promise<void>>();
+export function syncOutside(sessionId: string): Promise<void> {
+  const busy = syncing.get(sessionId);
+  if (busy) return busy;
+  const p = (async () => {
+    const s = sessions.get(sessionId);
+    if (!s?.sdk_session_id || s.agent === 'codex') return;
+    const file = await transcriptFile(s.sdk_session_id);
+    if (!file) return;
+    const size = (await stat(file)).size;
+    const from = s.synced_size;
+    if (from == null || size < from) { sessions.setSynced(sessionId, size); return; } // first look: start from here
+    if (size === from) return;
+    const fh = await open(file, 'r');
+    const buf = Buffer.alloc(size - from);
+    try { await fh.read(buf, 0, buf.length, from); } finally { await fh.close(); }
+    const end = buf.lastIndexOf(10) + 1; // whole lines only; a line still being written waits for next time
+    if (!end) return;
+    sessions.setSynced(sessionId, from + end);
+    const ev = transcriptEvents(buf.subarray(0, end).toString('utf8'), s.sdk_session_id, true);
+    if (!ev.length) return;
+    if (sessions.get(sessionId)?.status !== 'running') stop(sessionId);
+    for (const e of ev) emit(sessionId, e.type, e.data);
+  })().catch(() => {}).finally(() => syncing.delete(sessionId));
+  syncing.set(sessionId, p);
+  return p;
 }
 
 function stop(sessionId: string) {

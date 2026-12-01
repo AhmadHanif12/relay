@@ -107,19 +107,24 @@ export async function outsideSession(id: string) {
 }
 
 /** The conversation as Relay events: prompts as relay_prompt, Claude's messages and tool results as the SDK shapes Relay stores. */
-export async function outsideEvents(s: Outside): Promise<{ type: string; data: unknown }[]> {
+export async function outsideEvents(s: Outside) {
+  return transcriptEvents(await readFile(s.file, 'utf8'), s.id);
+}
+
+/** Transcript lines (JSONL) as Relay events. notRelay: skip lines Relay's own CLI wrote (entrypoint sdk-*). */
+export function transcriptEvents(raw: string, id: string, notRelay = false): { type: string; data: unknown }[] {
   const ev: { type: string; data: unknown }[] = [];
-  for (const line of (await readFile(s.file, 'utf8')).split('\n')) {
+  for (const line of raw.split('\n')) {
     if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"'))) continue;
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
-    if (o.isSidechain || o.isMeta || !o.message) continue;
-    if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: s.id } });
+    if (o.isSidechain || o.isMeta || !o.message || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
+    if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
     else {
       const t = promptText(o.message.content);
       if (t) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' } });
       else if (Array.isArray(o.message.content) && o.message.content.some((b: any) => b?.type === 'tool_result'))
-        ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: s.id } });
+        ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
     }
   }
   return ev;
@@ -148,4 +153,13 @@ export async function openElsewhere(): Promise<Map<string, string>> {
   }
   psCache = { at: Date.now(), map };
   return map;
+}
+
+/** Where Claude Code keeps a session's transcript, any project folder. */
+export async function transcriptFile(id: string): Promise<string | null> {
+  for (const d of await readdir(ROOT).catch(() => [] as string[])) {
+    const f = join(ROOT, d, `${id}.jsonl`);
+    if (await stat(f).then(() => true, () => false)) return f;
+  }
+  return null;
 }

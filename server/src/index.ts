@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
+import { stat } from 'node:fs/promises';
 import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect } from 'node:net';
@@ -9,7 +10,7 @@ import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn } from './runner.js';
+import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside } from './runner.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -149,6 +150,7 @@ app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
   sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: 'acceptEdits', effort: null, compact_window: null, title: o.title });
   sessions.update(rid, { sdk_session_id: o.id });
   for (const e of await outsideEvents(o)) events.append(rid, e.type, e.data);
+  sessions.setSynced(rid, (await stat(o.file)).size); // later additions on the computer are picked up from here
   return sessions.get(rid);
 });
 
@@ -244,7 +246,9 @@ app.get('/api/search', async (req) => {
 app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length })));
 
 app.get('/api/sessions/:id', async (req, reply) => {
-  const s = sessions.get((req.params as { id: string }).id);
+  const { id } = req.params as { id: string };
+  await syncOutside(id); // messages added in the desktop app or a terminal since last time
+  const s = sessions.get(id);
   if (!s) return reply.code(404).send({ error: 'not found' });
   // Also open in the desktop app or a terminal: that copy won't see what's sent from here.
   const open_in = s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
@@ -279,6 +283,7 @@ app.post('/api/sessions/:id/prompt', async (req, reply) => {
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
   if (!validImages(b.images)) return reply.code(400).send({ error: `up to ${MAX_IMAGES} png/jpeg/gif/webp images` });
   if (!text && !b.images?.length) return reply.code(400).send({ error: 'empty prompt' });
+  await syncOutside(id); // so Claude continues from what was said on the computer too
   sendPrompt(id, text, 'user', saveImages(b.images ?? []));
   return { ok: true };
 });
