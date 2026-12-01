@@ -27,24 +27,25 @@ function parse(file: string, raw: string, mtime: number, size: number): Outside 
   // The file name is the session's id (what `claude --resume` takes). A continued session's file opens with
   // lines copied from its parent, which carry the parent's sessionId, so that field can't be trusted.
   const id = basename(file, '.jsonl');
-  let cwd = '', source = '', aiTitle = '', first = '', model: string | null = null;
+  let cwd = '', source = '', aiTitle = '', customTitle = '', first = '', model: string | null = null;
   const text: string[] = []; let len = 0;
   for (const line of raw.split('\n')) {
     // Most lines are tool traffic and attachments; only parse the few kinds we use.
-    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"type":"ai-title"'))) continue;
+    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"type":"ai-title"') || line.includes('"type":"custom-title"'))) continue;
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
     if (o.isSidechain) continue;
     if (!cwd && o.cwd) cwd = o.cwd;
     if (!source && o.entrypoint) source = o.entrypoint;
     if (o.type === 'ai-title' && o.aiTitle) aiTitle = o.aiTitle;
+    if (o.type === 'custom-title' && o.customTitle) customTitle = o.customTitle; // renamed by the user
     const add = (t: string) => { if (len < TEXT_CAP) { text.push(t); len += t.length; } };
     // A continued session opens with the summary of the previous one: searchable, but not a title.
-    if (o.type === 'user' && !o.isMeta) { const t = promptText(o.message?.content); if (t && !t.startsWith('[Request interrupted')) { if (!t.startsWith('This session is being continued')) first ||= t; add(t); } }
+    if (o.type === 'user' && !o.isMeta) { const t = promptText(o.message?.content); if (t && !t.startsWith('[Request interrupted')) { if (!t.startsWith('This session is being continued') && !t.startsWith('<')) first ||= t; add(t); } }
     if (o.type === 'assistant') { const t = replyText(o.message?.content); if (t) add(t); if (o.message?.model) model = o.message.model; }
   }
   if (!id || !cwd || !(first || text.length)) return null;
-  return { id, file, cwd, source, updated_at: mtime, size, model, title: (aiTitle || first || 'Continued session').replace(/\s+/g, ' ').trim().slice(0, 80), text: text.join('\n') };
+  return { id, file, cwd, source, updated_at: mtime, size, model, title: (customTitle || aiTitle || first || 'Continued session').replace(/\s+/g, ' ').trim().slice(0, 80), text: text.join('\n') };
 }
 
 /** Every outside session, newest first. Files are re-read only when they change. */
