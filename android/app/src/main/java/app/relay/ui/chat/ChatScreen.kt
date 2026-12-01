@@ -908,18 +908,17 @@ private fun Composer(
     }
     val text = tf.text.toString()
     fun setText(s: String) = tf.setAll(s)
-    var forced by remember { mutableStateOf(false) }  // opened with the "/" button over non-slash text
     var hidden by remember { mutableStateOf(false) }  // dismissed with back until the text changes
     // "/" typed at the start or after a space opens the picker for that word; mid-message only if a command matches
     // (so "/etc" in prose doesn't). Picking replaces just that word, so several skills can go in one message.
     val sq = if (tf.selection.collapsed) slashQuery(text, tf.selection.start) else null
     val slashing = sq != null && (text.trimStart().startsWith("/$sq") || commands.orEmpty().any { it.name.contains(sq, ignoreCase = true) })
-    val picking = (slashing || forced) && !hidden
+    val picking = slashing && !hidden
     val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
     val mq = if (tf.selection.collapsed && !picking) mentionQuery(text, tf.selection.start) else null
     val mentioning = mq != null && !hidden
     val focus = remember { FocusRequester() }
-    BackHandler(picking || mentioning) { forced = false; hidden = true }
+    BackHandler(picking || mentioning) { hidden = true }
     var err by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -955,7 +954,7 @@ private fun Composer(
         if (blocked) return
         val m = mentions.toMap()
         val imgs = att.take()
-        setText(""); err = null; forced = false; mentions.clear()
+        setText(""); err = null; mentions.clear()
         haptic(HapticFeedbackType.TextHandleMove)
         sending = imgs.isNotEmpty()
         scope.launch {
@@ -988,11 +987,10 @@ private fun Composer(
             enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + slideInVertically(Motion.bouncy()) { it / 3 } + fadeIn(Motion.snappy()),
             exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + fadeOut(Motion.snappy()),
         ) {
-            SkillPicker(commands, if (slashing) sq.orEmpty() else "") { c ->
+            SkillPicker(commands, sq.orEmpty()) { c ->
                 haptic(HapticFeedbackType.TextHandleMove)
                 val (t, at) = insertCommand(text, tf.selection.start, c.name)
                 tf.edit { replace(0, length, t); selection = TextRange(at) }
-                forced = false
                 focus.requestFocus()
             }
         }
@@ -1027,7 +1025,13 @@ private fun Composer(
                     Modifier.pressable {
                         haptic(HapticFeedbackType.TextHandleMove)
                         hidden = false
-                        if (text.isEmpty()) setText("/") else forced = !forced
+                        // Types "/" at the cursor, so what follows filters the list (tap again to take it back out).
+                        val c = tf.selection.start
+                        if (sq != null) tf.edit { replace(c - sq.length - 1, c, ""); selection = TextRange(c - sq.length - 1) }
+                        else {
+                            val ins = if (c == 0 || text[c - 1].isWhitespace()) "/" else " /"
+                            tf.edit { replace(c, c, ins); selection = TextRange(c + ins.length) }
+                        }
                         focus.requestFocus()
                     }.size(40.dp).clip(CircleShape).background(slashBg).semantics { contentDescription = "Skills and commands" },
                     contentAlignment = Alignment.Center,

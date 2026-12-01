@@ -184,12 +184,18 @@ export function MentionPicker({ base, exclude, query, home, onPick, className }:
 }
 
 /** Prompt text with `@[Title](session:id)` tokens as tappable chips. */
+// A `/skill` word: at the start or after a space, and followed by a space or the end (so not a path like /etc/hosts).
+// ponytail: by shape, not checked against the folder's skill list; a lone "/word" in prose gets a chip too.
+const TOKEN = new RegExp(`${MENTION.source}|(?<=^|\\s)/([\\w.:-]+)(?=\\s|$)`, 'g');
+
+/** `@[Title](session:id)` as session chips and `/skill` words as skill chips. */
 export function withChips(text: string, mid: string) {
   const out: React.ReactNode[] = [];
   let at = 0;
-  for (const m of text.matchAll(MENTION)) {
-    out.push(text.slice(at, m.index),
-      <a key={m.index} href={`#/m/${mid}/s/${m[2]}`} className="box-decoration-clone rounded-md bg-mention px-1 py-px font-medium text-rust-ink">@{m[1]}</a>);
+  for (const m of text.matchAll(TOKEN)) {
+    out.push(text.slice(at, m.index), m[2]
+      ? <a key={m.index} href={`#/m/${mid}/s/${m[2]}`} className="box-decoration-clone rounded-md bg-mention px-1 py-px font-medium text-rust-ink">@{m[1]}</a>
+      : <span key={m.index} className="box-decoration-clone rounded-md bg-rust-tint px-1 py-px font-mono text-[0.92em] font-medium text-rust-ink">/{m[3]}</span>);
     at = m.index + m[0].length;
   }
   return at ? [...out, text.slice(at)] : text;
