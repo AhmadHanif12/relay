@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -420,6 +421,9 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
     }
     fun go(p: String, fwd: Boolean) { haptic(HapticFeedbackType.TextHandleMove); forward = fwd; dir = null; failed = false; path = p }
 
+    var roots by remember { mutableStateOf(emptyList<String>()) } // kept while the next folder loads
+    LaunchedEffect(dir) { dir?.let { roots = it.roots } }
+
     // On a failed open we still let the user climb out.
     val up = dir?.parent ?: path?.takeIf { failed && it != home }?.substringBeforeLast('/')?.ifEmpty { "/" }
 
@@ -448,6 +452,25 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
                 }
             }
 
+            // Windows: jump between home and drives.
+            if (roots.size > 1) {
+                val at = (dir?.path ?: path ?: home).orEmpty()
+                val on = roots.filter { at.startsWith(it, ignoreCase = true) }.maxByOrNull { it.length }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    roots.forEach { r ->
+                        val sel = r == on
+                        val bg by animateColorAsState(if (sel) Relay.Ink else Relay.Surface, Motion.soft(), label = "root")
+                        Box(Modifier.height(34.dp).clip(RoundedCornerShape(10.dp)).background(bg).border(1.dp, if (sel) Relay.Ink else Relay.Line, RoundedCornerShape(10.dp))
+                            .pressable { if (!sel || dir?.path != r) go(r, fwd = roots.indexOf(r) > roots.indexOf(on)) }.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center) {
+                            Text(if (r == home) "Home" else r.trimEnd('\\', '/').ifEmpty { r }, style = Type.body.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
+                                color = if (sel) Relay.Ivory else Relay.Body))
+                        }
+                    }
+                }
+            }
+
             PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshing = true; reload++ },
                 modifier = Modifier.weight(1f).fillMaxWidth()) {
                 // contentKey: only a change of folder slides; loading -> loaded swaps in place.
@@ -468,7 +491,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
                             else -> itemsIndexed(dirs, key = { _, d -> d }) { i, d ->
                                 if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                                 Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).stagger(i)
-                                    .pressable { go(v.dir.path.trimEnd('/') + "/" + d, fwd = true) }.padding(horizontal = 14.dp),
+                                    .pressable { go(v.dir.path.trimEnd('/', '\\') + "/" + d, fwd = true) }.padding(horizontal = 14.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Glyph(G.FOLDER)
                                     Text(d, style = Type.body.copy(fontSize = 14.5.sp), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -483,7 +506,7 @@ private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss:
             val current = dir
             val label = when {
                 current == null -> "Use folder"
-                current.path == home || current.parent == null -> "Use home folder"
+                current.path == home -> "Use home folder"
                 else -> "Use " + baseName(current.path)
             }
             PrimaryButton(label, enabled = current != null, modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp).fillMaxWidth()) {

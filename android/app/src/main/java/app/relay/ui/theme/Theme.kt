@@ -1,5 +1,6 @@
 package app.relay.ui.theme
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.material3.MaterialTheme
@@ -108,15 +109,17 @@ fun RelayTheme(content: @Composable () -> Unit) {
     val dark = when (Appearance.mode) { "Light" -> false; "Dark" -> true; else -> isSystemInDarkTheme() }
     Relay.dark = dark // ponytail: plain snapshot write; every Relay.X read below recomposes on flip
     val scheme = if (dark) darkColorScheme() else lightColorScheme()
-    MaterialTheme(
-        colorScheme = scheme.copy(
-            primary = Relay.Rust, onPrimary = Color.White, secondary = Relay.Clay,
-            background = Relay.Ivory, onBackground = Relay.Ink, surface = Relay.Ivory, onSurface = Relay.Ink,
-            surfaceContainerLow = Relay.Ivory, surfaceContainer = Relay.Surface, surfaceContainerHigh = Relay.Surface,
-            surfaceVariant = Relay.Sand, onSurfaceVariant = Relay.Muted, outline = Relay.Line, outlineVariant = Relay.LineSoft,
-            error = Relay.Bad, surfaceTint = Color.Transparent,
-        ),
-        typography = Typography(bodyMedium = Type.body, bodyLarge = Type.body.copy(fontSize = 15.sp)),
-        content = content,
-    )
+    CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr) {
+        MaterialTheme(
+            colorScheme = scheme.copy(
+                primary = Relay.Rust, onPrimary = Color.White, secondary = Relay.Clay,
+                background = Relay.Ivory, onBackground = Relay.Ink, surface = Relay.Ivory, onSurface = Relay.Ink,
+                surfaceContainerLow = Relay.Ivory, surfaceContainer = Relay.Surface, surfaceContainerHigh = Relay.Surface,
+                surfaceVariant = Relay.Sand, onSurfaceVariant = Relay.Muted, outline = Relay.Line, outlineVariant = Relay.LineSoft,
+                error = Relay.Bad, surfaceTint = Color.Transparent,
+            ),
+            typography = Typography(bodyMedium = Type.body, bodyLarge = Type.body.copy(fontSize = 15.sp)),
+            content = content,
+        )
+    }
 }

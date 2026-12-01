@@ -44,7 +44,8 @@ data class MachineInfo(val name: String, val host: String? = null, val home: Str
 data class Peer(val name: String, val url: String, val os: String)
 
 @Serializable
-data class Dir(val path: String, val parent: String? = null, val dirs: List<String>)
+/** [roots]: places to jump to (home + each drive), only sent by Windows machines. */
+data class Dir(val path: String, val parent: String? = null, val dirs: List<String>, val roots: List<String> = emptyList())
 
 /** One row of the server's append-only events table, or a live-only frame (seq == null). */
 @Serializable

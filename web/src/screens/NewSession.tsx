@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, useHome, useModels, useCommands, modelLabel, effortLabel, windowLabel, MODES, WINDOWS } from '@/api';
@@ -196,6 +196,11 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
   const { data, isError, isPending, refetch } = useQuery({ queryKey: [base, 'fs', path ?? ''], queryFn: () => relay(base).fs(path) });
   const dirs = (data?.dirs ?? []).filter((d) => hidden || !d.startsWith('.'));
   const go = (p: string, d: number) => { setDir(d); setPath(p); };
+  // Windows: chips to jump between home and drives; kept while the next folder loads.
+  const [roots, setRoots] = useState<string[]>([]);
+  useEffect(() => { if (data) setRoots(data.roots ?? []); }, [data]);
+  const at = data?.path ?? path ?? home ?? '';
+  const on = roots.filter((r) => at.toLowerCase().startsWith(r.toLowerCase())).sort((a, b) => b.length - a.length)[0];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -207,6 +212,17 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
           Hidden
         </label>
       </div>
+      {roots.length > 1 && (
+        <div className="no-scrollbar flex gap-2 overflow-x-auto px-5 pb-2.5">
+          {roots.map((r) => (
+            <button key={r} onClick={() => r !== data?.path && go(r, roots.indexOf(r) > roots.indexOf(on ?? '') ? 1 : -1)}
+              className={cn('h-[34px] shrink-0 rounded-[10px] border px-3.5 text-[13.5px] font-medium transition-colors',
+                r === on ? 'border-ink bg-ink text-ivory' : 'border-line bg-surface text-body')}>
+              {r === home ? 'Home' : r.replace(/[\\/]+$/, '') || r}
+            </button>
+          ))}
+        </div>
+      )}
       <PullToRefresh onRefresh={() => refetch()} className="no-scrollbar min-h-0 flex-1 px-5">
         {isError && <p className="pb-2 text-[13px] text-bad">Can't open that folder.</p>}
         <div className="overflow-hidden rounded-2xl border border-line bg-surface">
@@ -216,7 +232,7 @@ function Browser({ base, start, onPick }: { base: string; start?: string; onPick
               initial="enter" animate="center" exit="exit">
               {isPending && Array.from({ length: 6 }, (_, i) => <FolderSkeleton key={i} />)}
               {dirs.map((d, i) => (
-                <motion.button key={d} {...press} onClick={() => go(`${data!.path}/${d}`, 1)}
+                <motion.button key={d} {...press} onClick={() => go(`${data!.path.replace(/[\\/]+$/, '')}/${d}`, 1)}
                   initial={{ opacity: 0 }} animate={{ opacity: 1, transition: { delay: Math.min(i, 12) * 0.02 } }}
                   className="flex min-h-12 w-full items-center gap-3 border-b border-line-soft px-3.5 text-left text-ink last:border-0">
                   <span className="text-muted"><Icon.Folder /></span>

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { insideRoot } from './fsguard.ts';
+import { insideRoot, listDirs, roots, HOME } from './fsguard.ts';
 
 test('insideRoot blocks escapes', () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'relay-')));
@@ -21,4 +21,11 @@ test('insideRoot blocks escapes', () => {
   assert.equal(insideRoot(join(root, 'esc'), root), null);
   assert.equal(insideRoot(root + '-sibling', root), null);
   assert.equal(insideRoot(join(root, 'missing'), root), null);
+});
+
+test('roots: home only off Windows; listing has no roots field there', () => {
+  assert.deepEqual(roots('linux'), [HOME]);
+  const r = listDirs(HOME)!;
+  assert.equal(r.parent, null);
+  assert.equal('roots' in r, false);
 });

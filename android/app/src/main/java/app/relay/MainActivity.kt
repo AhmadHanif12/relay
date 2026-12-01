@@ -4,7 +4,10 @@ import app.relay.update.Updater
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import java.util.Locale
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +45,13 @@ import app.relay.ui.theme.RelayTheme
 
 class MainActivity : ComponentActivity() {
     private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { Notices.sync(this) }
+
+    // English, left-to-right everywhere: an Urdu/Arabic phone must not mirror the layout or change number and date formats.
+    override fun attachBaseContext(base: Context) {
+        Locale.setDefault(Locale.US)
+        val c = Configuration(base.resources.configuration).apply { setLocale(Locale.US); setLayoutDirection(Locale.US) }
+        super.attachBaseContext(base.createConfigurationContext(c))
+    }
 
     override fun onStart() { super.onStart(); Notices.started++ }
     override fun onStop() { Notices.started--; super.onStop() }
