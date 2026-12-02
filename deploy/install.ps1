@@ -58,6 +58,24 @@ function Stop-Relay {
   Start-Sleep -Seconds 1
 }
 
+# Updating stops Relay (Windows locks its files while it runs), which would end replies, workflows and background
+# agents in progress. Relay 0.1.34+ reports what is running in state.json; wait until that is nothing.
+function Wait-Idle {
+  $f = Join-Path $Data 'state.json'
+  $shown = $false
+  while ($true) {
+    try { $st = Get-Content $f -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return }
+    $fresh = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $st.at) -lt 60000
+    if (-not $st.busy -or -not $fresh -or -not (Get-Process -Id $st.pid -ErrorAction SilentlyContinue)) { return }
+    if (-not $shown) {
+      Note "Relay is running $($st.busy) session(s). Waiting for them to finish so nothing is interrupted."
+      Note 'Leave this window open (Ctrl+C cancels the update).'
+      $shown = $true
+    }
+    Start-Sleep -Seconds 15
+  }
+}
+
 # The tailnet HTTPS port `tailscale serve` maps to $target; with -Free, else the first free one of 8443..8450.
 function Serve-Port($target, [switch]$Free) {
   $st = $null
@@ -201,6 +219,7 @@ try {
     Note "Relay version: $Ref"
   }
   Set-Location $Dir
+  Wait-Idle
   Stop-Relay   # a running Relay locks node_modules files
 
   npm.cmd ci --no-audit --no-fund

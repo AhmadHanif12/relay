@@ -65,6 +65,25 @@ stop_nohup() {
   rm -f "$DATA/relay.pid"
 }
 
+# Relay 0.1.34+ restarts itself once nothing is running (state.json "drain":true): an update then never interrupts
+# a reply, workflow or background agent. Older versions don't, and are restarted right away.
+drains() {
+  local pid
+  pid=$(grep -o '"pid":[0-9]*' "$DATA/state.json" 2>/dev/null | grep -o '[0-9]*$') || return 1
+  grep -q '"drain":true' "$DATA/state.json" && [[ $(ps -p "$pid" -o command= 2>/dev/null) == *server/dist/index.js* ]]
+}
+restart_when_idle() {
+  touch "$DATA/restart-when-idle"
+  info "Relay is updated. It switches to the new version as soon as nothing is running,"
+  info "so replies, workflows and background agents in progress are not interrupted."
+}
+warn_busy() {
+  local n
+  n=$(grep -o '"busy":[0-9]*' "$DATA/state.json" 2>/dev/null | grep -o '[0-9]*$') || return 0
+  [ "${n:-0}" -gt 0 ] && warn "Restarting Relay now stops $n running session(s)."
+  rm -f "$DATA/restart-when-idle"
+}
+
 uninstall() {
   echo "Removing the Relay background service..."
   if [ "$OS" = Darwin ]; then
@@ -286,6 +305,7 @@ main() {
   if [ "$OS" = Darwin ]; then
     LOG=$DATA/relay.log
     mkdir -p "$(dirname "$PLIST")"
+    OLD_PLIST=$(cat "$PLIST" 2>/dev/null || true)
     cat >"$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -309,10 +329,15 @@ main() {
 </dict>
 </plist>
 PLIST
-    launchctl bootout "gui/$(id -u)/com.relay.server" 2>/dev/null || true
-    for _ in 1 2 3 4 5; do launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break; sleep 1; done
-    launchctl print "gui/$(id -u)/com.relay.server" >/dev/null 2>&1 ||
-      die "macOS refused to start the Relay service." "Log out and back in, then run this again."
+    if [ "$OLD_PLIST" = "$(cat "$PLIST")" ] && launchctl print "gui/$(id -u)/com.relay.server" >/dev/null 2>&1 && drains; then
+      restart_when_idle   # launchd (KeepAlive) starts it again when it exits
+    else
+      warn_busy
+      launchctl bootout "gui/$(id -u)/com.relay.server" 2>/dev/null || true
+      for _ in 1 2 3 4 5; do launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break; sleep 1; done
+      launchctl print "gui/$(id -u)/com.relay.server" >/dev/null 2>&1 ||
+        die "macOS refused to start the Relay service." "Log out and back in, then run this again."
+    fi
   elif have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
     LOG="journalctl --user -u relay -f"
     mkdir -p "$(dirname "$UNIT")"
@@ -337,7 +362,12 @@ WantedBy=default.target
 UNIT
     systemctl --user daemon-reload
     systemctl --user enable relay.service
-    systemctl --user restart relay.service || die "the Relay service failed to start." "See why with: journalctl --user -u relay -e"
+    if systemctl --user is-active -q relay.service && drains; then
+      restart_when_idle   # systemd (Restart=on-failure) starts it again; a changed unit applies then too
+    else
+      warn_busy
+      systemctl --user restart relay.service || die "the Relay service failed to start." "See why with: journalctl --user -u relay -e"
+    fi
     # Keep running after logout and start at boot without logging in.
     if [[ $(loginctl show-user "$USER" -p Linger 2>/dev/null) != *yes* ]]; then
       loginctl enable-linger "$USER" 2>/dev/null || as_root loginctl enable-linger "$USER" ||
@@ -347,6 +377,7 @@ UNIT
     LOG=$DATA/relay.log
     warn "This system has no systemd user services (e.g. WSL1 or a container), so Relay runs with nohup."
     warn "It will NOT restart by itself after a reboot; run this installer again to start it."
+    warn_busy
     stop_nohup
     env "$LISTEN" "$PLISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
     echo $! >"$DATA/relay.pid"

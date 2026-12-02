@@ -82,6 +82,13 @@ export function taskOutput(sessionId: string, taskId: string, bytes = 2_000_000)
 }
 
 /** A task's output file: JSONL transcripts become readable entries, anything else is text. */
+/** A workflow agent's task arrives wrapped in a harness preamble with the script's text indented under it: show just the task. */
+export function unframe(t: string) {
+  if (!t.startsWith('[Workflow harness')) return t;
+  const i = t.indexOf('follows:\n');
+  return i < 0 ? t : t.slice(i + 9).split('\n').map((l) => l.replace(/^ {2}/, '')).join('\n').trim();
+}
+
 export function outputOf(path: string, bytes = 2_000_000) {
   const { text, size, truncated } = tail(path, bytes);
   const lines = text.split('\n').filter(Boolean);
@@ -90,10 +97,13 @@ export function outputOf(path: string, bytes = 2_000_000) {
   const entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] = [];
   for (const l of lines) {
     let m: any; try { m = JSON.parse(l); } catch { continue; }
+    // Only the conversation: agent transcripts also hold api-request/attachment lines (system prompt, hook and
+    // MCP notices) that aren't the agent's work.
+    if ((m.type !== 'user' && m.type !== 'assistant') || m.isMeta) continue;
     const content = m.message?.content;
-    if (typeof content === 'string') { entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(content, 4000) }); continue; }
+    if (typeof content === 'string') { entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(unframe(content), 4000) }); continue; }
     for (const b of Array.isArray(content) ? content : []) {
-      if (b.type === 'text' && b.text?.trim()) entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(b.text, 4000) });
+      if (b.type === 'text' && b.text?.trim()) entries.push({ role: m.type === 'assistant' ? 'assistant' : 'user', text: clip(m.type === 'user' ? unframe(b.text) : b.text, 4000) });
       else if (b.type === 'tool_use') {
         const i = b.input ?? {};
         const arg = i.command ?? i.file_path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? JSON.stringify(i);

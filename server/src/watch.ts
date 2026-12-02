@@ -38,7 +38,24 @@ export async function withFileTasks(evTasks: Task[], sdkId: string | null | unde
   if (live) return [...evTasks, ...ft.filter((t) => t.parent)];
   const dropped = new Set(ft.filter((t) => t.type === 'local_workflow' && t.taskId && seen.has(t.taskId)).map((t) => t.id));
   const extra = ft.filter((t) => !seen.has(t.id) && !(t.toolUseId && seen.has(t.toolUseId)) && !dropped.has(t.id) && !(t.parent && dropped.has(t.parent)));
-  return [...evTasks, ...extra];
+  return byTime(evTasks, extra);
+}
+
+/**
+ * Newest first, both lists interleaved. Relay's tasks (newest first) mostly carry no time (shell commands have none),
+ * so each gets the latest time known at or below it in the list: the newest older task that has an end time.
+ */
+export function byTime(ev: Task[], files: FileTask[]): (Task | FileTask)[] {
+  const est = new Array<number>(ev.length);
+  let known = 0;
+  for (let i = ev.length - 1; i >= 0; i--) { known = Math.max(known, ev[i].endTime ?? 0); est[i] = known; }
+  const out: (Task | FileTask)[] = [];
+  let i = 0;
+  for (const f of [...files].sort((a, b) => b.at - a.at)) {
+    while (i < ev.length && est[i] >= f.at) out.push(ev[i++]);
+    out.push(f);
+  }
+  return out.concat(ev.slice(i));
 }
 
 /** Subagents and workflows of a session, from its files. held: a process outside Relay has the session open. */

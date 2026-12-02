@@ -15,6 +15,7 @@ import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, co
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
+import { watchForUpdate, updatePending } from './drain.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -113,7 +114,8 @@ app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
   return reply.code(code).send({ error: code >= 500 ? 'internal error' : err.message });
 });
 
-app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1 }));
+// updatePending: a new version is installed and starts once nothing is running.
+app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1, updatePending: updatePending() }));
 // The owner's other computers that are online on the tailnet; the app probes each for Relay to offer one-tap add.
 app.get('/api/peers', () => new Promise((done) => {
   execFile('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 5000 }, (err, out) => {
@@ -526,6 +528,7 @@ if (SOCKET) {
   try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
+watchForUpdate((m) => app.log.info(m));
 
 // Previews never stop Relay from starting: a failed listener is logged and the API offers the setup fix.
 const listen = (arg: object) => new Promise<void>((ok, fail) => { previews.once('error', fail).listen(arg, () => { previews.off('error', fail); ok(); }); });

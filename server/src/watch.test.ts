@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const root = mkdtempSync(join(tmpdir(), 'relay-projects-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
-const { fileTasks, withFileTasks, workflowDetail } = await import('./watch.ts');
+const { fileTasks, withFileTasks, workflowDetail, byTime } = await import('./watch.ts');
 
 test('workflows and subagents run outside Relay are read from their files', async () => {
   const s = join(root, 'p', 'www');
@@ -43,4 +43,12 @@ test('workflows and subagents run outside Relay are read from their files', asyn
   utimesSync(join(run, 'journal.jsonl'), old, old);
   assert.equal((await fileTasks('www', false)).find((x) => x.id === 'wf_1')!.status, 'killed');
   assert.equal((await fileTasks('www', true)).find((x) => x.id === 'wf_1')!.status, 'running');
+});
+
+test('tasks from the computer are placed among Relay\'s by time, newest first', () => {
+  const t = (id: string, endTime?: number) => ({ id, description: id, backgrounded: true, status: 'completed', startSeq: 0, endTime });
+  const f = (id: string, at: number) => ({ ...t(id), external: true as const, at });
+  // Relay's list is newest first; sh2 has no time, so it counts as at least as new as agent1 (100).
+  const out = byTime([t('sh3'), t('agent2', 300), t('sh2'), t('agent1', 100), t('sh1')], [f('wfA', 200), f('wfB', 400), f('old', 50)]);
+  assert.deepEqual(out.map((x) => x.id), ['wfB', 'sh3', 'agent2', 'wfA', 'sh2', 'agent1', 'old', 'sh1']);
 });
