@@ -793,7 +793,7 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
 
 /** Copies the whole message; long-press the text itself to select part of it. */
 @Composable
-internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
+internal fun CopyButton(text: String, modifier: Modifier = Modifier, tint: Color = Relay.Muted, label: String = "Copy message") {
     val clipboard = LocalClipboardManager.current
     val haptic = rememberHaptics()
     val scope = rememberCoroutineScope()
@@ -802,9 +802,9 @@ internal fun CopyButton(text: String, modifier: Modifier = Modifier) {
         modifier.size(32.dp).clip(CircleShape).pressable {
             clipboard.setText(AnnotatedString(text)); haptic(HapticFeedbackType.TextHandleMove)
             copied = true; scope.launch { delay(1500); copied = false }
-        }.semantics { contentDescription = if (copied) "Copied" else "Copy message" },
+        }.semantics { contentDescription = if (copied) "Copied" else label },
         contentAlignment = Alignment.Center,
-    ) { app.relay.ui.Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else Relay.Muted, 15.dp) }
+    ) { app.relay.ui.Glyph(if (copied) G.CHECK else G.COPY, if (copied) Relay.Live else tint, 15.dp) }
 }
 
 /** Streamed prose: each new chunk fades in. Text arriving mid-fade joins it at the current alpha (never darkens back). */

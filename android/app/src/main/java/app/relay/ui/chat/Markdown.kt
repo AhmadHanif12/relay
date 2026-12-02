@@ -2,6 +2,9 @@ package app.relay.ui.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -230,11 +233,13 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
                     val (header, rows) = remember(b) { b.text.lines().let { l -> tableCells(l[0]) to l.drop(2).map(::tableCells) } }
                     GfmTable(header, rows)
                 }
-                K.CODE -> Box(
-                    Modifier.fillMaxWidth().codeBox(10.dp)
-                        .horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)
-                ) {
-                    Text(remember(b, f, mark) { plain(b.text, b.at, f, Relay.CodeText).marked(mark) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.CodeText), softWrap = false)
+                // Its own selection (a drag in a sideways-scrolling box fights the message's selection), plus a copy button.
+                K.CODE -> Box(Modifier.fillMaxWidth().codeBox(10.dp)) {
+                    // The scroll area stops (and clips) short of the copy button so long lines don't run under it.
+                    SelectionContainer(Modifier.padding(end = 36.dp).clipToBounds().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp)) {
+                        Text(remember(b, f, mark) { plain(b.text, b.at, f, Relay.CodeText).marked(mark) }, style = Type.code.copy(fontSize = 12.sp, color = Relay.CodeText), softWrap = false)
+                    }
+                    DisableSelection { CopyButton(b.text, Modifier.align(Alignment.TopEnd).padding(2.dp), tint = Relay.CodeText.copy(alpha = 0.7f), label = "Copy code") }
                 }
             }
         }
