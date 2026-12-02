@@ -1,10 +1,12 @@
 import { createPublicKey, verify } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { dir } from './db.js';
 import { FLAG } from './drain.js';
+import { CLAUDE } from './runner.js';
 
 // Self-update for installed releases: the launcher ($DATA/launcher.mjs) runs $DATA/versions/<current>/server.mjs.
 // We fetch the newest GitHub release, check its signature, unpack it beside the running one, point current.json at it
@@ -110,9 +112,23 @@ async function tick() {
   if (managed && auto() && status().available) await apply();
 }
 
+/**
+ * Relay's mod for Claude Code (mod/relay-bridge) comes from this repository's marketplace. After each start (so after
+ * each update) bring it to this release's version, if it's installed; adding it is the installer's question.
+ * ponytail: Claude Code's own marketplace autoUpdate refreshed the catalog but left the installed mod as it was.
+ */
+export async function updateMod(log: (m: string) => void) {
+  const plugin = (...a: string[]) => promisify(execFile)(CLAUDE, ['plugin', ...a], { cwd: homedir(), timeout: 120_000 });
+  try {
+    if (!(await plugin('list')).stdout.includes('relay-bridge@relay')) return;
+    await plugin('marketplace', 'update', 'relay');
+    await plugin('update', 'relay-bridge@relay', '--scope', 'user');
+  } catch (e) { log(`Couldn't update the Relay mod for Claude Code: ${(e as Error).message}`); }
+}
+
 export function startUpdater(log: (m: string) => void) {
   if (!managed) return;
   const run = () => tick().then(() => state.error && log(state.error), () => {});
-  setTimeout(run, 60_000).unref(); // let the server settle first
+  setTimeout(() => { void run(); void updateMod(log); }, 60_000).unref(); // let the server settle first
   setInterval(run, EVERY).unref();
 }
