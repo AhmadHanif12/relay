@@ -5,7 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File deploy\install.ps1      (from a checkout)
 #
 # Options (env vars): RELAY_REF (release tag, e.g. v0.1.37; default newest release), PORT, CLAUDE_BIN,
-#                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mappings).
+#                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mappings),
+#                     RELAY_MOD=yes|no (add the Relay mod to Claude Code without asking).
 # Run it as your normal user. Only registering the start-at-boot task asks for administrator rights (one prompt).
 
 # Everything runs inside a script block so `irm | iex` doesn't leak variables or preferences into the
@@ -191,6 +192,30 @@ try {
   }
   Note 'Claude Code is logged in.'
   Note "Claude Code: $Claude"
+
+  # The Relay mod for Claude Code (mod/relay-bridge): a message sent from the phone to a session that's open on this
+  # computer, in a terminal or the desktop app, runs in that session. Optional; once added, a re-run updates it.
+  Push-Location $HOME
+  try {
+    $want = $env:RELAY_MOD
+    if ((Quiet { & $Claude plugin list }) -match 'relay-bridge@relay') { $want = 'yes' }
+    elseif (-not $want) {
+      Note 'Optional: the Relay mod for Claude Code. With it, a message you send from your phone to a session'
+      Note "that's open on this computer (in a terminal or the Claude desktop app) runs right there, live on both."
+      $a = Read-Host '    Add the Relay mod to Claude Code? [Y/n]'
+      $want = if ($a -match '^[nN]') { 'no' } else { 'yes' }
+    }
+    if ($want -ne 'yes') { Note 'Skipped the Relay mod. Add it later by running this installer again.' }
+    else {
+      $ok = $true
+      foreach ($argv in @(@('marketplace', 'add', 'AhmadHanif12/relay'), @('marketplace', 'update', 'relay'),
+                         @('install', 'relay-bridge@relay', '--scope', 'user'), @('update', 'relay-bridge@relay', '--scope', 'user'))) {
+        if ($ok) { Quiet { & $Claude plugin @argv } | Out-Null; $ok = $LASTEXITCODE -eq 0 }
+      }
+      if ($ok) { Note 'The Relay mod is on in Claude Code (sessions started from now on load it).' }
+      else { Write-Host "    ! Couldn't add the Relay mod. To add it by hand:  claude plugin install relay-bridge --marketplace AhmadHanif12/relay" -ForegroundColor Yellow }
+    }
+  } finally { Pop-Location }
 
   # ---------------------------------------------------------------------------------------------
   Say 'Step 4/7: Download Relay'

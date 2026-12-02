@@ -1,0 +1,11 @@
+{
+  "name": "relay",
+  "owner": { "name": "Ahmad Hanif" },
+  "plugins": [
+    {
+      "name": "relay-bridge",
+      "source": "./mod/relay-bridge",
+      "description": "Continue your open Claude Code sessions from your phone with Relay: prompts sent from the phone run in the session on your computer, live on both."
+    }
+  ]
+}

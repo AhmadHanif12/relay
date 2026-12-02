@@ -5,7 +5,8 @@
 #   curl -fsSL https://github.com/AhmadHanif12/relay/releases/latest/download/install.sh | bash
 #
 # Run it again to repair or update now. Remove the service:  ... | bash -s -- --uninstall
-# Env overrides: RELAY_REF (release tag, e.g. v0.1.37; default: newest release), PORT (macOS), CLAUDE_BIN.
+# Env overrides: RELAY_REF (release tag, e.g. v0.1.37; default: newest release), PORT (macOS), CLAUDE_BIN,
+#                RELAY_MOD=yes|no (add the Relay mod to Claude Code without asking).
 #
 # Linux: Relay listens on a Unix socket only you (and Tailscale, as root) can open, so other accounts on this
 # computer can't reach it. macOS: loopback port (the Tailscale app can't open sockets in your home folder).
@@ -91,6 +92,28 @@ warn_busy() {
   n=$(grep -o '"busy":[0-9]*' "$DATA/state.json" 2>/dev/null | grep -o '[0-9]*$') || return 0
   [ "${n:-0}" -gt 0 ] && warn "Restarting Relay now stops $n running session(s)."
   rm -f "$DATA/restart-when-idle"
+}
+
+# The Relay mod for Claude Code (mod/relay-bridge): a message sent from the phone to a session that's open on this
+# computer, in a terminal or the desktop app, runs in that session. Optional; once added, a re-run updates it.
+add_mod() {
+  local want=${RELAY_MOD:-}
+  c() { (cd "$HOME" && "$CLAUDE" plugin "$@"); }
+  if c list 2>/dev/null | grep -q 'relay-bridge@relay'; then want=yes
+  elif [ -z "$want" ]; then
+    want=no
+    if [ -t 0 ]; then
+      info "Optional: the Relay mod for Claude Code. With it, a message you send from your phone to a session"
+      info "that's open on this computer (in a terminal or the Claude desktop app) runs right there, live on both."
+      read -r -p "    Add the Relay mod to Claude Code? [Y/n] " a || a=n
+      case "$a" in [nN]*) ;; *) want=yes ;; esac
+    fi
+  fi
+  [ "$want" = yes ] || { info "Skipped the Relay mod. Add it later by running this installer again."; return 0; }
+  if c marketplace add AhmadHanif12/relay >/dev/null 2>&1 && c marketplace update relay >/dev/null 2>&1 &&
+    c install relay-bridge@relay --scope user >/dev/null 2>&1 && c update relay-bridge@relay --scope user >/dev/null 2>&1
+  then info "The Relay mod is on in Claude Code (sessions started from now on load it)."
+  else warn "Couldn't add the Relay mod. To add it by hand:  claude plugin install relay-bridge --marketplace AhmadHanif12/relay"; fi
 }
 
 uninstall() {
@@ -235,6 +258,7 @@ main() {
     fi
   done
   info "Claude Code is ready ($CLAUDE)."
+  add_mod
 
   # ---------------------------------------------------------------------------------------------
   step "Downloading Relay"

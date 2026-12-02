@@ -34,6 +34,7 @@ The installer does everything for you. It will:
 1. Install the tools Relay needs (git and Node.js)
 2. Install Tailscale and ask you to log in (a browser opens, or a link is shown)
 3. Install Claude Code and check that it's logged in. If it isn't, a browser opens so you can log in with your Claude account; setup waits until the login works.
+   It then offers the Relay mod for Claude Code (see [Continue a computer session from your phone](#continue-a-computer-session-from-your-phone)).
 4. Download Relay into a `relay` folder in your home folder and build it
 5. Set where Relay listens: on Linux a private socket only your account can open; on macOS and Windows
    a free local port (8787, or the next free one)
@@ -93,6 +94,23 @@ Works on Debian/Ubuntu, Fedora, Arch and openSUSE. You may be asked for your pas
 in Safari, then tap the Share button and choose **Add to Home Screen**. Relay now opens like an app.
 
 That's it. Start a session and Claude Code runs on your computer.
+
+## Continue a computer session from your phone
+
+With the Relay mod in Claude Code, a session you have open on the computer, in a terminal or the Claude
+desktop app's Code tab, shows in the app as **Live in a terminal** (or **the desktop app**). A message you
+send from the phone runs in that session itself, and both show it live. Approvals for turns you started
+from the phone come to the phone; type `/relay away` on the computer to send all of them there, `/relay back`
+to answer on the computer again.
+
+The installer offers the mod (say yes, or set `RELAY_MOD=yes`). To add it yourself:
+
+```bash
+claude plugin install relay-bridge --marketplace AhmadHanif12/relay
+```
+
+Claude Code sessions started after that load it. Without the mod, a message sent from the phone to a
+session open on the computer runs in a separate copy, and the computer's window won't show it.
 
 ## Add more computers
 
