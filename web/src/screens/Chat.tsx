@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Agent, type Model, type Session, type Settings, type Task } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -323,6 +323,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
+      {session?.bridge && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-muted">
+        Live in {bridgeWhere(session.bridge)} on your computer: what you send runs there, and its work shows here as it happens.
+        {session.bridge.away ? ' You\'re away from the computer, so its approvals come here.' : ''}</p>}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>

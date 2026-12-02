@@ -450,6 +450,12 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy())) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
         }
+        session?.bridge?.let { b ->
+            Text("Live in ${b.where} on your computer: what you send runs there, and its work shows here as it happens." +
+                if (b.away) " You're away from the computer, so its approvals come here." else "",
+                style = Type.small.copy(fontSize = 13.sp, color = Relay.Muted, lineHeight = 18.sp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp))
+        }
         session?.openIn?.let { where ->
             Text("This chat is also open in the $where on your computer. It won't see messages sent from here, so close it there first" +
                 if (where == "desktop app") " (quit the app, then reopen it to continue there)." else ".",

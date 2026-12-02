@@ -653,6 +653,7 @@ private fun SessionRow(
                 else if (s.running) Text("Working…", style = Type.small.copy(color = Relay.Amber))
                 else if (s.bg > 0) Text(if (s.bg == 1) "Background task running…" else "${s.bg} background tasks running…", style = Type.small.copy(color = Relay.Amber))
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))
+                s.bridge?.let { Text("Live in ${it.where}", style = Type.small.copy(fontSize = 12.sp, color = Relay.Muted)) }
             }
 
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {

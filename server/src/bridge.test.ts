@@ -1,0 +1,71 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-bridge-'));
+const { sessions, events } = await import('./db.ts');
+const bridge = await import('./bridge.ts');
+const { answerApproval, waitingOn } = await import('./runner.ts');
+
+const SDK = '11111111-2222-3333-4444-555555555555';
+sessions.create({ id: 'r1', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
+sessions.update('r1', { sdk_session_id: SDK });
+const never = new AbortController().signal;
+
+test('the phone prompt goes to the connected computer, shown at once', async () => {
+  assert.equal(bridge.sendToBridge('r1', 'hi'), false, 'no bridge yet: Relay runs it');
+  assert.deepEqual((await bridge.poll({ session: SDK, surface: 'terminal' }, never)).cmds, [], 'a new bridge hears back at once');
+  const held = bridge.poll({ session: SDK, surface: 'terminal' }, never);
+  await new Promise((r) => setTimeout(r, 20)); // now waiting
+  assert.equal(bridge.sendToBridge('r1', 'fix the test'), true);
+  const { cmds, relay } = await held;
+  assert.equal(relay, 'r1');
+  assert.deepEqual(cmds.map((c) => c.kind === 'prompt' && c.text), ['fix the test']);
+  const shown = events.page('r1', Number.MAX_SAFE_INTEGER, 50).events.filter((e: any) => e.type === 'relay_prompt');
+  assert.equal(shown.length, 1);
+  assert.deepEqual(bridge.bridgeInfo(SDK), { surface: 'terminal', running: false, away: false });
+});
+
+test('interrupt is queued for the computer and drops waiting prompts', async () => {
+  bridge.sendToBridge('r1', 'later');
+  assert.equal(bridge.interruptBridge('r1'), true);
+  const { cmds } = await bridge.poll({ session: SDK }, never);
+  assert.deepEqual(cmds.map((c) => c.kind), ['interrupt']);
+});
+
+test('a poll ends when the computer hangs up', async () => {
+  const c = new AbortController();
+  const p = bridge.poll({ session: SDK }, c.signal);
+  c.abort();
+  assert.deepEqual((await p).cmds, []);
+});
+
+test('approvals: phone answers, or the computer takes it back', async () => {
+  const a = await bridge.askPhone({ session: SDK, tool: 'Bash', input: { command: 'ls' }, canAlways: true });
+  assert.ok(a);
+  assert.deepEqual(waitingOn('r1'), [a!.id]);
+  const waiting = bridge.waitAnswer(a!.id, never);
+  assert.ok(answerApproval('r1', a!.id, { decision: 'allow', always: true }));
+  assert.deepEqual(await waiting, { answer: { decision: 'allow', always: true }, done: true });
+  assert.deepEqual(waitingOn('r1'), []);
+
+  const b = await bridge.askPhone({ session: SDK, tool: 'Bash', input: { command: 'rm x' } });
+  const w = bridge.waitAnswer(b!.id, never);
+  bridge.cancelPhone(b!.id);
+  assert.deepEqual(await w, { answer: undefined, done: true });
+  assert.deepEqual(waitingOn('r1'), []);
+});
+
+test('token check', () => {
+  assert.ok(bridge.goodToken(bridge.TOKEN));
+  assert.ok(!bridge.goodToken('x'));
+  assert.ok(!bridge.goodToken(undefined));
+});
+
+test('"away" turned on at the computer reaches Relay at once', async () => {
+  const t = Date.now();
+  await bridge.poll({ session: SDK, away: true }, never);
+  assert.ok(Date.now() - t < 1000);
+  assert.equal(bridge.bridgeInfo(SDK)?.away, true);
+});

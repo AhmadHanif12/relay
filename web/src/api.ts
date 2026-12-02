@@ -11,6 +11,7 @@ export type Session = {
   effort: string | null; compact_window: string | null; parent_id: string | null;
   sdk_session_id?: string | null; // the CLI's own session/thread id, for resuming in a terminal
   open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
+  bridge?: Bridge | null; // open on the computer with Relay's mod connected: prompts sent here run there
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
   waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
@@ -59,6 +60,10 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
   return j as T;
 }
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&');
+
+/** surface: where Claude Code draws it (terminal | desktop | vscode); away: its approvals come to the phone. */
+export type Bridge = { surface: string; running: boolean; away: boolean };
+export const bridgeWhere = (b: Bridge) => (b.surface === 'desktop' ? 'the desktop app' : b.surface === 'vscode' ? 'VS Code' : 'a terminal');
 
 /** staged: downloaded, switches over once nothing is running. */
 export type ServerUpdate = { version: string; managed: boolean; auto: boolean; latest: string | null; available: boolean; staged: string | null; checkedAt: number | null; error: string | null; installing: boolean };

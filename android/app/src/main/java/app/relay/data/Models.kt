@@ -30,6 +30,7 @@ data class Session(
     @SerialName("sdk_session_id") val sdkSessionId: String? = null,
     val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
     val wf: Int = 0,                         // of those, workflows
+    val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
@@ -45,6 +46,12 @@ data class Session(
 
 @Serializable
 data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
+
+/** A computer session with Relay's mod connected. surface: terminal | desktop | vscode; away: its approvals come to the phone. */
+@Serializable
+data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false) {
+    val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
+}
 
 /** Relay's own updates on one machine (GET /api/update). staged = downloaded, switches over once nothing is running;
  *  managed = false for a source checkout (updated with git, not by Relay). */

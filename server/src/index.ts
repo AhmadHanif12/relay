@@ -17,6 +17,7 @@ import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending } from './drain.js';
 import * as update from './update.js';
+import * as bridge from './bridge.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -90,6 +91,11 @@ app.addHook('onRequest', async (req, reply) => {
     if (req.method === 'OPTIONS') return reply.code(204).send();
   }
   // No Origin on cross-site GETs (<img>, no-cors fetch), but browsers mark them: only plain page navigations may come from elsewhere.
+  // The bridge mod on this computer: no browser, no tailnet identity, the token from bridge.json instead.
+  if (req.url.startsWith('/api/bridge/')) {
+    if (origin || req.headers['tailscale-user-login'] || !bridge.goodToken(req.headers['x-relay-bridge'])) return deny('bridge token');
+    return;
+  }
   const api = req.url.startsWith('/api') || req.url.startsWith('/ws');
   if (req.headers['sec-fetch-site'] === 'cross-site' && (api || req.headers['sec-fetch-mode'] !== 'navigate')) return deny('cross-site', { url: req.url });
   if (req.headers['tailscale-user-login'] !== OWNER) return deny('not owner', { login: req.headers['tailscale-user-login'] ?? null });
@@ -156,6 +162,40 @@ app.get('/api/file', async (req, reply) => {
     .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`)
     .header('cache-control', 'private, no-store').send(createReadStream(f.path));
 });
+
+// ---------------------------------------------------------------- bridge (mod in Claude Code on this computer)
+// The caller hung up: the response's socket closed before we answered (the request's own 'close' fires once its body is read).
+const gone = (reply: { raw: { once(ev: 'close', fn: () => void): unknown; writableEnded: boolean } }) => {
+  const c = new AbortController();
+  reply.raw.once('close', () => { if (!reply.raw.writableEnded) c.abort(); });
+  return c.signal;
+};
+const sdkId = (v: unknown) => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v);
+app.post('/api/bridge/poll', async (req, reply) => {
+  const b = (req.body ?? {}) as bridge.PollIn;
+  if (!sdkId(b.session)) return reply.code(400).send({ error: 'session' });
+  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away }, gone(reply));
+});
+app.post('/api/bridge/turn', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; phase?: string; fromPhone?: boolean; text?: string; failed?: boolean };
+  if (!sdkId(b.session) || (b.phase !== 'start' && b.phase !== 'end')) return reply.code(400).send({ error: 'session, phase' });
+  await bridge.turn({ session: b.session!, phase: b.phase, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, text: typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined, failed: !!b.failed });
+  return { ok: true };
+});
+app.post('/api/bridge/stream', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; text?: unknown; fresh?: unknown };
+  if (!sdkId(b.session) || !Array.isArray(b.text)) return reply.code(400).send({ error: 'session, text' });
+  bridge.stream(b.session!, b.text.filter((t): t is string => typeof t === 'string').slice(0, 500), !!b.fresh);
+  return { ok: true };
+});
+app.post('/api/bridge/ask', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; tool?: unknown; input?: unknown; canAlways?: unknown };
+  if (!sdkId(b.session) || typeof b.tool !== 'string') return reply.code(400).send({ error: 'session, tool' });
+  const input = b.input && typeof b.input === 'object' ? b.input as Record<string, unknown> : {};
+  return (await bridge.askPhone({ session: b.session!, tool: b.tool.slice(0, 200), input, canAlways: !!b.canAlways })) ?? reply.code(404).send({ error: 'no Relay session yet' });
+});
+app.post('/api/bridge/ask/:id/wait', async (req, reply) => bridge.waitAnswer((req.params as { id: string }).id, gone(reply)));
+app.post('/api/bridge/ask/:id/cancel', async (req) => { bridge.cancelPhone((req.params as { id: string }).id); return { ok: true }; });
 
 // Claude Code sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
 app.get('/api/outside-sessions', async (req) => outsideSessions(String((req.query as { q?: unknown }).q ?? '').slice(0, 200), sessions.sdkIds()));
@@ -304,7 +344,7 @@ app.get('/api/sessions', async () => {
     const out = live || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
     const bg = out ? out.length : bgTasks(s.id);
     const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
-    return { ...s, live, waiting: waitingOn(s.id).length, bg, wf };
+    return { ...s, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) };
   }));
 });
 
@@ -314,8 +354,10 @@ app.get('/api/sessions/:id', async (req, reply) => {
   const s = sessions.get(id);
   if (!s) return reply.code(404).send({ error: 'not found' });
   // Also open in the desktop app or a terminal: that copy won't see what's sent from here.
-  const open_in = s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
-  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in };
+  // With the bridge mod connected, prompts run in that copy instead, so it's no longer behind.
+  const b = bridge.bridgeInfo(s.sdk_session_id);
+  const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b };
 });
 
 app.post('/api/sessions', async (req, reply) => {
@@ -347,7 +389,9 @@ app.post('/api/sessions/:id/prompt', async (req, reply) => {
   if (!validImages(b.images)) return reply.code(400).send({ error: `up to ${MAX_IMAGES} png/jpeg/gif/webp images` });
   if (!text && !b.images?.length) return reply.code(400).send({ error: 'empty prompt' });
   await syncOutside(id); // so Claude continues from what was said on the computer too
-  sendPrompt(id, text, 'user', saveImages(b.images ?? []));
+  const images = saveImages(b.images ?? []);
+  if (bridge.sendToBridge(id, text, images)) return { ok: true, bridged: true }; // open on the computer: runs there
+  sendPrompt(id, text, 'user', images);
   return { ok: true };
 });
 
@@ -368,7 +412,9 @@ app.post('/api/sessions/:id/btw', async (req, reply) => {
 });
 
 app.post('/api/sessions/:id/interrupt', async (req) => {
-  await interrupt((req.params as { id: string }).id);
+  const { id } = req.params as { id: string };
+  if (!isLive(id) && bridge.interruptBridge(id)) return { ok: true };
+  await interrupt(id);
   return { ok: true };
 });
 
@@ -544,6 +590,7 @@ if (SOCKET) {
   try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
+bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
 

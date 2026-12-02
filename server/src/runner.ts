@@ -114,7 +114,8 @@ function start(sessionId: string): Runner {
       perTaskStopAffordance: true,
       promptSuggestions: true, // one predicted next prompt after each turn; rides the turn's prompt cache
       // Without this the CLI throttles suggestions after 8 turns with no keystrokes, which is every Relay turn.
-      env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true' },
+      // RELAY_SESSION: the Relay bridge mod (mod/relay-bridge) stays off in Relay's own sessions.
+      env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1' },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
@@ -235,10 +236,28 @@ export function syncOutside(sessionId: string): Promise<void> {
     const ev = transcriptEvents(buf.subarray(0, end).toString('utf8'), s.sdk_session_id, true);
     if (!ev.length) return;
     if (sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
-    for (const e of ev) emit(sessionId, e.type, e.data);
+    for (const e of ev) if (!isEcho(sessionId, e)) emit(sessionId, e.type, e.data);
   })().catch(() => {}).finally(() => syncing.delete(sessionId));
   syncing.set(sessionId, p);
   return p;
+}
+
+// Prompts the phone sent through the bridge are shown at once; their copy in the transcript is then skipped.
+const echoes = new Map<string, string[]>();
+export const expectEcho = (sessionId: string, text: string) => echoes.set(sessionId, [...(echoes.get(sessionId) ?? []), text].slice(-20));
+function isEcho(sessionId: string, e: { type: string; data: unknown }) {
+  const list = echoes.get(sessionId);
+  const i = e.type === 'relay_prompt' && list ? list.indexOf((e.data as { text: string }).text.trim()) : -1;
+  if (i < 0) return false;
+  list!.splice(i, 1);
+  return true;
+}
+
+/** Closes Relay's own idle CLI for the session (a computer took it over); a running turn or background task keeps it. */
+export function release(sessionId: string) {
+  if (!runners.has(sessionId) || sessions.get(sessionId)?.status === 'running' || bgTasks(sessionId)) return false;
+  stop(sessionId);
+  return true;
 }
 
 /** Background tasks (workflows, agents, commands) still running in the session's live CLI. */

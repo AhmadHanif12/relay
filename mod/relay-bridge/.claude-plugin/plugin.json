@@ -1,0 +1,6 @@
+{
+  "name": "relay-bridge",
+  "version": "0.1.0",
+  "description": "Continue this Claude Code session from your phone with Relay: prompts sent from the phone run here, live on both.",
+  "types": "./types/index.d.ts"
+}
