@@ -102,7 +102,7 @@ export async function fileTasks(sdkId: string, held: boolean): Promise<FileTask[
     started.forEach((s, i) => {
       const e = ended.get(s.agentId);
       out.push({ id: s.agentId, description: [s.phase, s.label].filter(Boolean).join(': ') || 'Agent', type: 'local_agent',
-        subagentType: 'workflow agent', backgrounded: true, external: true, parent: run, at: stamps[i], startSeq: 0,
+        subagentType: 'Workflow agent', backgrounded: true, external: true, parent: run, at: stamps[i], startSeq: 0,
         status: e ? (e.type === 'result' ? 'completed' : 'failed') : status === 'running' ? 'running' : 'killed',
         summary: typeof e?.result === 'string' ? e.result.slice(0, 300) : undefined });
     });

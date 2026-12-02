@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-db-')); // before any import opens the database
 const root = mkdtempSync(join(tmpdir(), 'relay-projects-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
 const { fileTasks, withFileTasks, workflowDetail, byTime } = await import('./watch.ts');
@@ -51,4 +52,14 @@ test('tasks from the computer are placed among Relay\'s by time, newest first', 
   // Relay's list is newest first; sh2 has no time, so it counts as at least as new as agent1 (100).
   const out = byTime([t('sh3'), t('agent2', 300), t('sh2'), t('agent1', 100), t('sh1')], [f('wfA', 200), f('wfB', 400), f('old', 50)]);
   assert.deepEqual(out.map((x) => x.id), ['wfB', 'sh3', 'agent2', 'wfA', 'sh2', 'agent1', 'old', 'sh1']);
+});
+
+test("a subagent's own commands are part of its work, not tasks of their own", async () => {
+  const { sessions, events } = await import('./db.ts');
+  const { tasksOf } = await import('./tasks.ts');
+  sessions.create({ id: 's1', cwd: '/tmp', title: 't', model: 'opus', permission_mode: 'default', effort: null, compact_window: null });
+  events.append('s1', 'system', { type: 'system', subtype: 'task_started', task_id: 'w1', task_type: 'local_workflow', description: 'flow' });
+  events.append('s1', 'system', { type: 'system', subtype: 'task_started', task_id: 'b1', task_type: 'local_bash', owned_by_subagent: true, description: 'wait' });
+  events.append('s1', 'system', { type: 'system', subtype: 'task_started', task_id: 'b2', task_type: 'local_bash', description: 'mine' });
+  assert.deepEqual(tasksOf('s1').map((t) => t.id).sort(), ['b2', 'w1']);
 });

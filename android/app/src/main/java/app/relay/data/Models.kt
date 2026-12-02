@@ -431,20 +431,21 @@ data class Workflow(
 
 private fun plural(n: Int, w: String) = if (n == 1) "1 $w" else "$n ${w}s"
 
-/** Header chip: "2 agents running", "1 agent · 3 commands running"; nothing running = "N tasks". */
+/** Header chip while something runs (next to a pulsing dot): "2 agents", or "3 running" for a mix; else "N tasks". */
 fun chipLabel(all: List<BgTask>): String {
     val tasks = all.filter { it.parent == null }
     val run = tasks.filter { it.running }
     if (run.isEmpty()) return plural(tasks.size, "task")
     val agents = run.count { it.isAgent }
     val flows = run.count { it.isWorkflow }
-    return listOf(flows to "workflow", agents to "agent", run.size - agents - flows to "command").filter { it.first > 0 }
-        .joinToString(" · ") { plural(it.first, it.second) } + " running"
+    val kinds = listOf(flows to "workflow", agents to "agent", run.size - agents - flows to "command").filter { it.first > 0 }
+    // The chip's pulsing dot already says "running": "2 agents", or "3 running" for a mix. Short, so the title keeps room.
+    return kinds.singleOrNull()?.let { plural(it.first, it.second) } ?: "${run.size} running"
 }
 
 /** Pill above the composer while agents run: "Explore: Speed up loading" for one, "2 agents running" for more. */
 fun agentsLabel(agents: List<BgTask>): String = agents.singleOrNull()
-    ?.let { a -> listOfNotNull(a.subagentType, a.description.ifEmpty { null }).joinToString(": ").ifEmpty { "1 agent running" } }
+    ?.let { a -> listOfNotNull(a.subagentType.takeIf { a.parent == null }, a.description.ifEmpty { null }).joinToString(": ").ifEmpty { "1 agent running" } }
     ?: if (agents.isEmpty()) "Agent finished" else "${agents.size} agents running" // empty only while the pill animates out
 
 /** The SDK can't message a subagent directly; the main session forwards it with SendMessage. */

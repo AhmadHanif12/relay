@@ -658,7 +658,7 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
         }
         }
         AnimatedVisibility(tasks.isNotEmpty(), enter = scaleIn(Motion.bouncy(), 0.6f) + fadeIn(Motion.snappy()), exit = scaleOut(Motion.snappy(), 0.6f) + fadeOut(Motion.snappy())) {
-            Box(Modifier.padding(start = 8.dp)) { BackgroundChip(tasks, onTasks) }
+            Box(Modifier.padding(start = 8.dp).widthIn(max = 168.dp)) { BackgroundChip(tasks, onTasks) } // leave the title room
         }
         Box(Modifier.padding(start = 4.dp).size(36.dp).clip(CircleShape).pressable(onClick = onFind).semantics { contentDescription = "Find in chat" },
             contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.SEARCH, Relay.Ink, 19.dp) }

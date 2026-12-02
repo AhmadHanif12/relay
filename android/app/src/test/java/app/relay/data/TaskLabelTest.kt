@@ -8,9 +8,9 @@ class TaskLabelTest {
     private fun shell(s: String = "running") = BgTask("b1", type = "local_bash", status = s)
 
     @Test fun chip() {
-        assertEquals("2 agents running", chipLabel(listOf(agent(), agent())))
-        assertEquals("1 agent · 3 commands running", chipLabel(listOf(agent(), shell(), shell(), shell(), agent("completed"))))
-        assertEquals("1 command running", chipLabel(listOf(shell(), agent("completed"))))
+        assertEquals("2 agents", chipLabel(listOf(agent(), agent())))
+        assertEquals("4 running", chipLabel(listOf(agent(), shell(), shell(), shell(), agent("completed"))))
+        assertEquals("1 command", chipLabel(listOf(shell(), agent("completed"))))
         assertEquals("2 tasks", chipLabel(listOf(shell("completed"), agent("killed"))))
         assertEquals("1 task", chipLabel(listOf(shell("completed"))))
     }

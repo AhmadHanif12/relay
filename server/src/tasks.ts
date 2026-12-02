@@ -19,6 +19,8 @@ export function tasksOf(sessionId: string, live = true): Task[] {
     if (!m.task_id || !String(m.subtype).startsWith('task_')) continue;
     let t = map.get(m.task_id);
     if (m.subtype === 'task_started') {
+      // A command a subagent or workflow agent runs: part of that agent's work (see its transcript), not its own task.
+      if (m.owned_by_subagent) continue;
       t = { id: m.task_id, toolUseId: m.tool_use_id, description: m.description, type: m.task_type, subagentType: m.subagent_type,
         backgrounded: !!m.is_backgrounded, status: 'running', startSeq: e.seq };
       map.set(m.task_id, t);

@@ -73,7 +73,7 @@ fun BackgroundChip(tasks: List<BgTask>, onClick: () -> Unit) {
     ) {
         if (running > 0) { PulseDot(); Spacer(Modifier.width(6.dp)) }
         AnimatedContent(chipLabel(tasks), label = "chip") { t ->
-            Text(t, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = if (running > 0) Relay.RustText else Relay.Muted, maxLines = 1)
+            Text(t, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = if (running > 0) Relay.RustText else Relay.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
