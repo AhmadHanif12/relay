@@ -18,3 +18,4 @@ docs/demo/*.mp4
 .idea/
 .vscode/
 *.tsbuildinfo
+release/

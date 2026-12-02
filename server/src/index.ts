@@ -16,6 +16,7 @@ import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, 
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending } from './drain.js';
+import * as update from './update.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -115,7 +116,19 @@ app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
 });
 
 // updatePending: a new version is installed and starts once nothing is running.
-app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1, updatePending: updatePending() }));
+app.get('/api/machine', async () => ({ name: hostname(), host: tailnetName, home: HOME, version: 1, relayVersion: update.VERSION, updatePending: updatePending() }));
+// Self-update (installed releases only; see update.ts).
+app.get('/api/update', async () => update.status());
+app.post('/api/update/check', async () => update.check());
+app.post('/api/update/apply', async (_req, reply) => {
+  if (!update.managed) return reply.code(409).send({ error: 'This Relay runs from a source checkout; update it with git.' });
+  return update.apply();
+});
+app.put<{ Body: { auto?: unknown } }>('/api/update', async (req, reply) => {
+  if (typeof req.body?.auto !== 'boolean') return reply.code(400).send({ error: 'auto must be true or false' });
+  update.setAuto(req.body.auto);
+  return update.status();
+});
 // The owner's other computers that are online on the tailnet; the app probes each for Relay to offer one-tap add.
 app.get('/api/peers', () => new Promise((done) => {
   execFile('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 5000 }, (err, out) => {
@@ -479,7 +492,7 @@ app.get('/api/sessions/:id/events', async (req, reply) => {
 });
 
 // Replay drawable events after ?after=seq (or, with ?limit=N on a fresh open, only the newest N; relay_caught_up.before
-// is then the cursor for /api/sessions/:id/events), then stream live. better-sqlite3 is synchronous, so subscribing
+// is then the cursor for /api/sessions/:id/events), then stream live. SQLite is synchronous, so subscribing
 // and reading the backlog in one tick leaves no gap; the client dedupes by seq anyway.
 app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   const { id } = req.params as { id: string };
@@ -511,7 +524,8 @@ app.get('/relay.apk', async (_req, reply) => {
   return reply.send(createReadStream(apk));
 });
 
-const webDist = fileURLToPath(new URL('../../web/dist', import.meta.url));
+// Release bundle: web/ sits next to server.mjs. Source checkout: server/dist -> ../../web/dist.
+const webDist = [new URL('./web', import.meta.url), new URL('../../web/dist', import.meta.url)].map((u) => fileURLToPath(u)).find((p) => existsSync(join(p, 'index.html'))) ?? fileURLToPath(new URL('../../web/dist', import.meta.url));
 if (existsSync(webDist)) {
   await app.register(fastifyStatic, { root: webDist });
   app.setNotFoundHandler((req, reply) =>
@@ -531,6 +545,7 @@ if (SOCKET) {
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
 watchForUpdate((m) => app.log.info(m));
+update.startUpdater((m) => app.log.warn(m));
 
 // Previews never stop Relay from starting: a failed listener is logged and the API offers the setup fix.
 const listen = (arg: object) => new Promise<void>((ok, fail) => { previews.once('error', fail).listen(arg, () => { previews.off('error', fail); ok(); }); });

@@ -114,8 +114,11 @@ the PowerShell one-liner from the Windows section above.
 
 ## Update / uninstall
 
-**Update:** run the same install command (or double-click the same file) again. It installs the newest
-release (not unreleased code). Your sessions are kept.
+**Update:** Relay updates itself. Each computer checks for a new release every hour, downloads it, checks its
+signature and switches over once nothing is running, so replies, workflows and background agents are never cut off.
+In the app, open Machines and tap a machine to see its version, update right away, or turn automatic updates off.
+If a new version fails to start, Relay goes back to the previous one. Running the install command again also
+updates. Your sessions are kept.
 
 **Uninstall:**
 

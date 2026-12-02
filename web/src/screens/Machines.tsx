@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { relay, type ServerUpdate } from '@/api';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { useMachines, setMachines, useInfo, fetchInfo, normalizeUrl, machineName, ACCENTS, INSTALL, type Machine } from '@/machines';
@@ -135,12 +136,53 @@ function EditSheet({ m, last, onClose }: { m: Machine | null; last: boolean; onC
         <label htmlFor="m-name" className="section-label">Name</label>
         <input id="m-name" value={name} onChange={(e) => setName(e.target.value)} className={field} />
         <p className="px-1 font-mono text-[11.5px] text-muted">{shown?.url}</p>
+        {shown && <ServerUpdates url={shown.url} />}
         <Button size="lg" type="submit" disabled={!name.trim()}>Save</Button>
         <Button size="lg" type="button" variant="outline" disabled={last} onClick={remove} className="text-bad">
           {last ? 'Your only machine can\'t be removed' : 'Remove machine'}
         </Button>
       </form>
     </Sheet>
+  );
+}
+
+/** Relay version on that machine, Update now, and the auto-update switch. */
+function ServerUpdates({ url }: { url: string }) {
+  const qc = useQueryClient();
+  const api = relay(url);
+  const key = ['update', url];
+  const { data: u } = useQuery({ queryKey: key, queryFn: api.update, refetchInterval: 10_000, retry: false });
+  const set = (d: ServerUpdate) => qc.setQueryData(key, d);
+  const act = useMutation({ mutationFn: (f: () => Promise<ServerUpdate>) => f(), onSuccess: set, onError: (e) => toast.error(e.message) });
+  if (!u) return null;
+  const line = u.installing ? `Downloading ${u.latest}…`
+    : u.staged ? `${u.staged} installed. Switches over when nothing is running.`
+    : u.available ? `${u.latest} is available`
+    : u.managed ? 'Up to date' : 'Runs from a source checkout (update it with git)';
+  return (
+    <section className="flex flex-col gap-2 pt-2">
+      <h2 className="section-label">Relay on this computer</h2>
+      <div className="flex flex-col rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
+        <div className="flex min-h-14 items-center gap-3 px-3.5 py-2.5">
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="text-[14.5px] font-semibold text-ink">Version {u.version}</span>
+            <span className={cn('text-[12.5px]', u.error ? 'text-bad' : u.available || u.staged ? 'text-clay' : 'text-muted')}>{u.error ?? line}</span>
+          </span>
+          {u.managed && (u.available
+            ? <Button type="button" disabled={act.isPending || u.installing} onClick={() => act.mutate(api.applyUpdate)}>Update now</Button>
+            : !u.staged && <Button type="button" variant="outline" disabled={act.isPending} onClick={() => act.mutate(api.checkUpdate)}>{act.isPending ? 'Checking…' : 'Check'}</Button>)}
+        </div>
+        {u.managed && (
+          <label className="flex min-h-14 cursor-pointer items-center gap-3 px-3.5 py-2.5">
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="text-[14.5px] font-semibold text-ink">Update automatically</span>
+              <span className="text-[12.5px] text-muted">Checks every hour; never interrupts running work</span>
+            </span>
+            <input type="checkbox" role="switch" checked={u.auto} disabled={act.isPending} onChange={(e) => act.mutate(() => api.setAutoUpdate(e.target.checked))} className="size-5 accent-[var(--color-clay)]" />
+          </label>
+        )}
+      </div>
+    </section>
   );
 }
 

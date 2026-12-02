@@ -14,8 +14,10 @@ export type Task = {
 /** `live` false = the CLI for this session is gone (idle-closed or server restart), so nothing can still be running. */
 export function tasksOf(sessionId: string, live = true): Task[] {
   const map = new Map<string, Task>();
+  let listed: { seq: number; ids: Set<string> } | null = null; // the CLI's latest full list of running background tasks
   for (const e of events.tasks(sessionId)) {
     const m = e.data as any;
+    if (m.subtype === 'background_tasks_changed') { listed = { seq: e.seq, ids: new Set((m.tasks ?? []).map((t: any) => t.task_id)) }; continue; }
     if (!m.task_id || !String(m.subtype).startsWith('task_')) continue;
     let t = map.get(m.task_id);
     if (m.subtype === 'task_started') {
@@ -44,6 +46,10 @@ export function tasksOf(sessionId: string, live = true): Task[] {
       if (m.usage) Object.assign(t, { tokens: m.usage.total_tokens, toolUses: m.usage.tool_uses, durationMs: m.usage.duration_ms });
     }
   }
+  // A background task the CLI no longer lists has ended, even if its end event never arrived (it would otherwise
+  // look busy forever and hold back updates).
+  if (listed) for (const t of map.values())
+    if ((t.status === 'running' || t.status === 'pending') && t.backgrounded && t.startSeq < listed.seq && !listed.ids.has(t.id)) t.status = 'completed';
   const list = [...map.values()].reverse();
   if (!live) for (const t of list) if (t.status === 'running' || t.status === 'pending') t.status = 'killed';
   return list;

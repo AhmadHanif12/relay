@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Relay installer for Linux and macOS. Installs what's missing, builds Relay, runs it as a
-# background service and exposes it to your phone over Tailscale.
+# Relay installer for Linux and macOS. Installs what's missing, downloads Relay, runs it as a
+# background service and exposes it to your phone over Tailscale. Relay then keeps itself up to date.
 #
 #   curl -fsSL https://github.com/AhmadHanif12/relay/releases/latest/download/install.sh | bash
 #
-# Run it again to update. Remove the service:  ... | bash -s -- --uninstall
-# Env overrides: RELAY_DIR (default ~/relay), RELAY_REF (git tag/branch; default: newest release), PORT (macOS), CLAUDE_BIN.
+# Run it again to repair or update now. Remove the service:  ... | bash -s -- --uninstall
+# Env overrides: RELAY_REF (release tag, e.g. v0.1.37; default: newest release), PORT (macOS), CLAUDE_BIN.
 #
 # Linux: Relay listens on a Unix socket only you (and Tailscale, as root) can open, so other accounts on this
 # computer can't reach it. macOS: loopback port (the Tailscale app can't open sockets in your home folder).
 set -euo pipefail
 
-REPO=https://github.com/AhmadHanif12/relay.git
-APK=https://github.com/AhmadHanif12/relay/releases/latest/download/relay.apk
+RELEASES=https://github.com/AhmadHanif12/relay/releases
+APK=$RELEASES/latest/download/relay.apk
 DATA=$HOME/.local/share/relay
 UNIT=$HOME/.config/systemd/user/relay.service
 PLIST=$HOME/Library/LaunchAgents/com.relay.server.plist
@@ -33,7 +33,9 @@ die() {
 have() { command -v "$1" >/dev/null 2>&1; }
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
 pause() { read -r -p "    $1" _ || true; }   # no terminal -> returns immediately
-node_ok() { have node && node -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)'; }
+# 22.13+: Relay uses Node's built-in SQLite.
+node_ok() { have node && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 13) ? 0 : 1)'; }
+ours() { [[ $(ps -p "$1" -o command= 2>/dev/null) == *server/dist/index.js* || $(ps -p "$1" -o command= 2>/dev/null) == *relay/launcher.mjs* ]]; }
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 ts() { "$TS" "$@"; }
 
@@ -61,7 +63,7 @@ stop_nohup() {
   local pid
   pid=$(cat "$DATA/relay.pid" 2>/dev/null || true)
   # Only ever stop our own previous Relay process, never anything else.
-  if [ -n "$pid" ] && [[ $(ps -p "$pid" -o command= 2>/dev/null) == *server/dist/index.js* ]]; then kill "$pid"; fi
+  if [ -n "$pid" ] && ours "$pid"; then kill "$pid"; fi
   rm -f "$DATA/relay.pid"
 }
 
@@ -70,12 +72,19 @@ stop_nohup() {
 drains() {
   local pid
   pid=$(grep -o '"pid":[0-9]*' "$DATA/state.json" 2>/dev/null | grep -o '[0-9]*$') || return 1
-  grep -q '"drain":true' "$DATA/state.json" && [[ $(ps -p "$pid" -o command= 2>/dev/null) == *server/dist/index.js* ]]
+  grep -q '"drain":true' "$DATA/state.json" && ours "$pid"
 }
 restart_when_idle() {
   touch "$DATA/restart-when-idle"
   info "Relay is updated. It switches to the new version as soon as nothing is running,"
   info "so replies, workflows and background agents in progress are not interrupted."
+}
+wait_idle() {
+  local shown=
+  while drains && [ "$(grep -o '"busy":[0-9]*' "$DATA/state.json" | grep -o '[0-9]*$')" != 0 ]; do
+    [ -z "$shown" ] && info "Relay is running something. Waiting for it to finish so nothing is interrupted (Ctrl+C cancels)." && shown=1
+    sleep 15
+  done
 }
 warn_busy() {
   local n
@@ -100,8 +109,8 @@ uninstall() {
     hp=$(serve_port "$(preview_target)")
     if [ -n "$hp" ]; then { if [ "$OS" = Linux ]; then as_root "$TS" serve --https="$hp" off; else ts serve --https="$hp" off; fi; } 2>/dev/null || warn "could not remove the previews mapping; run: tailscale serve --https=$hp off"; fi
   fi
-  echo "Done. Your sessions and settings are kept in $DATA and the code in ${RELAY_DIR:-$HOME/relay}."
-  echo "To delete those too:  rm -rf \"$DATA\" \"${RELAY_DIR:-$HOME/relay}\""
+  echo "Done. Relay and your sessions and settings are kept in $DATA."
+  echo "To delete them too:  rm -rf \"$DATA\""
 }
 
 main() {
@@ -115,7 +124,7 @@ main() {
   echo "Installing Relay. You may be asked for your computer password (it's for installing software; nothing is shown as you type)."
 
   # ---------------------------------------------------------------------------------------------
-  step "Checking git, curl and Node.js 20+"
+  step "Checking git, curl and Node.js 22.13+"
   if [ "$OS" = Darwin ]; then
     if ! have brew; then
       info "Installing Homebrew (the standard macOS package manager)..."
@@ -150,12 +159,11 @@ main() {
       [ ${#pkgs[@]} -gt 0 ] && as_root zypper --non-interactive install "${pkgs[@]}"
       node_ok || as_root zypper --non-interactive install nodejs22 npm22 || as_root zypper --non-interactive install nodejs npm
     elif [ ${#pkgs[@]} -gt 0 ] || ! node_ok; then
-      die "couldn't find a package manager I know (apt, dnf, pacman, zypper)." "Install git, curl and Node.js 20 or newer yourself (https://nodejs.org), then run this again."
+      die "couldn't find a package manager I know (apt, dnf, pacman, zypper)." "Install git, curl and Node.js 22.13 or newer yourself (https://nodejs.org), then run this again."
     fi
   fi
   have git || die "git is still missing." "Install git with your system's software manager, then run this again."
-  node_ok || die "Node.js 20 or newer is needed (found: $(node -v 2>/dev/null || echo none))." "Install it from https://nodejs.org, then run this again."
-  have npm || die "npm (comes with Node.js) is missing." "Install the 'npm' package or Node.js from https://nodejs.org, then run this again."
+  node_ok || die "Node.js 22.13 or newer is needed (found: $(node -v 2>/dev/null || echo none))." "Install it from https://nodejs.org, then run this again."
   info "git $(git --version | cut -d' ' -f3), Node $(node -v)"
 
   # ---------------------------------------------------------------------------------------------
@@ -229,49 +237,26 @@ main() {
   info "Claude Code is ready ($CLAUDE)."
 
   # ---------------------------------------------------------------------------------------------
-  step "Downloading and building Relay"
-  CHECKOUT=
-  if [ -n "${RELAY_DIR:-}" ]; then
-    DIR=$RELAY_DIR
-  elif [ -f "${BASH_SOURCE[0]:-}" ] && grep -qs '"name": "relay"' "$(dirname "${BASH_SOURCE[0]}")/../package.json"; then
-    DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); CHECKOUT=1   # run from a developer checkout: build it as it is
-  else
-    DIR=$HOME/relay
-  fi
-  if [ -n "$CHECKOUT" ]; then
-    info "Using the code in $DIR as it is."
-  else
-    if [ -d "$DIR/.git" ]; then
-      info "Updating $DIR..."
-      git -C "$DIR" fetch --tags --force --quiet origin || die "could not download updates from GitHub." "Check your internet connection and run this again."
-    elif [ -e "$DIR" ] && [ -n "$(ls -A "$DIR")" ]; then
-      die "$DIR already exists and isn't a Relay download." "Move or rename it, or choose another folder: RELAY_DIR=~/somewhere-else"
-    else
-      git clone --quiet "$REPO" "$DIR" || die "could not download Relay from GitHub." "Check your internet connection and run this again."
-    fi
-    # Install a published release, not whatever is on the main branch right now.
-    REF=${RELAY_REF:-$(git -C "$DIR" tag -l 'v*' --sort=-v:refname | head -1)}
-    REF=${REF:-origin/main}
-    git -C "$DIR" -c advice.detachedHead=false checkout --quiet "$REF" ||
-      die "could not switch $DIR to $REF (it has local changes)." "Move that folder away (or delete it) and run this again."
-    info "Relay version: $REF"
-  fi
-  cd "$DIR"
-  if ! npm ci --no-audit --no-fund; then
-    # better-sqlite3 normally downloads a prebuilt binary; if there's none for this system it compiles one.
-    warn "Installing compiler tools and retrying..."
-    if [ "$OS" = Darwin ]; then
-      xcode-select --install 2>/dev/null || true
-      info "If a window asked to install 'command line developer tools', click Install and wait for it to finish."
-      for _ in $(seq 180); do xcode-select -p >/dev/null 2>&1 && break; sleep 5; done
-    elif have apt-get; then as_root apt-get install -y build-essential python3
-    elif have dnf; then as_root dnf install -y gcc-c++ make python3
-    elif have pacman; then as_root pacman -S --needed --noconfirm base-devel python
-    elif have zypper; then as_root zypper --non-interactive install gcc-c++ make python3
-    fi
-    npm ci --no-audit --no-fund || die "installing Relay's components failed (see the messages above)." "Check your internet connection and run this again. If it keeps failing, open an issue at https://github.com/AhmadHanif12/relay/issues with the output."
-  fi
-  npm run build || die "building Relay failed (see the messages above)." "Open an issue at https://github.com/AhmadHanif12/relay/issues with the output."
+  step "Downloading Relay"
+  # A ready-to-run release (no build step). Each version gets its own folder; launcher.mjs starts the one named in
+  # current.json, and Relay updates itself the same way (see server/src/update.ts).
+  url=$RELEASES/latest/download/relay-server.tgz
+  [ -n "${RELAY_REF:-}" ] && url=$RELEASES/download/$RELAY_REF/relay-server.tgz
+  mkdir -p "$DATA/versions"
+  tmp=$(mktemp -d "$DATA/versions/.download.XXXXXX")
+  curl -fsSL "$url" -o "$tmp/relay-server.tgz" || die "could not download Relay ($url)." "Check your internet connection and run this again."
+  tar -xzf "$tmp/relay-server.tgz" -C "$tmp" || die "the Relay download is damaged." "Run this again."
+  V=$(node -p 'require(process.argv[1]).version' "$tmp/relay-server/version.json")
+  if [ ! -f "$DATA/versions/$V/server.mjs" ]; then rm -rf "$DATA/versions/$V"; mv "$tmp/relay-server" "$DATA/versions/$V"; fi
+  rm -rf "$tmp"
+  cp "$DATA/versions/$V/launcher.mjs" "$DATA/launcher.mjs"
+  node -e '
+    const fs = require("fs"), [f, v] = process.argv.slice(1);
+    let c = {}; try { c = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+    if (c.version !== v) c = { ...c, previous: c.version, version: v, tries: 0, bad: (c.bad || []).filter((b) => b !== v) };
+    fs.writeFileSync(f, JSON.stringify(c, null, 2));' "$DATA/current.json" "$V"
+  info "Relay version: $V"
+  [ -d "$HOME/relay/.git" ] && info "The old Relay folder $HOME/relay is no longer used; you can delete it."
 
   # ---------------------------------------------------------------------------------------------
   step "Choosing where Relay listens"
@@ -312,8 +297,8 @@ main() {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.relay.server</string>
-  <key>ProgramArguments</key><array><string>$NODE</string><string>server/dist/index.js</string></array>
-  <key>WorkingDirectory</key><string>$DIR</string>
+  <key>ProgramArguments</key><array><string>$NODE</string><string>$DATA/launcher.mjs</string></array>
+  <key>WorkingDirectory</key><string>$DATA</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PORT</key><string>$PORT</string>
@@ -332,6 +317,8 @@ PLIST
     if [ "$OLD_PLIST" = "$(cat "$PLIST")" ] && launchctl print "gui/$(id -u)/com.relay.server" >/dev/null 2>&1 && drains; then
       restart_when_idle   # launchd (KeepAlive) starts it again when it exits
     else
+      # A changed service definition only applies after reloading it, which stops Relay: wait for running work first.
+      wait_idle
       warn_busy
       launchctl bootout "gui/$(id -u)/com.relay.server" 2>/dev/null || true
       for _ in 1 2 3 4 5; do launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break; sleep 1; done
@@ -348,8 +335,8 @@ Description=Relay - phone UI for Claude Code sessions
 After=network-online.target
 
 [Service]
-WorkingDirectory=$DIR
-ExecStart=$NODE server/dist/index.js
+WorkingDirectory=$DATA
+ExecStart=$NODE $DATA/launcher.mjs
 Environment=NODE_ENV=production $LISTEN $PLISTEN CLAUDE_BIN=$CLAUDE
 Environment=PATH=$SVC_PATH
 Restart=on-failure
@@ -379,7 +366,7 @@ UNIT
     warn "It will NOT restart by itself after a reboot; run this installer again to start it."
     warn_busy
     stop_nohup
-    env "$LISTEN" "$PLISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
+    env "$LISTEN" "$PLISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" "$DATA/launcher.mjs" >>"$LOG" 2>&1 </dev/null &
     echo $! >"$DATA/relay.pid"
   fi
 
@@ -433,7 +420,7 @@ UNIT
     3. In the app: Machines > Add machine > paste the address above.
 
     Logs: $LOG
-    Update: run the install command again.  Remove: add --uninstall.
+    Updates install themselves.  Remove: add --uninstall.
   └───────────────────────────────────────────────────────────────────────────┘
 DONE
   if have qrencode; then qrencode -t ANSIUTF8 "$URL"; fi

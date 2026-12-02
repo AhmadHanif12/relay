@@ -127,6 +127,10 @@ class RelayApi private constructor(val base: String) {
     suspend fun workflow(id: String, wid: String): Workflow = get("/api/sessions/$id/workflows/$wid")
     /** Asks the session to relaunch the run; finished agents come back from cache. 409 = still running / files gone. */
     suspend fun resumeWorkflow(id: String, wid: String) { call("/api/sessions/$id/workflows/$wid/resume", empty) }
+    suspend fun serverUpdate(): ServerUpdate = get("/api/update")
+    suspend fun checkUpdate(): ServerUpdate = json.decodeFromString(call("/api/update/check", empty))
+    suspend fun applyUpdate(): ServerUpdate = json.decodeFromString(call("/api/update/apply", empty))
+    suspend fun setAutoUpdate(on: Boolean): ServerUpdate = json.decodeFromString(call("/api/update", buildJsonObject { put("auto", on) }, "PUT"))
     // ---- Changes, second opinion, previews ----
     private fun q(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     suspend fun git(dir: String): GitStatus = get("/api/git?dir=" + q(dir))

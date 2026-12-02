@@ -13,10 +13,11 @@ Bug reports and pull requests are welcome. For anything security related, see [S
 | `web/` | React web app (also installable on iPhone as a home-screen app), served by the server. |
 | `android/` | Native Kotlin + Jetpack Compose app. Same API as the web app. |
 | `deploy/` | Installers for Linux/macOS (`install.sh`) and Windows (`install.ps1`). |
+| `server/src/update.ts`, `server/launcher.mjs` | Self-update: signed release bundle (`server/bundle.mjs`) in `~/.local/share/relay/versions/`, rollback on failed start. |
 
 ## Developing
 
-Needs Node 20+, a logged-in `claude`, and Tailscale.
+Needs Node 22.13+, a logged-in `claude`, and Tailscale.
 
 ```bash
 npm install

@@ -46,6 +46,14 @@ data class Session(
 @Serializable
 data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
 
+/** Relay's own updates on one machine (GET /api/update). staged = downloaded, switches over once nothing is running;
+ *  managed = false for a source checkout (updated with git, not by Relay). */
+@Serializable
+data class ServerUpdate(
+    val version: String, val managed: Boolean = false, val auto: Boolean = true, val latest: String? = null,
+    val available: Boolean = false, val staged: String? = null, val error: String? = null, val installing: Boolean = false,
+)
+
 /** A Claude Code session started outside Relay (terminal, desktop app), from GET /api/outside-sessions. */
 @Serializable
 data class Outside(val id: String, val title: String, val cwd: String, val source: String,

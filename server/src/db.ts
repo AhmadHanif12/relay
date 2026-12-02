@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
 import { mkdirSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -6,11 +6,12 @@ import { join } from 'node:path';
 
 export const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
 mkdirSync(dir, { recursive: true });
-export const db = new Database(join(dir, 'relay.db'));
+// Node's built-in SQLite (22.13+): same file format as before, and no native module to compile on install.
+export const db = new DatabaseSync(join(dir, 'relay.db'), { timeout: 5000 });
 export const UPLOADS = join(dir, 'uploads');
 export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 export const uploadPath = (img: { id: string; media_type: string }) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
-db.pragma('journal_mode = WAL');
+db.exec('PRAGMA journal_mode = WAL');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS sessions (
@@ -76,7 +77,7 @@ const q = {
   addEvent: db.prepare(`INSERT INTO events (session_id, seq, type, json) VALUES (?, ?, ?, ?)`),
   eventsAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq`),
   shownAfter: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq > ? AND ${SHOWN} ORDER BY seq`),
-  tasks: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type = 'system' AND json_extract(json, '$.subtype') GLOB 'task_*' ORDER BY seq`),
+  tasks: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type = 'system' AND (json_extract(json, '$.subtype') GLOB 'task_*' OR json_extract(json, '$.subtype') = 'background_tasks_changed') ORDER BY seq`),
   removeEvents: db.prepare(`DELETE FROM events WHERE session_id = ?`),
   remove: db.prepare(`DELETE FROM sessions WHERE id = ?`),
   imageEvents: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type IN ('relay_prompt', 'user') AND (json LIKE '%"images"%' OR json LIKE '%"image"%')`),
@@ -90,7 +91,9 @@ const q = {
 
 export const sessions = {
   create(s: { id: string; parent_id?: string | null; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
-    q.insert.run({ parent_id: null, agent: 'claude', ...s, now: Date.now() });
+    // Exactly the statement's parameters: node:sqlite rejects unknown names.
+    q.insert.run({ id: s.id, parent_id: s.parent_id ?? null, cwd: s.cwd, title: s.title, agent: s.agent ?? 'claude', model: s.model,
+      permission_mode: s.permission_mode, effort: s.effort, compact_window: s.compact_window, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   bySdk: (sdkId: string) => q.bySdk.get(sdkId) as Session | undefined,
@@ -133,7 +136,7 @@ export function search(query: string, limit = 50): Hit[] {
   const out = new Map<string, Hit>();
   for (const s of q.searchTitles.all(needle) as Session[]) out.set(s.id, { ...s, snippet: null });
   const snippets = new Map<string, string>();
-  for (const r of q.searchHits.iterate(needle) as Iterable<{ id: string; type: string; json: string }>) {
+  for (const r of q.searchHits.iterate(needle) as unknown as Iterable<{ id: string; type: string; json: string }>) {
     if (snippets.has(r.id)) continue;
     const text = eventText(r.type, JSON.parse(r.json));
     const at = text.toLowerCase().indexOf(needle);
@@ -176,7 +179,8 @@ export function removeSession(id: string): number {
       }
     }
   }
-  db.transaction(() => { q.removeEvents.run(id); q.remove.run(id); })();
+  db.exec('BEGIN');
+  try { q.removeEvents.run(id); q.remove.run(id); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
   let n = 0;
   for (const f of files) if (existsSync(f)) { rmSync(f, { force: true }); n++; }
   return n;
@@ -211,7 +215,7 @@ export const events = {
   after(sessionId: string, seq: number): Event[] {
     return (q.eventsAfter.all(sessionId, seq) as Row[]).map(row);
   },
-  /** system task_* events (see tasks.ts), without parsing the whole log. */
+  /** system task_* and background_tasks_changed events (see tasks.ts), without parsing the whole log. */
   tasks: (sessionId: string): Event[] => (q.tasks.all(sessionId) as Row[]).map(row),
   /** Drawable events after `seq`, oldest first. */
   shownAfter: (sessionId: string, seq: number): Event[] => (q.shownAfter.all(sessionId, seq) as Row[]).map((r) => slim(row(r))),

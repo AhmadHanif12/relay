@@ -1,10 +1,10 @@
 # Relay installer for Windows 10/11. Installs what's missing (Git, Node.js, Tailscale, Claude Code),
-# builds Relay, runs it as a "Relay" scheduled task and puts it on your tailnet. Re-run to update.
+# downloads Relay, runs it as a "Relay" scheduled task and puts it on your tailnet. Relay then keeps itself up to date.
 #
 #   irm https://github.com/AhmadHanif12/relay/releases/latest/download/install.ps1 | iex
 #   powershell -ExecutionPolicy Bypass -File deploy\install.ps1      (from a checkout)
 #
-# Options (env vars): RELAY_DIR (default %USERPROFILE%\relay), RELAY_REPO, RELAY_REF (tag/branch; default newest release), PORT, CLAUDE_BIN,
+# Options (env vars): RELAY_REF (release tag, e.g. v0.1.37; default newest release), PORT, CLAUDE_BIN,
 #                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mappings).
 # Run it as your normal user. Only registering the start-at-boot task asks for administrator rights (one prompt).
 
@@ -23,10 +23,7 @@ $Data = Join-Path $HOME '.local\share\relay'
 $PortFile = Join-Path $Data 'port'
 $PreviewPortFile = Join-Path $Data 'preview-port'
 $Claude = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { Join-Path $HOME '.local\bin\claude.exe' }
-$Repo = if ($env:RELAY_REPO) { $env:RELAY_REPO } else { 'https://github.com/AhmadHanif12/relay.git' }
-if ($env:RELAY_DIR) { $Dir = $env:RELAY_DIR }
-elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot '..\package.json'))) { $Dir = Split-Path -Parent $PSScriptRoot }
-else { $Dir = Join-Path $HOME 'relay' }
+$Releases = 'https://github.com/AhmadHanif12/relay/releases'
 $Elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # Pick up tools installed by winget in this same window.
@@ -52,8 +49,8 @@ function Ts-State {
 # Stop the running Relay (our own task and node process) so files can be replaced/removed.
 function Stop-Relay {
   if (Get-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue }
-  # ponytail: matches any node running "server\dist\index.js"; only Relay runs that on this box.
-  Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*server\dist\index.js*' } |
+  # ponytail: matches any node running "server\dist\index.js" (before 0.1.37) or Relay's launcher; only Relay runs those.
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*server\dist\index.js*' -or $_.CommandLine -like '*relay\launcher.mjs*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 1
 }
@@ -113,7 +110,7 @@ try {
       }
     }
     Note 'Removed the "Relay" scheduled task and the tailscale serve mapping.'
-    Note "Left in place (delete by hand if you want): $Dir and $Data"
+    Note "Left in place (delete by hand if you want): $Data"
     return
   }
 
@@ -127,12 +124,13 @@ try {
 
   $nodeMajor = 0
   if (Has node) { $nodeMajor = [int]((node -v).TrimStart('v').Split('.')[0]) }
-  if ($nodeMajor -lt 20) {
+  # 22.13+: Relay uses Node's built-in SQLite.
+  function Node-Ok { if (-not (Has node)) { return $false }; $v = [version](node -v).TrimStart('v'); $v -ge [version]'22.13.0' }
+  if (-not (Node-Ok)) {
     Winget-Install 'OpenJS.NodeJS.LTS' 'Node.js LTS'
     if ($nodeMajor -gt 0) { winget upgrade --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements; Refresh-Path }
     if (-not (Has node)) { Die 'Node.js did not install. Close this window, open a new PowerShell and run the installer again.' }
-    $nodeMajor = [int]((node -v).TrimStart('v').Split('.')[0])
-    if ($nodeMajor -lt 20) { Die "Relay needs Node.js 20 or newer but found $(node -v). Uninstall the old Node.js in Settings > Apps, then run this again." }
+    if (-not (Node-Ok)) { Die "Relay needs Node.js 22.13 or newer but found $(node -v). Uninstall the old Node.js in Settings > Apps, then run this again." }
   }
   $Node = (Get-Command node).Source
 
@@ -195,45 +193,31 @@ try {
   Note "Claude Code: $Claude"
 
   # ---------------------------------------------------------------------------------------------
-  Say "Step 4/7: Download and build Relay in $Dir"
-  $FromCheckout = ($PSScriptRoot -and ($Dir -eq (Split-Path -Parent $PSScriptRoot))) -or
-    ((Test-Path (Join-Path $Dir 'package.json')) -and -not (Test-Path (Join-Path $Dir '.git')))
-  if ($FromCheckout) {
-    Note 'Using the code in this checkout as it is.'
-  } else {
-    if (Test-Path (Join-Path $Dir '.git')) {
-      Note 'Existing install found; updating.'
-      git -C $Dir fetch --tags --force --quiet origin
-      if ($LASTEXITCODE) { Die 'Could not download updates from GitHub. Check your internet connection.' }
-    } elseif ((Test-Path $Dir) -and (Get-ChildItem $Dir -Force | Select-Object -First 1)) {
-      Die "$Dir already exists and is not a Relay folder. Move it away or set RELAY_DIR to another folder."
-    } else {
-      git clone --quiet $Repo $Dir
-      if ($LASTEXITCODE) { Die "Could not download Relay from $Repo. Check your internet connection." }
-    }
-    # Install a published release, not whatever is on the main branch right now.
-    $Ref = if ($env:RELAY_REF) { $env:RELAY_REF } else { git -C $Dir tag -l 'v*' --sort=-v:refname | Select-Object -First 1 }
-    if (-not $Ref) { $Ref = 'origin/main' }
-    git -C $Dir -c advice.detachedHead=false checkout --quiet $Ref
-    if ($LASTEXITCODE) { Die "Could not switch $Dir to $Ref (local changes?). Move that folder away and run this again." }
-    Note "Relay version: $Ref"
-  }
-  Set-Location $Dir
+  Say 'Step 4/7: Download Relay'
+  # A ready-to-run release (no build step). Each version gets its own folder; launcher.mjs starts the one named in
+  # current.json, and Relay updates itself the same way (see server/src/update.ts).
+  $url = if ($env:RELAY_REF) { "$Releases/download/$($env:RELAY_REF)/relay-server.tgz" } else { "$Releases/latest/download/relay-server.tgz" }
+  $Versions = Join-Path $Data 'versions'
+  $tmp = Join-Path $Versions ".download-$PID"
+  New-Item -ItemType Directory -Force $tmp | Out-Null
+  try { Invoke-WebRequest -UseBasicParsing $url -OutFile (Join-Path $tmp 'relay-server.tgz') } catch { Die "Could not download Relay ($url). Check your internet connection." }
+  & (Join-Path $env:SystemRoot 'System32\tar.exe') -xzf (Join-Path $tmp 'relay-server.tgz') -C $tmp
+  if ($LASTEXITCODE) { Die 'The Relay download is damaged. Run this again.' }
+  $V = (Get-Content (Join-Path $tmp 'relay-server\version.json') -Raw | ConvertFrom-Json).version
+  $dest = Join-Path $Versions $V
+  if (-not (Test-Path (Join-Path $dest 'server.mjs'))) { Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue; Move-Item (Join-Path $tmp 'relay-server') $dest }
+  Remove-Item -Recurse -Force $tmp
+  Copy-Item -Force (Join-Path $dest 'launcher.mjs') (Join-Path $Data 'launcher.mjs')
+  node -e @'
+const fs = require('fs'), [f, v] = process.argv.slice(1);
+let c = {}; try { c = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {}
+if (c.version !== v) c = { ...c, previous: c.version, version: v, tries: 0, bad: (c.bad || []).filter((b) => b !== v) };
+fs.writeFileSync(f, JSON.stringify(c, null, 2));
+'@ (Join-Path $Data 'current.json') $V
+  Note "Relay version: $V"
+  if (Test-Path (Join-Path $HOME 'relay\.git')) { Note "The old Relay folder $HOME\relay is no longer used; you can delete it." }
   Wait-Idle
-  Stop-Relay   # a running Relay locks node_modules files
-
-  npm.cmd ci --no-audit --no-fund
-  if ($LASTEXITCODE) {
-    Note 'Install failed; usually the C++ build tools are missing (needed for the database module).'
-    Note 'Installing Visual Studio Build Tools. This is a big download and can take 10+ minutes...'
-    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --accept-package-agreements --accept-source-agreements `
-      --override '--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-    Refresh-Path
-    npm.cmd ci --no-audit --no-fund
-    if ($LASTEXITCODE) { Die 'npm ci failed. Scroll up for the first error, or install "Desktop development with C++" from Visual Studio Build Tools and run this again.' }
-  }
-  npm.cmd run build
-  if ($LASTEXITCODE) { Die 'Build failed. Scroll up for the first error.' }
+  Stop-Relay
 
   # ---------------------------------------------------------------------------------------------
   Say 'Step 5/7: Choosing a port'
@@ -261,15 +245,16 @@ try {
   $Run = Join-Path $Data 'run.cmd'
   @"
 @echo off
-cd /d "$Dir"
+cd /d "$Data"
 set NODE_ENV=production
+set RELAY_SUPERVISED=1
 set PORT=$Port
 set RELAY_PREVIEW_PORT=$PreviewPort
 set CLAUDE_BIN=$Claude
 set CLAUDE_CODE_GIT_BASH_PATH=$Bash
 set PATH=$(Split-Path $Claude);$(Split-Path $Node);$(Split-Path $GitExe);C:\Program Files\Tailscale;%PATH%
 :loop
-"$Node" "$Dir\server\dist\index.js" >> "$Data\relay.log" 2>&1
+"$Node" "$Data\launcher.mjs" >> "$Data\relay.log" 2>&1
 ping -n 4 127.0.0.1 > nul
 goto loop
 "@ | Set-Content -Encoding ASCII $Run
@@ -344,7 +329,7 @@ goto loop
     '',
     "Logs:         $Data\relay.log",
     'Restart:      Stop-ScheduledTask Relay; Start-ScheduledTask Relay',
-    'Update:       run this installer again'
+    'Updates:      install themselves (or run this installer again)'
   )
   $w = ($lines | Measure-Object -Property Length -Maximum).Maximum + 2
   Write-Host ''

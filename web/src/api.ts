@@ -60,6 +60,9 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
 }
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&');
 
+/** staged: downloaded, switches over once nothing is running. */
+export type ServerUpdate = { version: string; managed: boolean; auto: boolean; latest: string | null; available: boolean; staged: string | null; checkedAt: number | null; error: string | null; installing: boolean };
+
 /** API client for one machine; base is its origin ("" or location.origin = same origin). */
 export const relay = (base: string) => {
   const r = <T>(path: string, body?: unknown, method?: string) => req<T>(base + path, body, method);
@@ -91,6 +94,11 @@ export const relay = (base: string) => {
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
     workflow: (id: string, wid: string) => r<Workflow>(`/api/sessions/${id}/workflows/${wid}`),
     resumeWorkflow: (id: string, wid: string) => r(`/api/sessions/${id}/workflows/${wid}/resume`, {}),
+    /** Relay's own updates (installed releases update themselves; a source checkout has managed=false). */
+    update: () => r<ServerUpdate>('/api/update'),
+    checkUpdate: () => r<ServerUpdate>('/api/update/check', {}),
+    applyUpdate: () => r<ServerUpdate>('/api/update/apply', {}),
+    setAutoUpdate: (auto: boolean) => r<ServerUpdate>('/api/update', { auto }, 'PUT'),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
     /** Uncommitted changes of the repo holding dir, plus its worktrees. */
     git: (dir: string) => r<Git>(`/api/git?${q({ dir })}`),

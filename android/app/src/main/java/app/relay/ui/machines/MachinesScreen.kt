@@ -69,6 +69,7 @@ import app.relay.data.Peer
 import androidx.compose.runtime.saveable.rememberSaveable
 import app.relay.data.Machines
 import app.relay.data.RelayApi
+import app.relay.data.ServerUpdate
 import app.relay.data.normalizeMachineUrl
 import app.relay.ui.*
 import app.relay.ui.theme.*
@@ -189,7 +190,7 @@ private fun EditSheet(m: Machine, canRemove: Boolean, onDismiss: () -> Unit) {
     fun save() { if (name.isNotBlank()) Machines.rename(m.id, name.trim()); scope.hideThen(state, onDismiss) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
         dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).navigationBarsPadding().imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).navigationBarsPadding().imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(m.name, style = Type.sheetTitle, color = Relay.Ink)
             Text(m.url, style = Type.path)
             Field(tf, { tf = it }, "Name", KeyboardType.Text, Modifier.focusRequester(focus), onDone = ::save)
@@ -199,6 +200,52 @@ private fun EditSheet(m: Machine, canRemove: Boolean, onDismiss: () -> Unit) {
             }, contentAlignment = Alignment.Center) {
                 Text("Remove machine", style = Type.body.copy(fontWeight = FontWeight.Medium, color = Relay.Bad))
             }
+            ServerUpdates(m.url)
+        }
+    }
+}
+
+/** Relay version on that machine, Update now, and the auto-update switch. */
+@Composable
+private fun ServerUpdates(url: String) {
+    val api = remember(url) { RelayApi.at(url) }
+    val scope = rememberCoroutineScope()
+    var u by remember { mutableStateOf<ServerUpdate?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(url) { while (true) { try { u = api.serverUpdate() } catch (e: CancellationException) { throw e } catch (_: Exception) {}; delay(10_000) } }
+    fun act(f: suspend () -> ServerUpdate) {
+        busy = true; failed = null
+        scope.launch { try { u = f() } catch (e: CancellationException) { throw e } catch (e: Exception) { failed = e.message }; busy = false }
+    }
+    val s = u ?: return
+    val line = failed ?: s.error ?: when {
+        s.installing -> "Downloading ${s.latest}…"
+        s.staged != null -> "${s.staged} installed. Switches over when nothing is running."
+        s.available -> "${s.latest} is available"
+        s.managed -> "Up to date"
+        else -> "Runs from a source checkout (update it with git)"
+    }
+    SectionLabel("Relay on this computer", Modifier.padding(top = 8.dp))
+    Column(Modifier.fillMaxWidth().card()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Version ${s.version}", style = Type.rowTitle)
+                Text(line, style = Type.small.copy(color = when {
+                    failed != null || s.error != null -> Relay.Bad
+                    s.available || s.staged != null -> Relay.RustText
+                    else -> Relay.Muted
+                }))
+            }
+            if (s.managed) when {
+                s.available -> SmallButton(if (busy || s.installing) "Updating…" else "Update now", primary = true, enabled = !busy && !s.installing) { act(api::applyUpdate) }
+                s.staged == null -> SmallButton(if (busy) "Checking…" else "Check", primary = false, enabled = !busy) { act(api::checkUpdate) }
+            }
+        }
+        if (s.managed) {
+            HorizontalDivider(color = Relay.LineSoft)
+            SwitchRow("Update automatically", "Checks every hour; never interrupts running work", s.auto, enabled = !busy) { on -> act { api.setAutoUpdate(on) } }
         }
     }
 }

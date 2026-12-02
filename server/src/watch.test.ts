@@ -63,3 +63,14 @@ test("a subagent's own commands are part of its work, not tasks of their own", a
   events.append('s1', 'system', { type: 'system', subtype: 'task_started', task_id: 'b2', task_type: 'local_bash', description: 'mine' });
   assert.deepEqual(tasksOf('s1').map((t) => t.id).sort(), ['b2', 'w1']);
 });
+
+test('a background task the CLI stopped listing has ended even without an end event', async () => {
+  const { sessions, events } = await import('./db.ts');
+  const { tasksOf } = await import('./tasks.ts');
+  sessions.create({ id: 's2', cwd: '/tmp', title: 't', model: 'opus', permission_mode: 'default', effort: null, compact_window: null });
+  events.append('s2', 'system', { type: 'system', subtype: 'task_started', task_id: 'bg1', task_type: 'local_bash', is_backgrounded: true, description: 'lost' });
+  events.append('s2', 'system', { type: 'system', subtype: 'task_started', task_id: 'bg2', task_type: 'local_bash', is_backgrounded: true, description: 'live' });
+  events.append('s2', 'system', { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'bg2' }] });
+  const st = Object.fromEntries(tasksOf('s2').map((t) => [t.id, t.status]));
+  assert.deepEqual(st, { bg1: 'completed', bg2: 'running' });
+});
