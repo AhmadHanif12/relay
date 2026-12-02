@@ -6,7 +6,9 @@ import { join } from 'node:path';
 
 const root = mkdtempSync(join(homedir(), '.relay-projects-test-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
-const { outsideSessions, outsideSession, outsideEvents, modelAlias } = await import('./terminal.ts');
+const running = mkdtempSync(join(homedir(), '.relay-sessions-test-'));
+process.env.RELAY_CLAUDE_SESSIONS = running;
+const { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } = await import('./terminal.ts');
 
 const line = (o: object) => JSON.stringify(o);
 function session(id: string, entrypoint: string, prompt: string, reply: string) {
@@ -49,4 +51,21 @@ test('outside sessions: listed, filtered, searched and converted', async () => {
     assert.equal(modelAlias('claude-sonnet-5-5'), 'sonnet');
     assert.equal(modelAlias(null), 'opus');
   } finally { rmSync(root, { recursive: true }); }
+});
+
+test('a session open in a terminal or the desktop app is found without --resume (the registry)', async () => {
+  const reg = (pid: number, sessionId: string, entrypoint: string) =>
+    writeFileSync(join(running, `${pid}.json`), JSON.stringify({ pid, sessionId, entrypoint, kind: 'interactive' }));
+  reg(process.pid, 'plain-claude', 'cli');                // started with `claude`, 11 hours ago
+  reg(process.ppid, 'from-desktop', 'claude-desktop');
+  reg(2 ** 22 + 7, 'crashed', 'cli');                      // its process is gone
+  writeFileSync(join(running, '1.json'), JSON.stringify({ pid: process.pid, sessionId: 'relays-own', entrypoint: 'sdk-ts' }));
+  writeFileSync(join(running, '2.json'), '{"pid": ');      // half-written
+  await new Promise((r) => setTimeout(r, 3100)); // past the earlier test's cached look
+  const open = await openElsewhere();
+  assert.equal(open.get('plain-claude'), 'terminal');
+  assert.equal(open.get('from-desktop'), 'desktop app');
+  assert.equal(open.has('crashed'), false);
+  assert.equal(open.has('relays-own'), false);
+  rmSync(running, { recursive: true, force: true });
 });

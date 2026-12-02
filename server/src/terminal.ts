@@ -8,6 +8,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const ROOT = process.env.RELAY_CLAUDE_PROJECTS ?? join(homedir(), '.claude', 'projects');
+// Each running Claude Code registers itself here as <pid>.json with its session id (what `claude agents` reads).
+const RUNNING = process.env.RELAY_CLAUDE_SESSIONS ?? join(homedir(), '.claude', 'sessions');
 const TEXT_CAP = 400_000; // searchable characters kept per session
 
 export type Outside = { id: string; file: string; cwd: string; title: string; source: string; updated_at: number; size: number; text: string; model: string | null };
@@ -142,7 +144,16 @@ let psCache: { at: number; map: Map<string, string> } | null = null;
 export async function openElsewhere(): Promise<Map<string, string>> {
   if (psCache && Date.now() - psCache.at < 3000) return psCache.map;
   const map = new Map<string, string>();
-  if (process.platform !== 'win32') {
+  // A session started with plain `claude` has no --resume to find in `ps`: the registry has every one, any OS.
+  for (const f of await readdir(RUNNING).catch(() => [] as string[])) {
+    if (!f.endsWith('.json')) continue;
+    try {
+      const r = JSON.parse(await readFile(join(RUNNING, f), 'utf8'));
+      if (!r.sessionId || String(r.entrypoint ?? '').startsWith('sdk') || !alive(r.pid)) continue; // sdk: Relay's own, and other apps'
+      map.set(r.sessionId, r.entrypoint === 'claude-desktop' ? 'desktop app' : 'terminal');
+    } catch { /* half-written or gone */ }
+  }
+  if (process.platform !== 'win32') { // older Claude Code without the registry
     const out = await promisify(execFile)('ps', ['-ww', '-eo', 'ppid=,args='], { maxBuffer: 16 << 20 }).then((r) => r.stdout, () => '');
     for (const line of out.split('\n')) {
       const m = line.match(/^\s*(\d+)\s+(.*)$/);
@@ -153,6 +164,12 @@ export async function openElsewhere(): Promise<Map<string, string>> {
   }
   psCache = { at: Date.now(), map };
   return map;
+}
+
+/** A file left by a Claude Code that crashed names a process that's gone. */
+function alive(pid: unknown) {
+  if (typeof pid !== 'number') return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
 /** Where Claude Code keeps a session's transcript, any project folder. */
