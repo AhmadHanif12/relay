@@ -325,22 +325,15 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                 ) {
                     item("update") { app.relay.ui.UpdateBanner(Modifier.animateItem()) }
                     var gi = 0 // global row index, for the stagger delay
-                    fun group(rows: List<TreeRow>, home: String?) {
-                        val base = gi; gi += rows.size
-                        itemsIndexed(rows, key = { _, r -> r.key }, contentType = { _, r -> if (r.kids != null) "toggle" else "row" }) { i, r ->
-                            val m = Modifier.animateItem()
-                            if (r.kids != null) ToggleRow(r, i == 0, i == rows.lastIndex, r.s.key in vm.expanded, m) {
-                                if (!vm.expanded.remove(r.s.key)) vm.expanded += r.s.key
-                            } else ListRow(vm, r.s, r.depth, home, i, base + i, rows.lastIndex, openRow, { openRow = it }, onOpen, onMenu, m)
-                        }
-                    }
-                    // Idle sessions grouped by working directory, newest folder first; each shows FOLDER_PREVIEW until expanded.
+                    // Sessions grouped by working directory, newest folder first; each shows FOLDER_PREVIEW until expanded.
+                    // Waiting and running ones lead their folder so they're never behind "more".
                     fun folders(mid: String, tops: List<Session>, all: List<Session>, home: String?, firstTop: Dp) {
-                        tops.groupBy { it.cwd }.entries.forEachIndexed { fi, (cwd, list) ->
+                        tops.groupBy { it.cwd }.entries.forEachIndexed { fi, (cwd, unsorted) ->
+                            val list = unsorted.sortedByDescending { if (it.waitingCount > 0) 2 else if (it.running) 1 else 0 }
                             val fk = "fold:$mid:$cwd"; val mk = "more:$mid:$cwd"
                             val open = fk !in vm.expanded // folders start open; the set records collapsed ones
                             item("fh/$mid/$cwd") {
-                                FolderHeader(cwd, home, list.size, 0, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem(), onAdd = { onNew(mid, cwd) }) {
+                                FolderHeader(cwd, home, list.size, list.count { it.running }, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem(), onAdd = { onNew(mid, cwd) }) {
                                     if (!vm.expanded.remove(fk)) vm.expanded += fk
                                 }
                             }
@@ -370,24 +363,15 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                         val all = st?.sessions
                         val loading = all == null && st?.error == null
                         val tops = topLevel(all.orEmpty())
-                        val running = sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 }, all.orEmpty(), isOpen)
                         st?.error?.let { msg ->
                             item("error") { ErrorBanner(m.name, msg, Modifier.animateItem().padding(bottom = 20.dp)) }
                         }
-                        item("label-running") { SectionLabel("Running", Modifier.animateItem().padding(start = 4.dp, bottom = 8.dp)) }
-                        when {
-                            loading -> item("sk-running") { SkeletonCard(1, Modifier.animateItem()) }
-                            all != null && running.isEmpty() -> item("empty-running") {
-                                Text("Nothing running on this machine.", style = Type.small.copy(fontSize = 13.sp),
-                                    modifier = Modifier.animateItem().fillMaxWidth().card().padding(16.dp))
-                            }
+                        if (loading) item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
+                        if (all != null && all.isEmpty()) item("empty") {
+                            Text("No sessions on this machine yet.", style = Type.small.copy(fontSize = 13.sp),
+                                modifier = Modifier.animateItem().fillMaxWidth().card().padding(16.dp))
                         }
-                        group(running, st?.home)
-                        if (loading) {
-                            item("label-recent") { SectionLabel("Folders", Modifier.animateItem().padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
-                            item("sk-recent") { SkeletonCard(3, Modifier.animateItem()) }
-                        }
-                        folders(m.id, tops.filter { !it.running }, all.orEmpty(), st?.home, 24.dp)
+                        folders(m.id, tops, all.orEmpty(), st?.home, 0.dp)
                     } else machines.filter { filter == null || it.id == filter }.forEachIndexed { mi, m ->
                         val st = vm.byMachine[m.id]
                         val all = st?.sessions.orEmpty()
@@ -410,8 +394,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                             }
                             else -> {
                                 val tops = topLevel(all)
-                                group(sessionTree(tops.filter { it.running }.sortedByDescending { it.waitingCount > 0 }, all, isOpen), st.home)
-                                folders(m.id, tops.filter { !it.running }, all, st.home, if (tops.any { it.running }) 14.dp else 0.dp)
+                                folders(m.id, tops, all, st.home, 0.dp)
                             }
                         }
                     }

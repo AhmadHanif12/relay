@@ -124,9 +124,6 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
   const info = useInfo(m);
   const key = [m.url, 'sessions'];
   const { roots, kids } = tree(q.data ?? []);
-  const needs = (s: Session) => +((s.waiting as number) > 0);
-  const running = roots.filter((s) => s.status === 'running' || needs(s)).sort((a, b) => needs(b) - needs(a));
-  const recent = roots.filter((s) => s.status !== 'running' && !needs(s));
   const name = machineName(m);
 
   const archive = async (s: Session) => {
@@ -158,7 +155,6 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
   );
   const stop = async (s: Session) => { buzz(); await relay(m.url).interrupt(s.id).catch((e) => toast.error(e.message)); q.refetch(); };
   const ctx: Ctx = { m, home, stagger, kids, onStop: stop, onArchive: archive, onDelete: remove, onRename: setRenaming };
-  const rows = (list: Session[], offset = 0) => list.map((s, i) => <SessionTree key={s.id} s={s} i={i + offset} c={ctx} />);
 
   if (multi) {
     const offline = q.isError || (info.isError && !q.data);
@@ -174,10 +170,9 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
         <List>
           {q.isPending && <RowSkeleton />}
           {offline && !q.data && <div className="flex items-center gap-2 p-4 text-[13px] text-muted">Offline<span className="truncate font-mono text-[11.5px]">{new URL(m.url).host}</span></div>}
-          {!!running.length && <AnimatePresence initial={false}>{rows(running)}</AnimatePresence>}
           {q.isSuccess && !roots.length && <div className="p-4 text-[13px] text-muted">No sessions yet.</div>}
         </List>
-        <div className="mt-2 flex flex-col gap-4"><Folders list={recent} c={ctx} offset={running.length} /></div>
+        <div className="mt-2 flex flex-col gap-4"><Folders list={roots} c={ctx} offset={0} /></div>
         {renameSheet}
       </section>
     );
@@ -186,18 +181,9 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
   return (
     <>
       {q.isError && <p className="rounded-2xl border border-bad-line bg-surface p-4 text-[13px] text-bad">Can't reach {name}.</p>}
-      <section className="flex flex-col gap-2">
-        <h2 className="section-label">Running</h2>
-        <List>
-          {q.isPending && <RowSkeleton />}
-          <AnimatePresence initial={false}>{rows(running)}</AnimatePresence>
-          {!q.isPending && !running.length && (
-            <motion.div layout className="p-4 text-[13px] text-muted" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>Nothing running on this machine.</motion.div>
-          )}
-        </List>
-      </section>
       {q.isPending && <List><RowSkeleton /><RowSkeleton /><RowSkeleton /></List>}
-      <Folders list={recent} c={ctx} offset={running.length} />
+      {q.isSuccess && !roots.length && <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">No sessions on this machine yet.</p>}
+      <Folders list={roots} c={ctx} offset={0} />
       {renameSheet}
     </>
   );
@@ -211,7 +197,11 @@ function Folders({ list, c, offset }: { list: Session[]; c: Ctx; offset: number 
   return <>{[...groups].map(([cwd, ss]) => <Folder key={cwd} cwd={cwd} ss={ss} c={c} offset={offset} />)}</>;
 }
 
-function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; offset: number }) {
+function Folder({ cwd, ss: unsorted, c, offset }: { cwd: string; ss: Session[]; c: Ctx; offset: number }) {
+  // Waiting and running sessions lead the folder so they're never behind "more".
+  const rank = (s: Session) => ((s.waiting as number) > 0 ? 2 : s.status === 'running' ? 1 : 0);
+  const ss = [...unsorted].sort((a, b) => rank(b) - rank(a));
+  const nRun = ss.filter((s) => s.status === 'running').length;
   const [open, setOpen] = useState(true);
   const [all, setAll] = useState(false);
   const shown = all ? ss : ss.slice(0, PREVIEW);
@@ -225,6 +215,7 @@ function Folder({ cwd, ss, c, offset }: { cwd: string; ss: Session[]; c: Ctx; of
           <span className="truncate text-[15px] font-semibold text-ink">{name}</span>
           <span className="truncate font-mono text-[11.5px] text-muted">{tilde(cwd, c.home)}</span>
         </span>
+        {nRun > 0 && <span className="text-[12px] font-medium text-amber">{nRun} running</span>}
         <span className="rounded-full bg-sand px-2 py-0.5 text-[12px] font-medium text-body">{ss.length}</span>
         <motion.svg animate={{ rotate: open ? 90 : 0 }} transition={spring} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M9 6l6 6-6 6" /></motion.svg>
       </button>
