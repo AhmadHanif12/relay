@@ -43,6 +43,20 @@ find_tailscale() {
   [ -n "$TS" ]
 }
 
+# The tailnet HTTPS port `tailscale serve` maps to target $1; with "free", else the first free one of 8443..8450.
+serve_port() {
+  have node || return 0
+  ts serve status --json 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+      let st = {}; try { st = JSON.parse(s || "{}"); } catch {}
+      const [want, mode] = process.argv.slice(1);
+      for (const [k, v] of Object.entries(st.Web || {}))
+        if (Object.values(v.Handlers || {}).some((h) => h.Proxy === want)) return console.log(k.split(":").pop());
+      if (mode === "free") for (let p = 8443; p <= 8450; p++) if (!(st.TCP || {})[p]) return console.log(p);
+    });' "$1" "${2:-}"
+}
+preview_target() { if [ "$OS" = Linux ]; then echo "unix:$DATA/relay-preview.sock"; else echo "http://127.0.0.1:$(cat "$DATA/preview-port" 2>/dev/null)"; fi; }
+
 stop_nohup() {
   local pid
   pid=$(cat "$DATA/relay.pid" 2>/dev/null || true)
@@ -62,7 +76,11 @@ uninstall() {
     systemctl --user daemon-reload 2>/dev/null || true
   fi
   stop_nohup
-  if find_tailscale; then { if [ "$OS" = Linux ]; then as_root "$TS" serve --https=443 off; else ts serve --https=443 off; fi; } 2>/dev/null || warn "could not remove the Tailscale Serve mapping; run: tailscale serve reset"; fi
+  if find_tailscale; then
+    { if [ "$OS" = Linux ]; then as_root "$TS" serve --https=443 off; else ts serve --https=443 off; fi; } 2>/dev/null || warn "could not remove the Tailscale Serve mapping; run: tailscale serve reset"
+    hp=$(serve_port "$(preview_target)")
+    if [ -n "$hp" ]; then { if [ "$OS" = Linux ]; then as_root "$TS" serve --https="$hp" off; else ts serve --https="$hp" off; fi; } 2>/dev/null || warn "could not remove the previews mapping; run: tailscale serve --https=$hp off"; fi
+  fi
   echo "Done. Your sessions and settings are kept in $DATA and the code in ${RELAY_DIR:-$HOME/relay}."
   echo "To delete those too:  rm -rf \"$DATA\" \"${RELAY_DIR:-$HOME/relay}\""
 }
@@ -252,6 +270,14 @@ main() {
   fi
   if [ -z "$SOCK" ]; then echo "$PORT" >"$DATA/port"; info "Relay will use port $PORT."; fi
   LISTEN=$([ -n "$SOCK" ] && echo "RELAY_SOCKET=$SOCK" || echo "PORT=$PORT")
+  # Previews of dev servers get a listener of their own (a second socket, or the next port).
+  if [ -n "$SOCK" ]; then PLISTEN="RELAY_PREVIEW_SOCKET=$DATA/relay-preview.sock"
+  else
+    if [ -s "$DATA/preview-port" ]; then PPORT=$(cat "$DATA/preview-port")
+    else PPORT=$((PORT + 1)); while [ "$PPORT" = "$PORT" ] || port_busy "$PPORT"; do PPORT=$((PPORT + 1)); done; fi
+    echo "$PPORT" >"$DATA/preview-port"
+    PLISTEN="RELAY_PREVIEW_PORT=$PPORT"
+  fi
 
   # ---------------------------------------------------------------------------------------------
   step "Starting Relay in the background (it will also start when the computer boots)"
@@ -271,6 +297,7 @@ main() {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PORT</key><string>$PORT</string>
+    <key>RELAY_PREVIEW_PORT</key><string>$PPORT</string>
     <key>CLAUDE_BIN</key><string>$CLAUDE</string>
     <key>NODE_ENV</key><string>production</string>
     <key>PATH</key><string>$SVC_PATH</string>
@@ -298,7 +325,7 @@ After=network-online.target
 [Service]
 WorkingDirectory=$DIR
 ExecStart=$NODE server/dist/index.js
-Environment=NODE_ENV=production $LISTEN CLAUDE_BIN=$CLAUDE
+Environment=NODE_ENV=production $LISTEN $PLISTEN CLAUDE_BIN=$CLAUDE
 Environment=PATH=$SVC_PATH
 Restart=on-failure
 RestartSec=3
@@ -321,7 +348,7 @@ UNIT
     warn "This system has no systemd user services (e.g. WSL1 or a container), so Relay runs with nohup."
     warn "It will NOT restart by itself after a reboot; run this installer again to start it."
     stop_nohup
-    env "$LISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
+    env "$LISTEN" "$PLISTEN" CLAUDE_BIN="$CLAUDE" NODE_ENV=production PATH="$SVC_PATH" nohup "$NODE" server/dist/index.js >>"$LOG" 2>&1 </dev/null &
     echo $! >"$DATA/relay.pid"
   fi
 
@@ -353,6 +380,13 @@ UNIT
     sleep 1
   done
   [ "$code" != 000 ] || die "Relay didn't start answering on ${SOCK:-port $PORT}." "Look at the log for the reason: $LOG"
+  # Previews: one fixed tailnet HTTPS port (8443, or the next free up to 8450) for Relay's preview listener. Optional.
+  PTARGET=$(preview_target)
+  HP=$(serve_port "$PTARGET" free)
+  if [ -z "$HP" ]; then warn "Previews stay off: no free Tailscale Serve port in 8443-8450."
+  elif { if [ -n "$SOCK" ]; then as_root "$TS" serve --bg --https="$HP" "$PTARGET"; else ts serve --bg --https="$HP" "$PTARGET" || as_root "$TS" serve --bg --https="$HP" "$PTARGET"; fi; } >/dev/null 2>&1
+  then info "Previews of your dev servers are on port $HP (only you, only on your tailnet)."
+  else warn "Previews stay off. To turn them on later:  $([ -n "$SOCK" ] && echo 'sudo ')tailscale serve --bg --https=$HP $PTARGET"; fi
   URL=https://$(ts status --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).Self.DNSName.replace(/\.$/,"")))')
 
   cat <<DONE

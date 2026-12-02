@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot, fileAt } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
-import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event } from './db.js';
+import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
+import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
@@ -172,8 +173,32 @@ export function setStatus(sessionId: string, status: string) {
   emit(sessionId, 'relay_status', { status });
 }
 
+// ---------------------------------------------------------------- per-turn changes
+// Tree of the repo when the running turn started. A promise, so git never holds up a prompt; null = not a repo / failed.
+type Snap = { root: string; tree: string } | null;
+const turnBase = new Map<string, Promise<Snap>>();
+
+function turnStarting(sessionId: string) {
+  const s = sessions.get(sessionId);
+  if (s && s.status !== 'running') turnBase.set(sessionId, snapshotOf(s.cwd));
+}
+
+/** Snapshot again and, if the turn changed files, add a relay_changes card. The new tree is the next queued turn's base. */
+function turnChanges(sessionId: string) {
+  const base = turnBase.get(sessionId);
+  if (!base) return;
+  const next: Promise<Snap> = base.then((b) => b && snapshot(b.root).then((tree) => ({ root: b.root, tree }))).catch(() => null);
+  turnBase.set(sessionId, next);
+  void Promise.all([base, next]).then(async ([a, b]) => {
+    if (!a || !b || a.tree === b.tree) return;
+    const c = await treeDiff(a.root, a.tree, b.tree);
+    if (c.files.length) emit(sessionId, 'relay_changes', { root: a.root, from: a.tree, to: b.tree, ...c });
+  }).catch(() => {});
+}
+
 /** A turn finished (either agent): idle, tell the parent session, notify the phone. */
 export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean) {
+  turnChanges(sessionId);
   setStatus(sessionId, 'idle');
   reportToParent(sessionId, lastText, failed);
   notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (lastText ?? '').slice(0, 300), error: failed });
@@ -230,11 +255,22 @@ export function saveImages(list: { media_type: string; data: string }[]): Image[
   });
 }
 
+// Things done to a session's work from the app (commit, revert), told to the agent with its next prompt.
+const notes = new Map<string, string[]>();
+export const noteForAgent = (sessionId: string, note: string) => notes.set(sessionId, [...(notes.get(sessionId) ?? []), note]);
+function takeNotes(sessionId: string) {
+  const n = notes.get(sessionId);
+  notes.delete(sessionId);
+  return n ? `[Relay: ${n.join(' ')}]\n\n` : '';
+}
+
 export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
+  turnStarting(sessionId);
+  const note = takeNotes(sessionId);
   if (sessions.get(sessionId)?.agent === 'codex') {
     emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
     setStatus(sessionId, 'running');
-    void codex.send(sessionId, from === 'user' ? withMentions(text, sessionId) : text, images);
+    void codex.send(sessionId, note + (from === 'user' ? withMentions(text, sessionId) : text), images);
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
@@ -242,7 +278,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
   setStatus(sessionId, 'running');
   // Only text the user typed may pull other sessions' transcripts in; reports from sub-sessions stay as written.
-  const body = from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text;
+  const body = note + (from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text);
   const content = images.length
     ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
        ...(body ? [{ type: 'text' as const, text: body }] : [])]
@@ -259,6 +295,8 @@ export async function removeTree(rootId: string): Promise<{ sessions: number; im
     const s = sessions.get(id);
     for (const [aid, p] of pending) if (p.sessionId === id) { pending.delete(aid); p.resolve({ behavior: 'deny', message: 'Session deleted' }); }
     stop(id);
+    turnBase.delete(id);
+    notes.delete(id);
     listeners.get(id)?.clear();
     listeners.delete(id);
     if (s?.agent === 'codex') await codex.remove(s);
@@ -325,7 +363,8 @@ const TOOLS = [
 export const codexTools = () => TOOLS.map((t) => ({ type: 'function', name: t.name, description: t.description, inputSchema: z.toJSONSchema(t.args) }));
 
 /** Runs one relay tool for session `callerId` (either agent). Bad input and refusals come back as isError, never thrown. */
-export async function relayTool(callerId: string, name: string, raw: unknown): Promise<ToolOut> {
+// `mode`: the app asking for a stricter child than the parent (second opinion); never looser.
+export async function relayTool(callerId: string, name: string, raw: unknown, mode?: string): Promise<ToolOut> {
   const def = TOOLS.find((t) => t.name === name);
   if (!def) return fail(`unknown tool "${name}"`);
   const parsed = def.args.safeParse(raw ?? {});
@@ -367,12 +406,38 @@ export async function relayTool(callerId: string, name: string, raw: unknown): P
   if (agent === 'claude') try { makeRoom(); } catch (e) { return fail((e as Error).message); }
   const id = randomUUID();
   // Children never escalate: a bypass parent still spawns acceptEdits children.
-  const permission_mode = p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
+  const permission_mode = mode && (RANK[mode] ?? 9) < (RANK[p.permission_mode] ?? 0) ? mode : p.permission_mode === 'bypassPermissions' ? 'acceptEdits' : p.permission_mode;
   sessions.create({ id, parent_id: callerId, cwd, agent, model, permission_mode, effort: same ? p.effort : null, compact_window: same && agent === 'claude' ? p.compact_window : null,
     title: (a.title ?? a.prompt).replace(/\s+/g, ' ').slice(0, 80) });
   emit(callerId, 'relay_child', { id, title: sessions.get(id)!.title, status: 'running' });
   sendPrompt(id, a.prompt);
   return ok(`Started ${agent === 'codex' ? 'Codex' : 'Claude Code'} sub-session ${id}. Its result will arrive as a "[Sub-session" message; keep working on other things meanwhile.`);
+}
+
+/**
+ * Second opinion: a sub-session (the other agent when it's available, else a fresh one of the same) reviews what the
+ * session just did: the recent conversation plus that turn's diff (relay_changes `seq`, else the latest). Read-only
+ * by instruction and 'default' mode; its verdict comes back to the parent like any sub-session report.
+ */
+export async function secondOpinion(sessionId: string, seq?: number): Promise<{ id: string; agent: Agent }> {
+  const s = sessions.get(sessionId)!;
+  const other: Agent = s.agent === 'codex' ? 'claude' : 'codex';
+  const agent = await (other === 'codex' ? codex.modelList() : modelList()).then(() => other, () => s.agent);
+  const ch = events.after(sessionId, 0).filter((e) => e.type === 'relay_changes' && (seq === undefined || e.seq === seq)).at(-1)?.data as
+    { root: string; from: string; to: string } | undefined;
+  if (seq !== undefined && !ch) throw Object.assign(new Error('no such change'), { statusCode: 400 });
+  const who = s.agent === 'codex' ? 'Codex' : 'Claude Code';
+  const convo = transcriptOf(sessionId, 4, 15_000).replace(MENTION, '@$1');
+  const diff = ch ? await treePatch(ch.root, ch.from, ch.to, 40_000 - convo.length - 2000).catch(() => '') : '';
+  const prompt = `Give a second opinion on work ${who} just did in ${s.cwd}. Below is the recent conversation` +
+    `${diff ? ' and the diff of its last change' : ''}.\n\nReview it critically: is it correct, complete, and what the user asked for? ` +
+    'Do not edit any files; read files or run read-only commands if you need to check something. ' +
+    'List concrete issues with file:line, most important first. If it looks right, say so plainly. Be brief.\n\n' +
+    `<conversation>\n${convo || '(empty)'}\n</conversation>${diff ? `\n\n<diff repo="${ch!.root}">\n${diff}</diff>` : ''}`;
+  const r = await relayTool(sessionId, 'start_session', { prompt, title: 'Second opinion', agent }, 'default');
+  const id = /sub-session ([0-9a-f-]{36})/.exec(r.text)?.[1];
+  if (r.isError || !id) throw Object.assign(new Error(r.text), { statusCode: 409 });
+  return { id, agent };
 }
 
 /** In-process MCP tools that let a Claude Code session spawn and steer its own sub-sessions. */
@@ -403,6 +468,8 @@ export function transcriptOf(id: string, turns = 6, maxChars = 6000): string {
       const t = (d.message?.content ?? []).flatMap((b: any) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
       if (t) out.push(`${who}: ${t}`);
     }
+    // Reverts/commits from the app happen outside the agent: without this, readers (second opinion) see files "missing".
+    else if (e.type === 'relay_changes_done') out.push(`[The user ${d.action} a turn's changes in Relay${d.commit ? ` as ${d.commit}` : ''}: ${d.files.slice(0, 20).join(', ')}${d.files.length > 20 ? ', …' : ''}]`);
   }
   let text = '';
   for (let i = out.length - 1, n = 0; i >= 0 && n < turns * 2; i--, n++) {

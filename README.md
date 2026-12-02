@@ -160,6 +160,7 @@ Relay can run commands on your computer, so it is locked down to you:
   people's Tailscale sites) are refused, WebSockets included.
 - On Linux it listens on a private socket, so other user accounts on the same computer can't connect.
 - Sessions can only steer their own sub-sessions or sessions you tagged, and never one with looser permissions.
+- **Preview** opens a dev server running on this computer (e.g. `localhost:5173`) from your phone at `https://<machine>.<tailnet>.ts.net:8443/`: one fixed port the installer sets up with `tailscale serve`, tailnet only and only for your login.
 - The Android app hides approval details on the lock screen and asks you to unlock before **Allow**.
 
 Found a problem? See [SECURITY.md](SECURITY.md).

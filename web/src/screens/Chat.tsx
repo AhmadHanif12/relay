@@ -8,6 +8,7 @@ import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel,
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
+import { ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type Changes } from '@/components/changes';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
 import { effortOptions } from '@/screens/NewSession';
@@ -25,7 +26,7 @@ import * as Icon from '@/icons';
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number };
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes;
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => !(b.type === 'image' && b.file)).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -49,7 +50,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const tools = new Map<string, Tool>();
   const children = new Map<string, Child>();
   const approvals = new Map<string, Approval>();
-  for (const { type, data } of events) {
+  const changes = new Map<number, Changes>();
+  for (const { type, data, seq } of events) {
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
@@ -60,6 +62,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       if (c) Object.assign(c, { title: data.title, status: data.status }, data.summary !== undefined && { summary: data.summary });
       else { const n: Child = { k: 'child', ...data }; children.set(data.id, n); items.push(n); }
     }
+    else if (type === 'relay_changes') { const c: Changes = { k: 'changes', seq, ...data }; changes.set(seq, c); items.push(c); }
+    else if (type === 'relay_changes_done') { const c = changes.get(data.seq); if (c) c.done = data; }
     else if (type === 'relay_file') items.push({ k: 'file', path: data.path, name: data.name, size: data.size ?? 0 });
     else if (type === 'relay_approval') { const a: Approval = { k: 'approval', ...data }; approvals.set(data.id, a); items.push(a); }
     else if (type === 'relay_approval_result') { const a = approvals.get(data.id); if (a) a.result = data; }
@@ -125,6 +129,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const models = useModels(base, session?.agent);
   const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
   const [settings, setSettings] = useState(false);
+  const [tool, setTool] = useState<'changes' | 'preview' | null>(null);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
   const compacting = running && mine && [...events].reverse().find((e) => e.type === 'relay_compact')?.data.state === 'running';
@@ -277,7 +282,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending }} tasks={byToolUse} openTask={openTask} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -324,7 +329,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
-      {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} />}
+      {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} onTool={(t) => { setSettings(false); setTool(t); }} />}
+      {session && <ChangesSheet base={base} session={session} open={tool === 'changes'} onOpenChange={(o) => !o && setTool(null)} />}
+      <PreviewSheet base={base} open={tool === 'preview'} onOpenChange={(o) => !o && setTool(null)} />
     </div>
   );
 }
@@ -382,7 +389,7 @@ const BubbleBody = ({ text, images, mid }: { text: string; images?: string[]; mi
   <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}{text && <div>{withChips(text, mid)}</div>}</>
 );
 
-type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean };
+type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string };
 
 function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
@@ -394,6 +401,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
+  if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
@@ -624,7 +632,8 @@ function ModeStrip({ base, session, onModes }: { base: string; session: Session;
   );
 }
 
-function SettingsSheet({ base, open, onOpenChange, session }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session }) {
+function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: string; open: boolean; onOpenChange: (o: boolean) => void; session: Session; onTool: (t: 'changes' | 'preview') => void }) {
+  const second = useSecondOpinion(base, session.id);
   const models = useModels(base, session.agent);
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
@@ -642,13 +651,18 @@ function SettingsSheet({ base, open, onOpenChange, session }: { base: string; op
         <motion.div key={view} initial={{ opacity: 0, x: view === 'main' ? -40 : 40 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: view === 'main' ? 40 : -40 }}
           className="flex min-h-0 flex-1 flex-col gap-4">
           {view === 'main' ? (
-            <div className="no-scrollbar flex min-h-0 flex-col gap-4 overflow-y-auto px-5">
+            <div className="no-scrollbar flex min-h-0 flex-col gap-4 overflow-y-auto px-5 [&>*]:shrink-0">
               <div className="overflow-hidden rounded-2xl border border-line bg-surface">
                 <PickerRow label="Name" value={session.title.length > 22 ? `${session.title.slice(0, 21)}…` : session.title} onClick={() => setView('rename')} />
                 <PickerRow label="Model" value={modelLabel(models, session.model)} onClick={() => setView('model')} />
                 <PickerRow label="Effort" value={effortLabel(session.effort)} onClick={() => setView('effort')} />
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
                 {session.agent !== 'codex' && <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />}
+              </div>
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                <PickerRow label="Changes" value="" hint="Review, diff and commit uncommitted work" onClick={() => onTool('changes')} />
+                <PickerRow label="Second opinion" value="" hint="Another agent reviews the latest turn" onClick={() => { second.mutate(undefined); onOpenChange(false); }} />
+                <PickerRow label="Preview" value="" hint="Open dev servers running on this computer" onClick={() => onTool('preview')} />
               </div>
               <ContextCard base={base} id={session.id} open={open} />
               <div className="overflow-hidden rounded-2xl border border-line bg-surface">

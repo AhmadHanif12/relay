@@ -5,7 +5,7 @@
 #   powershell -ExecutionPolicy Bypass -File deploy\install.ps1      (from a checkout)
 #
 # Options (env vars): RELAY_DIR (default %USERPROFILE%\relay), RELAY_REPO, RELAY_REF (tag/branch; default newest release), PORT, CLAUDE_BIN,
-#                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mapping).
+#                     RELAY_UNINSTALL=1 (remove the task and the tailscale serve mappings).
 # Run it as your normal user. Only registering the start-at-boot task asks for administrator rights (one prompt).
 
 # Everything runs inside a script block so `irm | iex` doesn't leak variables or preferences into the
@@ -21,6 +21,7 @@ function Has($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
 $TsExe = 'C:\Program Files\Tailscale\tailscale.exe'
 $Data = Join-Path $HOME '.local\share\relay'
 $PortFile = Join-Path $Data 'port'
+$PreviewPortFile = Join-Path $Data 'preview-port'
 $Claude = if ($env:CLAUDE_BIN) { $env:CLAUDE_BIN } else { Join-Path $HOME '.local\bin\claude.exe' }
 $Repo = if ($env:RELAY_REPO) { $env:RELAY_REPO } else { 'https://github.com/AhmadHanif12/relay.git' }
 if ($env:RELAY_DIR) { $Dir = $env:RELAY_DIR }
@@ -57,6 +58,19 @@ function Stop-Relay {
   Start-Sleep -Seconds 1
 }
 
+# The tailnet HTTPS port `tailscale serve` maps to $target; with -Free, else the first free one of 8443..8450.
+function Serve-Port($target, [switch]$Free) {
+  $st = $null
+  try { $st = Quiet { & $TsExe serve status --json } | Out-String | ConvertFrom-Json } catch { }
+  if ($st -and $st.Web) {
+    foreach ($w in $st.Web.PSObject.Properties) {
+      foreach ($h in $w.Value.Handlers.PSObject.Properties) { if ($h.Value.Proxy -eq $target) { return [int](($w.Name -split ':')[-1]) } }
+    }
+  }
+  if ($Free) { foreach ($n in 8443..8450) { if (-not ($st -and $st.TCP -and $st.TCP.PSObject.Properties[[string]$n])) { return $n } } }
+  $null
+}
+
 function Port-Free($p) {
   # Check both loopback and any-address: on Windows a 127.0.0.1 bind can succeed next to a 0.0.0.0 listener.
   foreach ($ip in @([Net.IPAddress]::Loopback, [Net.IPAddress]::Any)) {
@@ -73,7 +87,13 @@ try {
     Say 'Uninstalling Relay'
     Stop-Relay
     if (Get-ScheduledTask -TaskName Relay -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName Relay -Confirm:$false }
-    if (Test-Path $TsExe) { Quiet { & $TsExe serve --https=443 off } | Out-Null }
+    if (Test-Path $TsExe) {
+      Quiet { & $TsExe serve --https=443 off } | Out-Null
+      if (Test-Path $PreviewPortFile) {
+        $hp = Serve-Port "http://127.0.0.1:$((Get-Content $PreviewPortFile -Raw).Trim())"
+        if ($hp) { Quiet { & $TsExe serve --https=$hp off } | Out-Null }
+      }
+    }
     Note 'Removed the "Relay" scheduled task and the tailscale serve mapping.'
     Note "Left in place (delete by hand if you want): $Dir and $Data"
     return
@@ -207,6 +227,13 @@ try {
   }
   Set-Content -Encoding ASCII $PortFile $Port
   Note "Relay will listen on 127.0.0.1:$Port"
+  # Previews of dev servers get a listener of their own on the next free port.
+  if (Test-Path $PreviewPortFile) { $PreviewPort = [int](Get-Content $PreviewPortFile -Raw).Trim() }
+  else {
+    $PreviewPort = $Port + 1
+    while (-not (Port-Free $PreviewPort)) { $PreviewPort++ }
+  }
+  Set-Content -Encoding ASCII $PreviewPortFile $PreviewPort
 
   # ---------------------------------------------------------------------------------------------
   Say 'Step 6/7: Registering the "Relay" background task'
@@ -218,6 +245,7 @@ try {
 cd /d "$Dir"
 set NODE_ENV=production
 set PORT=$Port
+set RELAY_PREVIEW_PORT=$PreviewPort
 set CLAUDE_BIN=$Claude
 set CLAUDE_CODE_GIT_BASH_PATH=$Bash
 set PATH=$(Split-Path $Claude);$(Split-Path $Node);$(Split-Path $GitExe);C:\Program Files\Tailscale;%PATH%
@@ -263,6 +291,16 @@ goto loop
     Write-Host '    Tailscale needs Serve (and HTTPS certificates) enabled for your tailnet.' -ForegroundColor Yellow
     Write-Host '    Open the link printed above, click Enable, then come back here.' -ForegroundColor Yellow
     Read-Host '    Press Enter to try again'
+  }
+
+  # Previews: one fixed tailnet HTTPS port (8443, or the next free up to 8450) for Relay's preview listener. Optional.
+  $PreviewTarget = "http://127.0.0.1:$PreviewPort"
+  $hp = Serve-Port $PreviewTarget -Free
+  if (-not $hp) { Write-Host '    Previews stay off: no free Tailscale Serve port in 8443-8450.' -ForegroundColor Yellow }
+  else {
+    Quiet { & $TsExe serve --bg --https=$hp $PreviewTarget } | Out-Null
+    if ($LASTEXITCODE) { Write-Host "    Previews stay off. To turn them on later: tailscale serve --bg --https=$hp $PreviewTarget" -ForegroundColor Yellow }
+    else { Note "Previews of your dev servers are on port $hp (only you, only on your tailnet)." }
   }
 
   $up = $false

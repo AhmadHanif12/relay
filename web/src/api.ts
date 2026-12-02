@@ -31,6 +31,11 @@ export type TaskOutput = { size: number; truncated: boolean } & (
 export type InImage = { media_type: string; data: string }; // base64, no data: prefix
 /** roots: home + each drive, only from Windows machines. */
 export type Dir = { path: string; parent: string | null; dirs: string[]; roots?: string[]; files?: { name: string; size: number }[] };
+export type GitFile = { path: string; status: 'A' | 'M' | 'D' | 'R'; add: number | null; del: number | null; old?: string }; // add/del null = binary
+export type Git = { root: string | null; branch: string | null; head: string | null; worktrees: { path: string; branch: string | null; current: boolean }[]; files: GitFile[]; truncated?: boolean };
+export type Port = { port: number; name: string };
+/** Thrown by every call: `conflicts` on a 409 revert, `fix` on a refused preview. */
+export type ApiError = Error & { status?: number; conflicts?: string[]; fix?: string };
 /** Download link for one file on a machine. */
 export const fileUrl = (base: string, path: string) => `${base}/api/file?path=${encodeURIComponent(path)}`;
 
@@ -40,9 +45,10 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
     method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error ?? r.statusText), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(j.error ?? r.statusText), { status: r.status, conflicts: j.conflicts, fix: j.fix });
   return j as T;
 }
+const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&');
 
 /** API client for one machine; base is its origin ("" or location.origin = same origin). */
 export const relay = (base: string) => {
@@ -74,6 +80,22 @@ export const relay = (base: string) => {
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
+    /** Uncommitted changes of the repo holding dir, plus its worktrees. */
+    git: (dir: string) => r<Git>(`/api/git?${q({ dir })}`),
+    /** Unified diff of one file (text/plain): between two turn trees, or working tree vs HEAD. */
+    diff: async (dir: string, path: string, from?: string, to?: string) => {
+      const res = await fetch(`${base}/api/git/diff?${q({ dir, path, from, to })}`);
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
+      return res.text();
+    },
+    revert: (id: string, seq: number) => r<{ reverted: string[] }>(`/api/sessions/${id}/changes/${seq}/revert`, {}),
+    commitTurn: (id: string, seq: number, message: string) => r<{ commit: string }>(`/api/sessions/${id}/changes/${seq}/commit`, { message }),
+    commitAll: (dir: string, message: string) => r<{ commit: string }>('/api/git/commit', { dir, message }),
+    secondOpinion: (id: string, seq?: number) => r<{ id: string; agent: Agent }>(`/api/sessions/${id}/second-opinion`, seq ? { seq } : {}),
+    /** Listening dev servers; `fix` = the one-time setup command, when it's missing. */
+    previews: () => r<{ ports: Port[]; url?: string; error?: string; fix?: string }>('/api/previews'),
+    /** Preview URL for a port (https://<host>:<previewPort>/__relay/<port>); 409 + fix until set up. */
+    sharePreview: (port: number) => r<{ url: string }>('/api/previews', { port }),
   };
 };
 export type Api = ReturnType<typeof relay>;

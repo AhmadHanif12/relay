@@ -1,7 +1,8 @@
 import { Fragment, type ReactNode } from 'react';
+import { openLocalLink } from '@/components/changes';
 
 // ponytail: block-level subset (headings, GFM tables, paragraphs) + **bold** / `code` inline.
-// Lists/links/fences render as plain text; swap in a real parser if replies need them.
+// Lists/links/fences render as plain text (except localhost links); swap in a real parser if replies need them.
 
 export type Table = { head: string[]; rows: string[][]; align: ('left' | 'right' | 'center' | undefined)[] };
 
@@ -37,11 +38,25 @@ export function parse(md: string): Block[] {
   return out;
 }
 
+// Dev-server links (http://localhost:5173/x): opened through a tailnet preview, since the phone can't reach this computer's localhost.
+const LOCAL = String.raw`https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}(?:[/?#](?:[^\s<>()\[\]\x60'"]*[^\s<>()\[\]\x60'".,;:!?])?)?`;
+const TOKENS = new RegExp(String.raw`(\*\*[^*]+\*\*|\x60[^\x60]+\x60|\[[^\]]+\]\(${LOCAL}\)|${LOCAL})`);
+const isLocal = new RegExp(`^${LOCAL}$`);
+const LocalLink = ({ href, children }: { href: string; children: ReactNode }) => (
+  <a href={href} onClick={(e) => { e.preventDefault(); openLocalLink(href); }} className="text-rust-ink underline decoration-rust-ink/40 underline-offset-2">{children}</a>
+);
+
 export const inline = (s: string): ReactNode =>
-  s.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((p, i) =>
-    p.startsWith('**') && p.endsWith('**') && p.length > 4 ? <strong key={i} className="font-semibold">{p.slice(2, -2)}</strong>
-      : p.startsWith('`') && p.endsWith('`') && p.length > 2 ? <code key={i} className="rounded bg-paper px-1 font-mono text-[0.85em]">{p.slice(1, -1)}</code>
-        : <Fragment key={i}>{p}</Fragment>);
+  s.split(TOKENS).map((p, i) => {
+    const link = p.match(/^\[([^\]]+)\]\((.*)\)$/);
+    return p.startsWith('**') && p.endsWith('**') && p.length > 4 ? <strong key={i} className="font-semibold">{p.slice(2, -2)}</strong>
+      : p.startsWith('`') && p.endsWith('`') && p.length > 2 ? (isLocal.test(p.slice(1, -1))
+        ? <LocalLink key={i} href={p.slice(1, -1)}><code className="rounded bg-paper px-1 font-mono text-[0.85em]">{p.slice(1, -1)}</code></LocalLink>
+        : <code key={i} className="rounded bg-paper px-1 font-mono text-[0.85em]">{p.slice(1, -1)}</code>)
+        : link && isLocal.test(link[2]) ? <LocalLink key={i} href={link[2]}>{link[1]}</LocalLink>
+          : isLocal.test(p) ? <LocalLink key={i} href={p}>{p}</LocalLink>
+            : <Fragment key={i}>{p}</Fragment>;
+  });
 
 export function TableView({ t }: { t: Table }) {
   return (

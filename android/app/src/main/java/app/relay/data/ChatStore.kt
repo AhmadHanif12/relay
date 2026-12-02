@@ -406,6 +406,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     val tools = HashMap<String, Int>() // tool_use id -> index in items
     val children = HashMap<String, Int>() // child session id -> index of its card
     val approvals = HashMap<String, Int>() // approval id -> index of its card
+    val changes = HashMap<Long, Int>() // relay_changes seq -> index of its card
     var planFile: String? = null // last Write to ~/.claude/plans/*, for an ExitPlanMode that arrives without `plan`
     for (e in events) {
         val d = e.data.obj
@@ -439,6 +440,16 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                 val i = d.str("id")?.let { approvals[it] } ?: continue
                 val answers = d?.get("answers").obj?.mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull.orEmpty() }
                 items[i] = (items[i] as ChatItem.Approval).copy(result = ApprovalResult(d.str("decision") ?: "allow", d.str("message"), answers))
+            }
+            "relay_changes" -> {
+                val c = runCatching { RelayApi.json.decodeFromJsonElement(TurnChanges.serializer(), d!!) }.getOrNull() ?: continue
+                if (c.files.isEmpty()) continue
+                changes[e.seq ?: continue] = items.size
+                items += ChatItem.Changes(e.seq, c)
+            }
+            "relay_changes_done" -> {
+                val i = (d?.get("seq") as? JsonPrimitive)?.longOrNull?.let { changes[it] } ?: continue
+                items[i] = (items[i] as ChatItem.Changes).copy(done = ChangesDone(d.str("action") ?: continue, d.str("commit")))
             }
             "relay_partial_text" -> items += ChatItem.Text(d.str("text").orEmpty())
             "assistant" -> {
