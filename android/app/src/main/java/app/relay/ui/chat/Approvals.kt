@@ -98,7 +98,7 @@ fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, mod
 private fun DecidedLine(a: ChatItem.Approval, expired: Boolean) {
     val d = a.result?.decision
     val (bg, fg, icon) = when {
-        expired || d == "cancelled" -> Triple(Relay.Paper, Relay.Muted, null)
+        expired || d == "cancelled" || d == "elsewhere" -> Triple(Relay.Paper, Relay.Muted, null)
         d == "deny" -> Triple(Relay.BadTint, Relay.Bad, G.X)
         else -> Triple(Relay.OkTint, Relay.Ok, G.CHECK)
     }

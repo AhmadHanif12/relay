@@ -1,7 +1,6 @@
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
-import { stat } from 'node:fs/promises';
 import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
@@ -19,7 +18,7 @@ import { watchForUpdate, updatePending } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
-import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
+import { outsideSessions, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -200,17 +199,8 @@ app.post('/api/bridge/ask/:id/cancel', async (req) => { bridge.cancelPhone((req.
 // Claude Code sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
 app.get('/api/outside-sessions', async (req) => outsideSessions(String((req.query as { q?: unknown }).q ?? '').slice(0, 200), sessions.sdkIds()));
 app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
-  const { id } = req.params as { id: string };
-  const have = sessions.bySdk(id);
-  if (have) return have; // already brought in: open that one
-  const o = await outsideSession(id);
-  if (!o || !insideRoot(o.cwd)) return reply.code(404).send({ error: 'session not found' });
-  const rid = randomUUID();
-  sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: 'acceptEdits', effort: null, compact_window: null, title: o.title });
-  sessions.update(rid, { sdk_session_id: o.id });
-  for (const e of await outsideEvents(o)) events.append(rid, e.type, e.data);
-  sessions.setSynced(rid, (await stat(o.file)).size); // later additions on the computer are picked up from here
-  return sessions.get(rid);
+  // Already brought in: that one. Shared with the bridge's imports so the two never make a copy each.
+  return (await bridge.bringIn((req.params as { id: string }).id, 'acceptEdits')) ?? reply.code(404).send({ error: 'session not found' });
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));

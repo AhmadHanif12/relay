@@ -10,8 +10,8 @@ import type { RelayAsk } from '../types'
 // - Polls Relay on this computer (its socket or loopback port, from ~/.local/share/relay/bridge.json) for prompts and
 //   Stop presses from the phone.
 // - Tells Relay when turns start and end, so the phone shows "working" and notifies when a turn it started is done.
-// - Puts permission prompts to the phone for turns the phone started, or for every turn after `/relay away`; the band
-//   above the prompt offers "Answer here" to take one back.
+// - Puts permission prompts on the phone too (whichever side answers first wins). While the phone started the turn,
+//   or after `/relay away`, the band above the prompt says so and offers "Answer here" to take one back.
 // Off in Relay's own sessions (RELAY_SESSION) and in `claude -p` runs (nothing drawn, nobody to hand over to).
 
 const away = atom({ plugin: 'relay-bridge', key: 'away' } as const, false)
@@ -126,7 +126,7 @@ export const register: Register = on => {
     my.started = true
     await $.command.register({
       name: 'relay',
-      description: 'Relay on your phone: away (approvals and replies go to the phone), back, or status',
+      description: 'Relay on your phone: away (finished turns notify the phone), back, or status',
       argumentHint: 'away | back | status',
     })
     void poll($)
@@ -141,8 +141,8 @@ export const register: Register = on => {
     const state = !isOn
       ? 'Relay is not reachable on this computer. Is it installed and running?'
       : isAway
-        ? 'Away: approvals and finished turns go to your phone. /relay back to answer here again.'
-        : 'Connected. Prompts sent from your phone run here; their approvals go to the phone. /relay away sends all approvals there.'
+        ? 'Away: finished turns notify your phone. /relay back when you are here again.'
+        : 'Connected. Prompts sent from your phone run here, and approvals show on the phone too. /relay away also notifies the phone when turns finish.'
     return { text: state }
   })
 
@@ -210,9 +210,11 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Asked only where a person would be: the phone instead, while it's in charge. Its answer settles the prompt here.
+  // Every permission prompt goes to the phone too, beside the dialog here: whichever answers first settles it, and the
+  // other goes away. The band says so only while the phone is in charge (it started the turn, or "away").
   on('classic.PermissionRequest', async ($, e, next) => {
-    if (!(my.fromPhone || (await read($, away))) || !(await read($, connected))) return next(e)
+    if (!(await read($, connected))) return next(e)
+    const band = my.fromPhone || (await read($, away))
     const asked = await call<{ id: string }>($, '/api/bridge/ask', {
       session: await $.session.id(),
       tool: e.tool_name,
@@ -221,7 +223,7 @@ export const register: Register = on => {
     })
     if (!asked) return next(e)
     my.asks.set(asked.id, e.tool_name)
-    await update($, asking, () => ({ id: asked.id, tool: e.tool_name }))
+    if (band) await update($, asking, () => ({ id: asked.id, tool: e.tool_name }))
     const gone = () => void call($, `/api/bridge/ask/${asked.id}/cancel`, {})
     next.signal.addEventListener('abort', gone, { once: true })
     let answer: Answer | undefined
@@ -270,7 +272,7 @@ export const register: Register = on => {
       )
     return (
       <Box>
-        <Text dimColor>Away: approvals and finished turns go to your phone </Text>
+        <Text dimColor>Away: finished turns notify your phone </Text>
         <Button key="back" label="I'm back" onPress={() => void setAway($, false)} />
       </Box>
     )

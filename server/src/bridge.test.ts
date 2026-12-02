@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-bridge-'));
+const projects = mkdtempSync(join(tmpdir(), 'relay-bridge-projects-'));
+process.env.RELAY_CLAUDE_PROJECTS = projects;
 const { sessions, events } = await import('./db.ts');
 const bridge = await import('./bridge.ts');
 const { answerApproval, waitingOn } = await import('./runner.ts');
@@ -68,4 +70,18 @@ test('"away" turned on at the computer reaches Relay at once', async () => {
   await bridge.poll({ session: SDK, away: true }, never);
   assert.ok(Date.now() - t < 1000);
   assert.equal(bridge.bridgeInfo(SDK)?.away, true);
+});
+
+test('a new computer session reported by several calls at once comes in once', async () => {
+  const sdk = '99999999-2222-3333-4444-555555555555';
+  mkdirSync(join(projects, 'p'), { recursive: true });
+  writeFileSync(join(projects, 'p', `${sdk}.jsonl`), JSON.stringify({ type: 'user', entrypoint: 'cli', cwd: homedir(), sessionId: sdk, message: { role: 'user', content: 'Hello' } }) + '\n');
+  // The mod's first poll, its turn start and its ask all name the session before Relay has it.
+  await Promise.all([
+    bridge.poll({ session: sdk }, never),
+    bridge.turn({ session: sdk, phase: 'start', fromPhone: false }),
+    bridge.bringIn(sdk),
+  ]);
+  const mine = sessions.list().filter((s: any) => s.sdk_session_id === sdk);
+  assert.equal(mine.length, 1);
 });

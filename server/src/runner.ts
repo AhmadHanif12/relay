@@ -115,7 +115,9 @@ function start(sessionId: string): Runner {
       promptSuggestions: true, // one predicted next prompt after each turn; rides the turn's prompt cache
       // Without this the CLI throttles suggestions after 8 turns with no keystrokes, which is every Relay turn.
       // RELAY_SESSION: the Relay bridge mod (mod/relay-bridge) stays off in Relay's own sessions.
-      env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1' },
+      // CLAUDE_CODE_SESSION_NAME: what `claude agents` (the agents view) calls it, else a name made from the folder.
+      // ponytail: set when the CLI starts; a rename in the app shows there after the next start.
+      env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1', CLAUDE_CODE_SESSION_NAME: s.title },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
@@ -586,7 +588,8 @@ export function ask(sessionId: string, tool: string, input: Record<string, unkno
   emit(sessionId, 'relay_approval', { id, tool, input, canAlways });
   return id;
 }
-export const cancelAsk = (id: string) => settle(id, 'cancelled', { behavior: 'deny', message: 'Cancelled' });
+/** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */
+export const cancelAsk = (id: string, decision: 'cancelled' | 'elsewhere' = 'cancelled') => settle(id, decision, { behavior: 'deny', message: 'Cancelled' });
 
 function settle(id: string, decision: string, r: PermissionResult, extra: Record<string, unknown> = {}) {
   const p = pending.get(id);

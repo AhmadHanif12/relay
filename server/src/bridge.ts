@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { dir, events, sessions } from './db.js';
+import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideEvents, modelAlias } from './terminal.js';
 import { ask, cancelAsk, emit, expectEcho, isLive, partial, release, setStatus, syncOutside, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
@@ -39,14 +39,24 @@ export const bridgeInfo = (sdkId: string | null | undefined) => {
   return b && { surface: b.surface, running: b.running, away: b.away };
 };
 
-/** The Relay session for a Claude session: brought in from its transcript the first time (it needs one line at least). */
-async function relaySession(sdkId: string) {
+/**
+ * The Relay session for a Claude session: brought in from its transcript the first time (it needs one line at least).
+ * The mod's poll, turn and ask calls (and the app's Resume) often name a new session at the same moment; they share
+ * one import, else each would make its own copy.
+ */
+const importing = new Map<string, Promise<Session | null>>();
+function relaySession(sdkId: string, mode = 'default'): Promise<Session | null> {
   const have = sessions.bySdk(sdkId);
-  if (have) return have;
+  if (have) return Promise.resolve(have);
+  let p = importing.get(sdkId);
+  if (!p) importing.set(sdkId, (p = load(sdkId, mode).finally(() => importing.delete(sdkId))));
+  return p;
+}
+async function load(sdkId: string, mode: string) {
   const o = await outsideSession(sdkId);
   if (!o || !insideRoot(o.cwd)) return null;
   const rid = randomUUID();
-  sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: 'default', effort: null, compact_window: null, title: o.title });
+  sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: mode, effort: null, compact_window: null, title: o.title });
   sessions.update(rid, { sdk_session_id: o.id });
   for (const e of await outsideEvents(o)) events.append(rid, e.type, e.data);
   sessions.setSynced(rid, (await stat(o.file)).size); // later additions are picked up from here
@@ -187,6 +197,6 @@ export async function waitAnswer(id: string, gone: AbortSignal): Promise<{ answe
 export function cancelPhone(id: string) {
   const a = asked.get(id);
   asked.delete(id);
-  cancelAsk(id);
+  cancelAsk(id, 'elsewhere');
   if (a) { a.done = true; a.wake?.(); }
 }

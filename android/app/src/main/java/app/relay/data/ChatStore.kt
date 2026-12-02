@@ -385,6 +385,7 @@ internal fun approvalLine(a: ChatItem.Approval): String {
     val msg = r.message?.takeIf { it.isNotBlank() }
     return when (r.decision) {
         "cancelled" -> "Cancelled · $what"
+        "elsewhere" -> "Answered on the computer · $what"
         "deny" -> when (a.tool) {
             "AskUserQuestion" -> "Skipped"
             "ExitPlanMode" -> "Kept planning" + (msg?.let { ": $it" } ?: "")

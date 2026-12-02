@@ -10,7 +10,7 @@ import { buzz, soft, spring } from '@/motion';
 export type Approval = {
   k: 'approval'; id: string; tool: string; input: any; toolUseId?: string; blockedPath?: string; reason?: string; canAlways: boolean;
   mcpServer?: { name: string; source?: string };
-  result?: { decision: 'allow' | 'always' | 'deny' | 'cancelled'; message?: string; answers?: Record<string, string> };
+  result?: { decision: 'allow' | 'always' | 'deny' | 'cancelled' | 'elsewhere'; message?: string; answers?: Record<string, string> };
 };
 
 const TOOL_LABEL: Record<string, string> = {
@@ -56,6 +56,7 @@ function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
   const what = `${toolLabel(a.tool)} ${summary(a.input)}`;
   if (!r) return [`Expired · ${what}`, 'muted'];
   if (r.decision === 'cancelled') return [`Cancelled · ${what}`, 'muted'];
+  if (r.decision === 'elsewhere') return [`Answered on the computer · ${what}`, 'muted'];
   if (a.tool === 'AskUserQuestion')
     return r.decision === 'deny' ? ['Skipped question', 'muted'] : [`Answered: ${Object.values(r.answers ?? {}).join(', ') || '—'}`, 'ok'];
   if (a.tool === 'ExitPlanMode') return r.decision === 'deny' ? [`Kept planning${r.message ? `: ${r.message}` : ''}`, 'muted'] : ['Plan approved', 'ok'];
