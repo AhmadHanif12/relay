@@ -25,5 +25,6 @@ Things to keep in mind:
 
 - **Bypass permissions** lets Claude run anything without asking. Use it only in folders you trust.
 - Anyone logged in to your Tailscale account can use Relay. Protect that account (2FA on the login provider).
+- **Previews** of your dev servers are published at one fixed tailnet port (8443, or the next free up to 8450) to a second Relay listener (a `0600` socket on Linux). It checks your `Tailscale-User-Login` on every request and only forwards to local ports from 1024 up, never Relay's own; it has no other routes. All dev servers share that one origin, so treat a preview like any page you open from your own machine.
 - The installers run with administrator rights only for the parts that need them (installing Tailscale,
   registering the start-at-boot task, publishing the socket). They install the newest tagged release.

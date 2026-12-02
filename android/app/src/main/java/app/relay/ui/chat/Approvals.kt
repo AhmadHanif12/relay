@@ -314,7 +314,7 @@ private fun PlanBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boo
 /** 42dp card button: primary rust, danger red, else paper. Press-scale like [pressable], plus optional long-press. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Btn(text: String, primary: Boolean = false, danger: Boolean = false, enabled: Boolean = true, modifier: Modifier = Modifier,
+internal fun Btn(text: String, primary: Boolean = false, danger: Boolean = false, enabled: Boolean = true, modifier: Modifier = Modifier,
                 onLong: (() -> Unit)? = null, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
@@ -332,7 +332,7 @@ private fun Btn(text: String, primary: Boolean = false, danger: Boolean = false,
 }
 
 @Composable
-private fun Field(value: String, hint: String, autofocus: Boolean = false, onChange: (String) -> Unit) {
+internal fun Field(value: String, hint: String, autofocus: Boolean = false, onChange: (String) -> Unit) {
     val focus = remember { FocusRequester() }
     if (autofocus) LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val shape = RoundedCornerShape(12.dp)

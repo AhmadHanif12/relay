@@ -164,6 +164,8 @@ sealed interface ChatItem {
         val id: String, val tool: String, val input: JsonObject, val reason: String?, val blockedPath: String?,
         val canAlways: Boolean, val mcpServer: String?, val result: ApprovalResult?,
     ) : ChatItem
+    /** Files one turn changed (relay_changes at [seq]); [done] from relay_changes_done. */
+    data class Changes(val seq: Long, val c: TurnChanges, val done: ChangesDone? = null) : ChatItem
 }
 /** What find-in-chat matches against: the words a person reads in the row, or null for rows with none. */
 fun ChatItem.findText(): String? = when (this) {
@@ -176,6 +178,58 @@ fun ChatItem.findText(): String? = when (this) {
     is ChatItem.Tool -> summary
     else -> null
 }
+
+// ---- Changes review, second opinion, previews (see the contract in server/src) ----
+
+/** status A|M|D|R; add/del null = binary; [old] = previous path of a rename. */
+@Serializable
+data class ChangedFile(val path: String, val status: String, val add: Int? = null, val del: Int? = null, val old: String? = null)
+/** relay_changes data: [from]/[to] are tree SHAs of the repo at [root]. */
+@Serializable
+data class TurnChanges(val root: String, val from: String, val to: String, val files: List<ChangedFile> = emptyList(), val truncated: Boolean = false)
+@Serializable
+data class ChangesDone(val action: String, val commit: String? = null) // reverted | committed
+@Serializable
+data class Worktree(val path: String, val branch: String? = null, val current: Boolean = false)
+/** GET /api/git: uncommitted changes of the repo holding dir; root null = not a repo. */
+@Serializable
+data class GitStatus(val root: String? = null, val branch: String? = null, val head: String? = null,
+    val worktrees: List<Worktree> = emptyList(), val files: List<ChangedFile> = emptyList(), val truncated: Boolean = false)
+@Serializable internal data class Reverted(val reverted: List<String> = emptyList())
+@Serializable internal data class Committed(val commit: String)
+@Serializable internal data class PreviewUrl(val url: String)
+/** A started sub-session (second opinion). */
+@Serializable
+data class Started(val id: String, val agent: String = "claude")
+@Serializable
+data class PreviewPort(val port: Int, val name: String = "")
+/** GET /api/previews; [fix] = the one-time setup command when previews aren't set up yet. */
+@Serializable
+data class Previews(val ports: List<PreviewPort> = emptyList(), val url: String? = null, val error: String? = null, val fix: String? = null)
+
+/** "3 files changed · +12 −4" (binary files count as changed, not in the line totals). */
+fun changesLine(files: List<ChangedFile>, truncated: Boolean = false): String {
+    val n = if (files.size == 1) "1 file changed" else "${files.size}${if (truncated) "+" else ""} files changed"
+    return "$n · +${files.sumOf { it.add ?: 0 }} \u2212${files.sumOf { it.del ?: 0 }}"
+}
+
+/** Unified diff line kind: 1 added, -1 removed, 2 hunk/header, 0 context. */
+fun diffKind(line: String) = when {
+    line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("@@") -> 2
+    line.startsWith("+") -> 1
+    line.startsWith("-") -> -1
+    else -> 0
+}
+
+private val LOCAL_LINK = Regex("^https?://(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\]):(\\d{1,5})([/?][^#]*)?(#.*)?$", RegexOption.IGNORE_CASE)
+/** A link to a dev server on the computer: (port, its path+query+fragment as written, "" if none), or null. */
+fun localLink(url: String): Pair<Int, String>? {
+    val m = LOCAL_LINK.find(url.trim()) ?: return null
+    val port = m.groupValues[2].toInt().takeIf { it in 1..65535 } ?: return null
+    return port to m.groupValues[3] + m.groupValues[4]
+}
+/** The preview [base] url ("https://host:p/__relay/<port>") plus the original link's path/query/fragment, no double slash. */
+fun previewUrl(base: String, rest: String) = base.trimEnd('/') + rest
 
 data class ApprovalResult(val decision: String, val message: String?, val answers: Map<String, String>?) // allow | always | deny | cancelled
 /** [images] = upload paths of images the tool returned (screenshots, image reads). */

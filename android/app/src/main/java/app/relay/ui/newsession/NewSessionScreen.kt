@@ -416,7 +416,7 @@ private fun StartButton(machineName: String, enabled: Boolean, busy: Boolean, on
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+internal fun FolderSheet(api: RelayApi, start: String?, home: String?, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()

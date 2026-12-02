@@ -1,0 +1,159 @@
+// The per-turn hook in runner.ts and the HTTP routes in index.ts, end to end on a real repo (no agent runs).
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'relay-home-')));
+Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false', GIT_CONFIG_NOSYSTEM: '1' });
+delete process.env.RELAY_SOCKET;
+delete process.env.XDG_CONFIG_HOME;
+writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
+const { app } = await import('./index.ts');
+const { sendPrompt, turnEnded, setStatus, transcriptOf } = await import('./runner.ts');
+const { sessions, events } = await import('./db.ts');
+after(() => app.close());
+
+const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+const OWNER = { 'tailscale-user-login': 'me@example.com' };
+const api = (method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object, headers: Record<string, string> = OWNER) =>
+  app.inject({ method, url, payload, headers });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function next(id: string, type: string, afterSeq: number) {
+  for (let i = 0; i < 100; i++) {
+    const e = events.after(id, afterSeq).find((x) => x.type === type);
+    if (e) return e;
+    await sleep(50);
+  }
+  throw new Error(`no ${type}`);
+}
+
+const repo = join(HOME, 'proj');
+mkdirSync(repo);
+sh(repo, 'init', '-q');
+writeFileSync(join(repo, 'a.txt'), 'a\n');
+writeFileSync(join(repo, 'b.txt'), 'b\n');
+sh(repo, 'add', '-A');
+sh(repo, 'commit', '-qm', 'init');
+
+test('a turn that changes files gets a relay_changes card; a queued turn starts from where the last one ended', async () => {
+  const id = randomUUID();
+  sessions.create({ id, cwd: repo, title: 'Fix it', agent: 'codex', model: 'gpt-5', permission_mode: 'acceptEdits', effort: null, compact_window: null });
+  sendPrompt(id, 'go');                 // idle -> running: snapshot taken
+  await sleep(500);
+  writeFileSync(join(repo, 'a.txt'), 'a\nmore\n');
+  writeFileSync(join(repo, 'new.txt'), 'n\n');
+  turnEnded(id, 'done', false);
+  const first = await next(id, 'relay_changes', 0);
+  const d1 = first.data as any;
+  assert.equal(d1.root, repo);
+  assert.deepEqual(d1.files, [{ path: 'a.txt', status: 'M', add: 1, del: 0 }, { path: 'new.txt', status: 'A', add: 1, del: 0 }]);
+
+  setStatus(id, 'running');             // queued turn: no sendPrompt
+  writeFileSync(join(repo, 'b.txt'), 'b changed\n');
+  turnEnded(id, 'done', false);
+  const second = await next(id, 'relay_changes', first.seq);
+  const d2 = second.data as any;
+  assert.equal(d2.from, d1.to);
+  assert.deepEqual(d2.files.map((f: any) => f.path), ['b.txt']);
+
+  setStatus(id, 'running');             // a turn that changes nothing: no card
+  turnEnded(id, 'done', false);
+  await sleep(500);
+  assert.equal(events.after(id, second.seq).filter((e) => e.type === 'relay_changes').length, 0);
+
+  // Diff of one file in that turn.
+  const diff = await api('GET', `/api/git/diff?dir=${encodeURIComponent(repo)}&path=b.txt&from=${d2.from}&to=${d2.to}`);
+  assert.equal(diff.statusCode, 200);
+  assert.match(diff.headers['content-type'] as string, /^text\/plain/);
+  assert.match(diff.body, /-b\n\+b changed/);
+
+  // Revert the second turn, once.
+  const rv = await api('POST', `/api/sessions/${id}/changes/${second.seq}/revert`);
+  assert.equal(rv.statusCode, 200, rv.body);
+  assert.deepEqual(rv.json(), { reverted: ['b.txt'] });
+  assert.equal(readFileSync(join(repo, 'b.txt'), 'utf8'), 'b\n');
+  const done = await next(id, 'relay_changes_done', second.seq);
+  assert.deepEqual(done.data, { seq: second.seq, action: 'reverted', files: ['b.txt'] });
+  assert.equal((await api('POST', `/api/sessions/${id}/changes/${second.seq}/revert`)).statusCode, 409);
+  assert.ok(events.shownAfter(id, 0).some((e) => e.type === 'relay_changes_done'));    // persisted and drawn
+  assert.match(transcriptOf(id), /\[The user reverted a turn's changes in Relay: b\.txt\]/); // second opinion / read_session see it
+
+  // Commit the first turn: just its files.
+  assert.equal((await api('POST', `/api/sessions/${id}/changes/${first.seq}/commit`, {})).statusCode, 400); // no message
+  const cm = await api('POST', `/api/sessions/${id}/changes/${first.seq}/commit`, { message: 'Fix it' });
+  assert.equal(cm.statusCode, 200, cm.body);
+  const { commit } = cm.json();
+  assert.equal(sh(repo, 'rev-parse', '--short', 'HEAD').trim(), commit);
+  assert.deepEqual(sh(repo, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n'), ['a.txt', 'new.txt']);
+  const done2 = events.after(id, 0).filter((e) => e.type === 'relay_changes_done').at(-1)!;
+  assert.deepEqual(done2.data, { seq: first.seq, action: 'committed', commit, files: ['a.txt', 'new.txt'] });
+
+  assert.equal((await api('POST', `/api/sessions/${id}/changes/1/revert`)).statusCode, 404);       // not a changes event
+  assert.equal((await api('POST', `/api/sessions/${id}/changes/abc/revert`)).statusCode, 404);
+});
+
+test('revert refuses with the conflicting files when they were edited after the turn', async () => {
+  const id = randomUUID();
+  sessions.create({ id, cwd: repo, title: 't', agent: 'codex', model: 'gpt-5', permission_mode: 'acceptEdits', effort: null, compact_window: null });
+  sendPrompt(id, 'go');
+  await sleep(500);
+  writeFileSync(join(repo, 'a.txt'), 'turn\n');
+  turnEnded(id, 'done', false);
+  const ch = await next(id, 'relay_changes', 0);
+  writeFileSync(join(repo, 'a.txt'), 'me, later\n');
+  const r = await api('POST', `/api/sessions/${id}/changes/${ch.seq}/revert`);
+  assert.equal(r.statusCode, 409);
+  assert.deepEqual(r.json().conflicts, ['a.txt']);
+  assert.equal(readFileSync(join(repo, 'a.txt'), 'utf8'), 'me, later\n');
+});
+
+test('Changes view: status, one-file diff, commit all; bad input refused', async () => {
+  const st = (await api('GET', `/api/git?dir=${encodeURIComponent(repo)}`)).json();
+  assert.equal(st.root, repo);
+  assert.equal(st.branch, 'main');
+  assert.deepEqual(st.files, [{ path: 'a.txt', status: 'M', add: 1, del: 2 }]); // HEAD has "a\nmore\n"
+  assert.deepEqual(st.worktrees, [{ path: repo, branch: 'main', current: true }]);
+  assert.match((await api('GET', `/api/git/diff?dir=${encodeURIComponent(repo)}&path=a.txt`)).body, /\+me, later/);
+
+  const plain = join(HOME, 'plain');
+  mkdirSync(plain);
+  assert.equal((await api('GET', `/api/git?dir=${encodeURIComponent(plain)}`)).json().root, null);
+  assert.equal((await api('GET', '/api/git?dir=/etc')).statusCode, 400);
+  assert.equal((await api('GET', `/api/git?dir=${encodeURIComponent(join(repo, '../../..'))}`)).statusCode, 400);
+  assert.equal((await api('GET', '/api/git')).statusCode, 400);
+  for (const q of ['path=../outside', 'path=%2Fetc%2Fpasswd', 'path=a.txt&from=HEAD&to=abcdef1', 'path=a.txt&from=abcdef1', 'path=a.txt&from=--output=x&to=abcdef1'])
+    assert.equal((await api('GET', `/api/git/diff?dir=${encodeURIComponent(repo)}&${q}`)).statusCode, 400, q);
+  assert.equal((await api('GET', `/api/git/diff?dir=${encodeURIComponent(plain)}&path=x`)).statusCode, 400);
+
+  assert.equal((await api('POST', '/api/git/commit', { dir: repo, message: '  ' })).statusCode, 400);
+  assert.equal((await api('POST', '/api/git/commit', { dir: '/etc', message: 'x' })).statusCode, 400);
+  const c = await api('POST', '/api/git/commit', { dir: repo, message: 'Everything' });
+  assert.equal(c.statusCode, 200, c.body);
+  assert.equal(sh(repo, 'status', '--porcelain'), '');
+  const again = await api('POST', '/api/git/commit', { dir: repo, message: 'Everything' });
+  assert.equal(again.statusCode, 409);
+  assert.match(again.json().error, /Nothing to commit/);
+});
+
+test('owner header required; previews and second opinion validate input', async () => {
+  assert.equal((await api('GET', `/api/git?dir=${encodeURIComponent(repo)}`, undefined, {})).statusCode, 403);
+  assert.equal((await api('GET', '/api/previews', undefined, {})).statusCode, 403);
+  const pv = await api('GET', '/api/previews');
+  assert.equal(pv.statusCode, 200);
+  assert.ok(Array.isArray(pv.json().ports));
+  assert.equal(pv.json().url, undefined);                                   // no serve mapping (tailscale "fails" here)
+  assert.match(pv.json().fix, /^tailscale serve --bg --https=8443 http:\/\/127\.0\.0\.1:\d+$/);
+  for (const port of [80, 'x', '5173', 70000]) assert.equal((await api('POST', '/api/previews', { port })).statusCode, 400);
+  const setup = await api('POST', '/api/previews', { port: 5173 });
+  assert.equal(setup.statusCode, 409);
+  assert.deepEqual(setup.json(), { error: 'Previews need a one-time setup', fix: pv.json().fix });
+  // The preview listener itself: up, owner only.
+  const at = Number(/:(\d+)$/.exec(pv.json().fix)![1]);
+  assert.equal((await fetch(`http://127.0.0.1:${at}/`)).status, 403);
+  assert.equal((await fetch(`http://127.0.0.1:${at}/`, { headers: OWNER })).status, 200);
+  assert.equal((await api('POST', `/api/sessions/${randomUUID()}/second-opinion`, {})).statusCode, 404);
+});

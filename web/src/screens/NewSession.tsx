@@ -197,7 +197,7 @@ const FolderSkeleton = () => (
   </div>
 );
 
-function Browser({ base, start, onPick }: { base: string; start?: string; onPick: (p: string) => void }) {
+export function Browser({ base, start, onPick }: { base: string; start?: string; onPick: (p: string) => void }) {
   const home = useHome(base);
   const [path, setPath] = useState(start);
   const [hidden, setHidden] = useState(false);

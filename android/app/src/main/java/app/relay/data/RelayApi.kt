@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -32,9 +33,13 @@ import java.util.concurrent.TimeUnit
  * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
  * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running),
- * POST /api/sessions/:id/btw {text, history: [{q, a}]} -> {answer} (side chat, never added to the session). One instance per machine base URL ([RelayApi.at]).
+ * POST /api/sessions/:id/btw {text, history: [{q, a}]} -> {answer} (side chat, never added to the session),
+ * GET /api/git?dir=, GET /api/git/diff?dir=&path=[&from=&to=] (text), POST /api/git/commit {dir, message},
+ * POST /api/sessions/:id/changes/:seq/revert (409 {conflicts}) | commit {message}, POST /api/sessions/:id/second-opinion {seq?},
+ * GET /api/previews, POST /api/previews {port} (409 {fix} = one-time setup missing). One instance per machine base URL ([RelayApi.at]).
  */
-class RelayException(message: String, val code: Int = 0) : Exception(message)
+/** [fix]: a command that solves it (e.g. tailscale operator); [conflicts]: files edited since (409 on revert). */
+class RelayException(message: String, val code: Int = 0, val fix: String? = null, val conflicts: List<String> = emptyList()) : Exception(message)
 
 class RelayApi private constructor(val base: String) {
     companion object {
@@ -119,6 +124,26 @@ class RelayApi private constructor(val base: String) {
         catch (e: RelayException) { if (e.code == 404) null else throw e }
     /** 409 = the session's CLI isn't running. */
     suspend fun stopTask(id: String, taskId: String) { call("/api/sessions/$id/tasks/$taskId/stop", empty) }
+    // ---- Changes, second opinion, previews ----
+    private fun q(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+    suspend fun git(dir: String): GitStatus = get("/api/git?dir=" + q(dir))
+    /** Unified diff of one file: between two turn trees, or working tree vs HEAD when [from]/[to] are null. */
+    suspend fun diff(dir: String, path: String, from: String? = null, to: String? = null): String =
+        call("/api/git/diff?dir=${q(dir)}&path=${q(path)}" + if (from != null && to != null) "&from=$from&to=$to" else "", null)
+    /** Paths restored; 409 = files edited since, see [RelayException.conflicts]. */
+    suspend fun revertChanges(id: String, seq: Long): List<String> =
+        json.decodeFromString<Reverted>(call("/api/sessions/$id/changes/$seq/revert", empty)).reverted
+    suspend fun commitChanges(id: String, seq: Long, message: String): String =
+        json.decodeFromString<Committed>(call("/api/sessions/$id/changes/$seq/commit", buildJsonObject { put("message", message) })).commit
+    suspend fun commitAll(dir: String, message: String): String =
+        json.decodeFromString<Committed>(call("/api/git/commit", buildJsonObject { put("dir", dir); put("message", message) })).commit
+    suspend fun secondOpinion(id: String, seq: Long? = null): Started =
+        json.decodeFromString(call("/api/sessions/$id/second-opinion", buildJsonObject { if (seq != null) put("seq", seq) }))
+    suspend fun previews(): Previews = get("/api/previews")
+    /** Private https URL for [port]; 409 = one-time setup missing, see [RelayException.fix]. */
+    suspend fun openPreview(port: Int): String =
+        json.decodeFromString<PreviewUrl>(call("/api/previews", buildJsonObject { put("port", port) })).url
+
     /** $HOME, cached after first fetch. */
     suspend fun home(): String = homeDir ?: fs().path.also { homeDir = it }
 
@@ -132,8 +157,11 @@ class RelayApi private constructor(val base: String) {
         client.newCall(req.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
-                val err = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull()
-                throw RelayException(err ?: r.message.ifEmpty { "HTTP ${r.code}" }, r.code)
+                val o = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+                val err = o?.get("error")?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                val fix = o?.get("fix")?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                val conflicts = runCatching { o?.get("conflicts")?.jsonArray?.map { it.jsonPrimitive.content } }.getOrNull().orEmpty()
+                throw RelayException(err ?: r.message.ifEmpty { "HTTP ${r.code}" }, r.code, fix, conflicts)
             }
             text
         }

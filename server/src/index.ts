@@ -4,13 +4,16 @@ import fastifyStatic from '@fastify/static';
 import { stat } from 'node:fs/promises';
 import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
-import { connect } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside } from './runner.js';
+import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent } from './runner.js';
+import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
+import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -51,7 +54,7 @@ function ownerLogin(): string {
 }
 const OWNER = ownerLogin();
 
-const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
+export const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
 await app.register(websocket);
 
 // This machine's tailnet name ("box.tailXXXX.ts.net") and the tailnet suffix shared by the owner's machines.
@@ -326,6 +329,100 @@ app.delete('/api/sessions/:id', async (req, reply) => {
   return { ok: true, ...(await removeTree(id)) };
 });
 
+// ---------------------------------------------------------------- changes (git)
+const gitDir = (d: unknown) => (typeof d === 'string' && d ? insideRoot(d) : null);
+const commitMessage = (m: unknown) => (typeof m === 'string' && m.trim() && m.length <= 10_000 ? m.trim() : null);
+const bad = (msg: string, code = 400) => Object.assign(new Error(msg), { statusCode: code });
+
+app.get('/api/git', async (req, reply) => {
+  const dir = gitDir((req.query as { dir?: unknown }).dir);
+  return dir ? gitStatus(dir) : reply.code(400).send({ error: 'not a folder under home' });
+});
+
+app.get('/api/git/diff', async (req, reply) => {
+  const q = req.query as { dir?: unknown; path?: unknown; from?: unknown; to?: unknown };
+  const dir = gitDir(q.dir), root = dir && await repoRoot(dir);
+  if (!root) throw bad('not a git repository under home');
+  const path = safePath(root, String(q.path ?? ''));
+  if (!path) throw bad('bad path');
+  const trees = q.from !== undefined || q.to !== undefined;
+  if (trees && !(SHA.test(String(q.from)) && SHA.test(String(q.to)))) throw bad('bad sha');
+  const text = await fileDiff(root, path, trees ? String(q.from) : undefined, trees ? String(q.to) : undefined);
+  return reply.type('text/plain; charset=utf-8').send(text);
+});
+
+app.post('/api/git/commit', async (req) => {
+  const b = (req.body ?? {}) as { dir?: unknown; message?: unknown };
+  const dir = gitDir(b.dir), root = dir && await repoRoot(dir), message = commitMessage(b.message);
+  if (!root) throw bad('not a git repository under home');
+  if (!message) throw bad('need a commit message');
+  return { commit: await commitAll(root, message) };
+});
+
+const fileList = (p: string[]) => (p.length > 10 ? `${p.length} files` : p.join(', '));
+
+/** The relay_changes event at `seq`, still open (not reverted or committed). */
+function turnChange(id: string, seqParam: string) {
+  const seq = Number(seqParam);
+  const log = Number.isInteger(seq) && seq > 0 && sessions.get(id) ? events.after(id, seq - 1) : [];
+  if (log[0]?.seq !== seq || log[0].type !== 'relay_changes') throw bad('no such change', 404);
+  if (log.some((e) => e.type === 'relay_changes_done' && (e.data as { seq?: number }).seq === seq)) throw bad('already reverted or committed', 409);
+  const d = log[0].data as { root: string; from: string; to: string; files: FileChange[]; truncated?: boolean };
+  if (d.truncated) throw bad('too many files in this change to do that from here', 409);
+  const root = insideRoot(d.root);
+  if (!root) throw bad('repository is gone', 409);
+  return { ...d, root, seq };
+}
+
+app.post('/api/sessions/:id/changes/:seq/revert', async (req, reply) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  const c = turnChange(id, seq);
+  let reverted: string[];
+  try { reverted = await revert(c.root, c.from, c.to, c.files); }
+  catch (e) { const conflicts = (e as { conflicts?: string[] }).conflicts; if (conflicts) return reply.code(409).send({ error: (e as Error).message, conflicts }); throw e; }
+  emit(id, 'relay_changes_done', { seq: c.seq, action: 'reverted', files: reverted });
+  noteForAgent(id, `The user reverted your changes to ${fileList(reverted)} from a previous turn.`);
+  return { reverted };
+});
+
+app.post('/api/sessions/:id/changes/:seq/commit', async (req) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  const message = commitMessage((req.body as { message?: unknown } | undefined)?.message);
+  if (!message) throw bad('need a commit message');
+  const c = turnChange(id, seq);
+  const commit = await commitTurn(c.root, c.to, c.files, message);
+  emit(id, 'relay_changes_done', { seq: c.seq, action: 'committed', commit, files: c.files.map((f) => f.path) });
+  noteForAgent(id, `The user committed your changes to ${fileList(c.files.map((f) => f.path))} as ${commit}.`);
+  return { commit };
+});
+
+app.post('/api/sessions/:id/second-opinion', async (req) => {
+  const { id } = req.params as { id: string };
+  if (!sessions.get(id)) throw bad('not found', 404);
+  const seq = (req.body as { seq?: unknown } | undefined)?.seq;
+  if (seq !== undefined && !Number.isInteger(seq)) throw bad('bad seq');
+  return secondOpinion(id, seq as number | undefined);
+});
+
+// ---------------------------------------------------------------- previews
+// A second listener serves previews only (preview.ts), published once by the installer at a fixed tailnet HTTPS port.
+// Linux service: a private socket next to Relay's; otherwise a loopback port.
+const PREVIEW_SOCKET = process.env.RELAY_PREVIEW_SOCKET ?? (process.env.RELAY_SOCKET ? join(dirname(process.env.RELAY_SOCKET), 'relay-preview.sock') : undefined);
+let previewAt: string | number = 0; // the socket path or port it ended up on
+const ownPorts = () => [PORT, ...(typeof previewAt === 'number' ? [previewAt] : []), ...(process.platform === 'win32' ? [Number(process.env.RELAY_CODEX_PORT) || 8790] : [])];
+app.get('/api/previews', async () => {
+  const [list, at] = await Promise.all([preview.userPorts(ownPorts()), preview.previewOrigin(preview.serveTarget(previewAt))]);
+  return { ...list, ...at };
+});
+const previews = preview.previewServer(OWNER, ownPorts);
+app.addHook('onClose', async () => { previews.closeAllConnections(); previews.close(); });
+app.post('/api/previews', async (req, reply) => {
+  const port = (req.body as { port?: unknown } | undefined)?.port;
+  if (!preview.okPort(port, ownPorts())) throw bad('bad port');
+  const at = await preview.previewOrigin(preview.serveTarget(previewAt));
+  return at.url ? { url: `${at.url}/__relay/${port}` } : reply.code(409).send({ error: 'Previews need a one-time setup', fix: at.fix });
+});
+
 // Older history, a page at a time: drawable events before ?before=seq; `before` in the reply is the next cursor (0 = start reached).
 const pageSize = (v: unknown) => Math.min(500, Math.max(1, Number(v) || 150));
 app.get('/api/sessions/:id/events', async (req, reply) => {
@@ -386,6 +483,27 @@ if (SOCKET) {
   try { await app.listen({ path: SOCKET }); } finally { process.umask(mask); }
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
+
+// Previews never stop Relay from starting: a failed listener is logged and the API offers the setup fix.
+const listen = (arg: object) => new Promise<void>((ok, fail) => { previews.once('error', fail).listen(arg, () => { previews.off('error', fail); ok(); }); });
+try {
+  if (PREVIEW_SOCKET) {
+    rmSync(PREVIEW_SOCKET, { force: true }); // ours: the main socket check above already proved no other Relay runs
+    const mask = process.umask(0o177);
+    try { await listen({ path: PREVIEW_SOCKET }); } finally { process.umask(mask); }
+    chmodSync(PREVIEW_SOCKET, 0o600);
+    previewAt = PREVIEW_SOCKET;
+  } else {
+    const fixed = Number(process.env.RELAY_PREVIEW_PORT) || 0;
+    let port = fixed || (PORT ? PORT + 1 : 0);
+    for (;; port++) {
+      try { await listen({ host: '127.0.0.1', port }); break; }
+      catch (e) { if (fixed || !port || (e as NodeJS.ErrnoException).code !== 'EADDRINUSE' || port > 65534) throw e; } // default port taken: next one
+    }
+    previewAt = (previews.address() as AddressInfo).port;
+  }
+  app.log.info({ preview: previewAt }, 'previews listening');
+} catch (err) { app.log.warn({ err }, 'previews unavailable'); }
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 app.log.info({ owner: OWNER }, 'relay up');

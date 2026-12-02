@@ -113,6 +113,11 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import app.relay.data.ChatItem
+import app.relay.data.AGENTS
+import app.relay.data.localLink
+import app.relay.data.previewUrl
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import app.relay.data.BgTask
 import app.relay.data.taskFor
 import app.relay.data.taskLine
@@ -236,6 +241,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 
     var toastText by remember { mutableStateOf("") }
     var toastOn by remember { mutableStateOf(false) }
+    var toastOk by remember { mutableStateOf(false) }
     var dropped by remember { mutableStateOf(false) }
     var hadConn by remember { mutableStateOf(false) }
     LaunchedEffect(state.connected) {
@@ -249,9 +255,32 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
     }
 
-    fun flash(msg: String) {
-        scope.launch { toastText = msg; toastOn = true; delay(2500); if (toastText == msg) toastOn = false }
+    fun flash(msg: String, ok: Boolean = false) {
+        scope.launch { toastText = msg; toastOk = ok; toastOn = true; delay(2500); if (toastText == msg) toastOn = false }
     }
+
+    var changesOpen by remember { mutableStateOf(false) }
+    var previewOpen by remember { mutableStateOf(false) }
+    var diff by remember { mutableStateOf<DiffTarget?>(null) }
+    var fixErr by remember { mutableStateOf<String?>(null) }
+    fun secondOpinion(seq: Long?) {
+        scope.launch {
+            try { val r = api.secondOpinion(sessionId, seq); flash("Second opinion from ${AGENTS.find { it.key == r.agent }?.label ?: r.agent} started", ok = true) }
+            catch (e: CancellationException) { throw e } catch (e: Exception) { flash(e.message ?: "Couldn't start a second opinion") }
+        }
+    }
+    // Links to a dev server on the computer (localhost:<port>) open through a private Tailscale preview of that port.
+    val uriHandler = LocalUriHandler.current
+    fun preview(port: Int, rest: String = "") {
+        scope.launch {
+            try { uriHandler.openUri(previewUrl(api.openPreview(port), rest)) }
+            catch (e: CancellationException) { throw e } catch (e: Exception) {
+                val fix = (e as? RelayException)?.fix
+                if (fix != null) fixErr = fix else flash(e.message ?: "Couldn't open the preview")
+            }
+        }
+    }
+    val links = remember(uriHandler) { object : UriHandler { override fun openUri(uri: String) { localLink(uri)?.let { (p, r) -> preview(p, r) } ?: uriHandler.openUri(uri) } } }
 
     /** Optimistic PATCH: show [optimistic] now, settle on the server's row, roll back + toast on error. */
     fun change(optimistic: (Session) -> Session, body: JsonObjectBuilder.() -> Unit) {
@@ -312,6 +341,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
     }
 
+    CompositionLocalProvider(LocalUriHandler provides links) {
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
         if (finding) Box(Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -340,7 +370,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     val fresh = remember { i - state.head >= baseline && animated.add(i - state.head) }
                     val hit by animateColorAsState(if (i == foundRow) Relay.RustTint else Color.Transparent, Motion.soft(), label = "hit")
                     androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
-                        ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) },
+                        ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)))
                     }
                 }
@@ -371,7 +401,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                             .clip(CircleShape).background(Relay.Ink).padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(7.dp).background(when (t) { "Back online" -> Relay.Live; "Reconnecting…" -> Relay.Offline; else -> Relay.Bad }, CircleShape))
+                        Box(Modifier.size(7.dp).background(when { t == "Back online" || toastOk -> Relay.Live; t == "Reconnecting…" -> Relay.Offline; else -> Relay.Bad }, CircleShape))
                         Spacer(Modifier.width(8.dp))
                         Text(t, color = Relay.Ivory, fontFamily = Inter, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
@@ -443,6 +473,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             onStop = { store.interrupt() },
         )
     }
+    }
 
     val s = session
     if (modesOpen && s != null) OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { modesOpen = false }) { m ->
@@ -459,7 +490,12 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
         onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) } },
-        onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } })
+        onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
+        onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true })
+    if (changesOpen && s != null) ChangesSheet(api, s, home, onDismiss = { changesOpen = false }, onDiff = { diff = it }, onDone = { flash(it, ok = true) })
+    if (previewOpen) PreviewSheet(api, onDismiss = { previewOpen = false }, onOpen = { preview(it) })
+    diff?.let { DiffSheet(api, it, home) { diff = null } }
+    fixErr?.let { FixDialog(it) { fixErr = null } }
 }
 
 // ---------------------------------------------------------------- session settings
@@ -469,6 +505,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 private fun SettingsSheet(
     api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
+    onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var sub by remember { mutableStateOf<String?>(null) }
@@ -502,6 +539,13 @@ private fun SettingsSheet(
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Auto-compact at", windowLabel(s.compactWindow), null) { sub = "window" }
                 }
+            }
+            Column(Modifier.fillMaxWidth().card()) {
+                PickerRow("Changes", "", "Uncommitted changes in this repository", onChanges)
+                HorizontalDivider(color = Relay.LineSoft)
+                PickerRow("Second opinion", "", "Another agent reviews the latest work", onSecond)
+                HorizontalDivider(color = Relay.LineSoft)
+                PickerRow("Preview", "", "Open dev servers running on the computer", onPreview)
             }
             SectionLabel("Context", Modifier.padding(top = 10.dp))
             Box(Modifier.fillMaxWidth().card().padding(14.dp).animateContentSize(Motion.snappy())) {
@@ -661,7 +705,8 @@ private fun Modifier.entrance(
 }
 
 @Composable
-private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean, modifier: Modifier) {
+private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean,
+                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
@@ -680,6 +725,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
+        is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
     }
 }
 
