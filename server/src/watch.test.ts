@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const root = mkdtempSync(join(tmpdir(), 'relay-projects-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
-const { fileTasks, withFileTasks } = await import('./watch.ts');
+const { fileTasks, withFileTasks, workflowDetail } = await import('./watch.ts');
 
 test('workflows and subagents run outside Relay are read from their files', async () => {
   const s = join(root, 'p', 'www');
@@ -14,7 +14,7 @@ test('workflows and subagents run outside Relay are read from their files', asyn
   mkdirSync(run, { recursive: true });
   mkdirSync(join(s, 'workflows', 'scripts'), { recursive: true });
   writeFileSync(join(root, 'p', 'www.jsonl'), '{}\n');
-  writeFileSync(join(s, 'workflows', 'scripts', 'probe-wf_1.js'), "export const meta = { name: 'probe', description: 'Check things' }");
+  writeFileSync(join(s, 'workflows', 'scripts', 'probe-wf_1.js'), "export const meta = { name: 'probe', description: 'Check things', phases: [{ title: 'Scan' }, { title: 'Fix' }] }");
   writeFileSync(join(run, 'journal.jsonl'), [
     { type: 'launched' }, { type: 'started', agentId: 'a1', label: 'one', phase: 'Scan' }, { type: 'started', agentId: 'a2', label: 'two', phase: 'Scan' },
     { type: 'result', agentId: 'a1', result: 'ok' }].map((j) => JSON.stringify(j)).join('\n') + '\n');
@@ -32,6 +32,11 @@ test('workflows and subagents run outside Relay are read from their files', asyn
   const merged = await withFileTasks([{ id: 'x', toolUseId: 'tu1', description: 'Look around', backgrounded: false, status: 'completed', startSeq: 1 }], 'www', false);
   assert.deepEqual(merged.map((x) => x.id).sort(), ['a1', 'a2', 'wf_1', 'x']);
   assert.deepEqual((await withFileTasks([], 'www', false, true)).map((x) => x.id).sort(), ['a1', 'a2']);
+
+  // The workflow screen: phases from the script (Fix has not started yet), agents under them.
+  const w = (await workflowDetail('www', 'wf_1', null, [], null, false))!;
+  assert.deepEqual([w.name, w.status, w.external], ['probe', 'running', true]);
+  assert.deepEqual(w.phases.map((p) => [p.title, p.agents.map((a) => `${a.label}:${a.status}`)]), [['Scan', ['one:completed', 'two:running']], ['Fix', []]]);
 
   // Nothing written for a long time and no process holds the session: it was stopped.
   const old = (Date.now() - 3_600_000) / 1000;

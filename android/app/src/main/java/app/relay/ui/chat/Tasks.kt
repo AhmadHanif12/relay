@@ -36,6 +36,8 @@ import app.relay.data.RelayApi
 import app.relay.data.RelayException
 import app.relay.data.TaskEntry
 import app.relay.data.TaskOutput
+import app.relay.data.WfAgent
+import app.relay.data.Workflow
 import app.relay.data.agentsLabel
 import app.relay.data.chipLabel
 import app.relay.data.sortTasks
@@ -132,6 +134,7 @@ fun TasksSheet(api: RelayApi, sessionId: String, tasks: List<BgTask>, initial: S
             Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
                 AnimatedVisibility(err != null) { Text(err.orEmpty(), Modifier.padding(bottom = 8.dp), style = Type.small.copy(color = Relay.Bad)) }
                 if (t == null) TaskList(tasks, { open = it.id }, stop)
+                else if (t.isWorkflow) WorkflowDetail(api, sessionId, t, onBack = { open = null }, onStop = { stop(t.id) })
                 else TaskDetail(api, sessionId, t, onBack = { open = null }, onStop = { stop(t.id) }, onMessage = { onMessage(t, it) })
             }
         }
@@ -345,5 +348,126 @@ private fun Entry(e: TaskEntry) {
                     .background(Relay.Code).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp), style = Type.code.copy(color = Relay.CodeText))
             }
         }
+    }
+}
+
+/** Like Claude Code's /workflows: phases in order, each with its agents (live), then the result and the script. */
+@Composable
+private fun WorkflowDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: () -> Unit, onStop: () -> Unit) {
+    var wf by remember(t.id) { mutableStateOf<Workflow?>(null) }
+    var failed by remember(t.id) { mutableStateOf(false) }
+    var agentId by remember(t.id) { mutableStateOf<String?>(null) }
+    val running = wf?.running ?: t.running
+    LaunchedEffect(t.id, t.running) {
+        while (true) {
+            runCatching { api.workflow(sessionId, t.id) }.onSuccess { wf = it; failed = false }.onFailure { if (wf == null) failed = true }
+            if (wf?.running == false && !t.running) break
+            delay(2500)
+        }
+    }
+    val agent = agentId?.let { id -> wf?.agents?.find { it.id == id } }
+    BackHandler(agent != null) { agentId = null }
+    if (agent != null) {
+        TaskDetail(api, sessionId, agent.asTask(), onBack = { agentId = null }, onStop = {}, onMessage = {})
+        return
+    }
+    val w = wf
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.85f)) {
+        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.pressable(onClick = onBack).size(36.dp).semantics { contentDescription = "Back to tasks" }, contentAlignment = Alignment.CenterStart) {
+                Glyph(BACK_D, Relay.Ink, 20.dp, 2f)
+            }
+            TaskIcon(t)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(w?.description?.ifEmpty { null } ?: t.description.ifEmpty { "Workflow" }, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(listOfNotNull(w?.name ?: "Workflow", w?.meta).joinToString(" · "), style = Type.small, maxLines = 2)
+            }
+            Spacer(Modifier.width(8.dp))
+            if (running && !t.external) StopButton(onStop) else TaskPill(t.copy(status = w?.status ?: t.status))
+        }
+        if (w == null) {
+            if (failed) Text("Couldn't load this workflow", style = Type.small)
+            else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { listOf(0.9f, 0.7f, 0.8f).forEach { Skeleton(Modifier.fillMaxWidth(it).height(14.dp)) } }
+            return@Column
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (w.external && running) Text("Running on the computer (terminal or desktop app). You can watch it here; stop it there.", style = Type.small)
+            w.phases.forEachIndexed { i, p ->
+                Column {
+                    val done = p.agents.count { it.status == "completed" }
+                    Text("PHASE ${i + 1} · ${p.title.uppercase()}" + if (p.agents.isNotEmpty()) "  ·  $done/${p.agents.size}" else "",
+                        style = Type.sectionLabel, modifier = Modifier.padding(bottom = 6.dp))
+                    Column(Modifier.fillMaxWidth().card()) {
+                        if (p.agents.isEmpty()) Text(if (running) "Not started yet" else "No agents ran", Modifier.padding(14.dp), style = Type.small)
+                        p.agents.forEachIndexed { j, a ->
+                            if (j > 0) HorizontalDivider(color = Relay.LineSoft)
+                            WfAgentRow(a) { agentId = a.id }
+                        }
+                    }
+                }
+            }
+            if (!w.result.isNullOrBlank()) Column(Modifier.fillMaxWidth().card(14.dp).padding(14.dp)) {
+                Text("RESULT", style = Type.sectionLabel, modifier = Modifier.padding(bottom = 6.dp))
+                Text(w.result.take(20_000), Modifier.fillMaxWidth().heightIn(max = 360.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Code)
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp), style = Type.code.copy(color = Relay.CodeText))
+            }
+            if (!w.script.isNullOrBlank()) {
+                var open by remember { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth().animateContentSize(Motion.snappy())) {
+                    Text((if (open) "▾ " else "▸ ") + "Script", Modifier.pressable { open = !open }.padding(vertical = 4.dp), style = Type.small.copy(fontWeight = FontWeight.Medium))
+                    if (open) Text(w.script, Modifier.fillMaxWidth().padding(top = 4.dp).heightIn(max = 400.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Code)
+                        .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 9.dp), style = Type.code.copy(fontSize = 11.5.sp, color = Relay.CodeText))
+                }
+            }
+            if (!running && w.status != "completed" && w.runId != null && w.scriptPath != null) ResumeWorkflow(api, sessionId, w)
+        }
+    }
+}
+
+@Composable
+private fun WfAgentRow(a: WfAgent, onOpen: () -> Unit) {
+    Row(Modifier.fillMaxWidth().pressable(onClick = onOpen).heightIn(min = 54.dp).padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            when (a.status) {
+                "running" -> Spinner(14.dp)
+                "completed" -> Glyph(G.CHECK, Relay.Ok, 14.dp, 2.4f)
+                "pending" -> Box(Modifier.size(7.dp).clip(CircleShape).background(Relay.Line))
+                else -> Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Bad))
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(a.label, style = Type.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val sub = when {
+                a.running -> listOfNotNull(a.lastTool, a.activity).joinToString(" · ").ifEmpty { "Working…" }
+                a.status == "completed" -> a.result?.lineSequence()?.firstOrNull { it.isNotBlank() } ?: "Done"
+                a.status == "pending" -> "Queued"
+                a.status == "skipped" -> "Skipped"
+                a.status == "killed" -> "Stopped"
+                else -> "Failed"
+            }
+            Text(sub, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun ResumeWorkflow(api: RelayApi, sessionId: String, w: Workflow) {
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    Column {
+        Row(Modifier.pressable(enabled = !busy) {
+            busy = true; note = null
+            scope.launch {
+                note = try { api.resumeWorkflow(sessionId, w.id); "Resuming. Finished agents are reused; the rest run again." }
+                catch (e: CancellationException) { throw e } catch (e: Exception) { e.message ?: "Couldn't resume" }
+                busy = false
+            }
+        }.height(38.dp).clip(CircleShape).background(Relay.Rust).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (busy) "Resuming…" else "Resume workflow", color = Color.White, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+        }
+        Text(note ?: "Runs it again from where it stopped, in this session.", Modifier.padding(top = 6.dp, start = 4.dp), style = Type.small)
     }
 }

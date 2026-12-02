@@ -125,3 +125,79 @@ export async function runningOutside(sdkId: string, held: boolean): Promise<numb
   if (!dir || (!held && Date.now() - (await mtime(`${dir}.jsonl`)) > 86_400_000)) return 0;
   return (await fileTasks(sdkId, held)).filter((t) => t.status === 'running' && !t.parent).length;
 }
+
+// ---- One workflow, laid out like Claude Code's /workflows: phases, their agents, result, script. ----
+
+export type WfAgent = { id: string; label: string; status: string; model?: string; lastTool?: string; activity?: string; prompt?: string; result?: string };
+export type Workflow = {
+  id: string; runId?: string; name: string; description: string; status: string; external: boolean;
+  phases: { title: string; agents: WfAgent[] }[]; result?: string; script?: string; scriptPath?: string;
+  durationMs?: number; tokens?: number; startedAt?: number;
+};
+
+const str = (v: unknown) => (v === undefined ? undefined : typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+const agentState = (s: string | undefined, runStatus: string) =>
+  s === 'done' ? 'completed' : s === 'error' || s === 'failed' ? 'failed' : s === 'skipped' ? 'skipped' : s === 'queued' ? (runStatus === 'running' ? 'pending' : 'killed')
+    : runStatus === 'running' ? 'running' : 'killed';
+
+/** The run's files: journal (who started/finished, results), snapshot (written at the end), script. */
+async function runFiles(dir: string, runId: string) {
+  const journal = await readLines(join(dir, 'subagents', 'workflows', runId, 'journal.jsonl'));
+  const snap = await readJson(join(dir, 'workflows', `${runId}.json`));
+  const name = (await ls(join(dir, 'workflows', 'scripts'))).find((f) => f.endsWith(`-${runId}.js`));
+  const scriptPath = name ? join(dir, 'workflows', 'scripts', name) : snap?.scriptPath;
+  const script: string | undefined = snap?.script ?? (scriptPath ? await readFile(scriptPath, 'utf8').catch(() => undefined) : undefined);
+  return { journal, snap, script, scriptPath };
+}
+
+async function runOfAgent(dir: string, agentId: string) {
+  for (const run of await ls(join(dir, 'subagents', 'workflows'))) if (await mtime(join(dir, 'subagents', 'workflows', run, `agent-${agentId}.jsonl`))) return run;
+  return undefined;
+}
+
+const metaPhases = (script = '') => [...(script.match(/phases\s*:\s*\[([\s\S]*?)\]\s*[,}]/)?.[1] ?? '').matchAll(/title\s*:\s*(['"`])(.*?)\1/g)].map((m) => m[2]);
+
+/**
+ * id: Relay's task id for a workflow started here (its events carry phases and agents live),
+ * or a run id (wf_…) read from files for one started in a terminal or the desktop app.
+ */
+export async function workflowDetail(sdkId: string | null | undefined, id: string, ev: { status: string; description: string; durationMs?: number; tokens?: number } | null,
+  evProgress: any[], evStart: any, held: boolean): Promise<Workflow | null> {
+  const dir = sdkId ? await sessionDir(sdkId) : null;
+  if (ev) {
+    // Progress entries are keyed by index; later events update earlier ones.
+    const phases = new Map<number, string>(), agents = new Map<number, any>();
+    for (const p of evProgress) for (const w of p) {
+      if (w.type === 'workflow_phase') phases.set(w.index, w.title);
+      else if (w.type === 'workflow_agent') agents.set(w.index, { ...agents.get(w.index), ...w });
+    }
+    const first = [...agents.values()].find((a) => a.agentId)?.agentId;
+    const runId = dir && first ? await runOfAgent(dir, first) : undefined;
+    const f = dir && runId ? await runFiles(dir, runId) : null;
+    const results = new Map((f?.journal ?? []).filter((j) => j.type === 'result').map((j) => [j.agentId, str(j.result)]));
+    const order = [...phases.entries()].sort((a, b) => a[0] - b[0]);
+    const list = [...agents.values()].sort((a, b) => a.index - b.index);
+    const group = (title: string, idx?: number) => ({ title, agents: list.filter((a) => (idx === undefined ? !phases.has(a.phaseIndex) : a.phaseIndex === idx)).map((a): WfAgent => ({
+      id: a.agentId ?? `#${a.index}`, label: a.label ?? `Agent ${a.index}`, status: agentState(a.state, ev.status), model: a.model,
+      lastTool: a.lastToolName, activity: a.lastToolSummary, prompt: a.promptPreview, result: a.agentId ? results.get(a.agentId)?.slice(0, 4000) : undefined })) });
+    const grouped = [...order.map(([i, t]) => group(t, i)), group('Other')].filter((g, i, all) => g.agents.length || (i < all.length - 1));
+    return { id, runId, name: evStart?.workflow_name ?? f?.snap?.workflowName ?? 'Workflow', description: ev.description, status: ev.status, external: false,
+      phases: grouped, result: str(f?.snap?.result)?.slice(0, 20_000), script: evStart?.prompt ?? f?.script, scriptPath: f?.scriptPath,
+      durationMs: ev.durationMs, tokens: ev.tokens, startedAt: list[0]?.startedAt };
+  }
+  if (!dir || !/^wf_[\w-]+$/.test(id)) return null;
+  const t = (await fileTasks(sdkId!, held)).find((x) => x.id === id);
+  if (!t) return null;
+  const f = await runFiles(dir, id);
+  const ended = new Map(f.journal.filter((j) => j.agentId && j.type !== 'started').map((j) => [j.agentId, j]));
+  const started = f.journal.filter((j) => j.type === 'started' && j.agentId);
+  const titles = [...new Set([...metaPhases(f.script), ...started.map((s) => s.phase ?? 'Other')])];
+  const phases = titles.map((title) => ({ title, agents: started.filter((s) => (s.phase ?? 'Other') === title).map((s): WfAgent => {
+    const e = ended.get(s.agentId);
+    return { id: s.agentId, label: s.label ?? 'Agent', status: e ? (e.type === 'result' ? 'completed' : 'failed') : t.status === 'running' ? 'running' : 'killed',
+      result: str(e?.result)?.slice(0, 4000) };
+  }) }));
+  return { id, runId: id, name: f.snap?.workflowName ?? f.script?.match(/name:\s*(['"`])(.*?)\1/)?.[2] ?? 'Workflow', description: t.description, status: t.status,
+    external: true, phases, result: str(f.snap?.result)?.slice(0, 20_000), script: f.script, scriptPath: f.scriptPath,
+    durationMs: f.snap?.durationMs, tokens: f.snap?.totalTokens, startedAt: f.snap?.startTime };
+}

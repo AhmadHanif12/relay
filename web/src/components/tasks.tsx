@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { relay, kTokens, type Task } from '@/api';
+import { relay, kTokens, type Task, type Workflow, type WfAgent } from '@/api';
 import { Markdown } from '@/components/markdown';
 import { addPending } from '@/store';
 import { toolLabel } from '@/components/approval';
@@ -25,11 +25,13 @@ const meta = (t: Task) => [
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 /** "2 agents running", "1 agent · 3 commands running"; nothing running = "N tasks". Mirrors chipLabel in Models.kt. */
-const chipLabel = (tasks: Task[]) => {
+const isWorkflow = (t: Task) => t.type === 'local_workflow';
+const chipLabel = (all: Task[]) => {
+  const tasks = all.filter((t) => !t.parent);
   const run = tasks.filter(live);
   if (!run.length) return plural(tasks.length, 'task');
-  const a = run.filter(isAgent).length;
-  return [a && plural(a, 'agent'), run.length - a && plural(run.length - a, 'command')].filter(Boolean).join(' · ') + ' running';
+  const a = run.filter(isAgent).length, w = run.filter(isWorkflow).length;
+  return [w && plural(w, 'workflow'), a && plural(a, 'agent'), run.length - a - w && plural(run.length - a - w, 'command')].filter(Boolean).join(' · ') + ' running';
 };
 export const runningAgents = (tasks: Task[]) => tasks.filter((t) => isAgent(t) && live(t));
 const agentMessage = (t: Task, text: string) =>
@@ -98,15 +100,16 @@ export function TasksSheet({ base, sid, tasks, open, onOpenChange, taskId, setTa
   base: string; sid: string; tasks: Task[]; open: boolean; onOpenChange: (o: boolean) => void; taskId: string | null; setTaskId: (id: string | null) => void;
 }) {
   const stop = useStop(base, sid);
-  const sorted = [...tasks].sort((a, b) => +live(b) - +live(a)); // stable: newest first within each group
+  const sorted = tasks.filter((t) => !t.parent).sort((a, b) => +live(b) - +live(a)); // stable: newest first within each group; workflow agents live inside their workflow
   const task = tasks.find((t) => t.id === taskId);
   return (
     <Sheet open={open} onOpenChange={(o) => { onOpenChange(o); if (!o) setTimeout(() => setTaskId(null), 300); }}
-      title={task ? (isAgent(task) ? 'Agent' : 'Shell') : 'Background'} tall={!!task}>
+      title={task ? (isWorkflow(task) ? 'Workflow' : isAgent(task) ? 'Agent' : 'Shell') : 'Background'} tall={!!task}>
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.div key={task?.id ?? 'list'} initial={{ opacity: 0, x: task ? 40 : -40 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: task ? -40 : 40 }}
           className="flex min-h-0 flex-1 flex-col">
-          {task ? <Detail base={base} sid={sid} t={task} onBack={() => setTaskId(null)} stop={stop} /> : (
+          {task ? (isWorkflow(task) ? <WorkflowDetail base={base} sid={sid} t={task} onBack={() => setTaskId(null)} stop={stop} />
+            : <Detail base={base} sid={sid} t={task} onBack={() => setTaskId(null)} stop={stop} />) : (
             <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-surface">
               {!sorted.length && <p className="p-4 text-[13px] text-muted">No background tasks.</p>}
               {sorted.map((t, i) => (
@@ -251,3 +254,100 @@ export function taskLine(t: Task, shell: boolean) {
   return t.status === 'killed' ? 'Stopped' : 'Failed';
 }
 export const taskState = (t: Task) => (live(t) ? 'running' : t.status === 'completed' ? 'done' : 'error');
+
+const asTask = (a: WfAgent): Task => ({ id: a.id, description: a.label, type: 'local_agent', subagentType: 'Workflow agent', backgrounded: true,
+  status: a.status as Task['status'], summary: a.result, startSeq: 0, external: true });
+
+/** Like Claude Code's /workflows: phases in order with their agents (live), then the result and the script. */
+function WorkflowDetail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: Task; onBack: () => void; stop: ReturnType<typeof useStop> }) {
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const { data: w, error } = useQuery({
+    queryKey: [base, 'workflow', sid, t.id], queryFn: () => relay(base).workflow(sid, t.id), retry: false,
+    refetchInterval: (q) => (q.state.data ? live(q.state.data as unknown as Task) : live(t)) ? 2500 : false,
+  });
+  const running = w ? w.status === 'running' || w.status === 'pending' : live(t);
+  const agent = agentId ? w?.phases.flatMap((p) => p.agents).find((a) => a.id === agentId) : undefined;
+  if (agent) return <Detail base={base} sid={sid} t={asTask(agent)} onBack={() => setAgentId(null)} stop={stop} />;
+  const all = w?.phases.flatMap((p) => p.agents) ?? [];
+  const metaLine = w && [`${all.filter((a) => a.status === 'completed').length} of ${all.length} agents done`,
+    w.durationMs !== undefined && secs(w.durationMs), w.tokens !== undefined && `${kTokens(w.tokens)} tokens`].filter(Boolean).join(' · ');
+  return (
+    <>
+      <div className="-mt-2 flex items-center gap-2 px-4 pb-2">
+        <button onClick={onBack} className="flex h-9 shrink-0 items-center gap-1 text-[13.5px] font-medium text-rust-ink"><Icon.Back />Tasks</button>
+        <span className="flex-1" />
+        {running && !t.external ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending} /> : <StatusPill status={(w?.status ?? t.status) as Task['status']} />}
+      </div>
+      <div className="flex flex-col gap-0.5 px-5 pb-3">
+        <span className="text-[15px] font-semibold">{w?.description || t.description}</span>
+        <span className="text-[12px] text-muted">{[w?.name ?? 'Workflow', metaLine].filter(Boolean).join(' · ')}</span>
+      </div>
+      <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 pb-4 [&>*]:shrink-0">
+        {!w ? (error ? <p className="text-[13px] text-bad">Couldn't load this workflow: {error.message}</p>
+          : <div className="flex flex-col gap-2"><Skeleton className="h-4 w-2/3" /><Skeleton className="h-4 w-11/12" /><Skeleton className="h-4 w-1/2" /></div>) : <>
+          {w.external && running && <p className="text-[12.5px] text-muted">Running on the computer (terminal or desktop app). You can watch it here; stop it there.</p>}
+          {w.phases.map((p, i) => (
+            <div key={i} className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-muted uppercase">
+                Phase {i + 1} · {p.title}{p.agents.length > 0 && ` · ${p.agents.filter((a) => a.status === 'completed').length}/${p.agents.length}`}
+              </span>
+              <div className="rounded-2xl border border-line bg-surface">
+                {!p.agents.length && <p className="p-3.5 text-[13px] text-muted">{running ? 'Not started yet' : 'No agents ran'}</p>}
+                {p.agents.map((a) => (
+                  <button key={a.id} onClick={() => { buzz(10); setAgentId(a.id); }}
+                    className="flex min-h-13 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left last:border-0">
+                    <AgentDot status={a.status} />
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-[14px] font-medium text-ink">{a.label}</span>
+                      <span className="truncate text-[12px] text-muted">{agentLine(a)}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+          {w.result && <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-semibold tracking-wider text-muted uppercase">Result</span>
+            <pre className="max-h-90 overflow-auto rounded-[12px] bg-code px-3 py-2.5 font-mono text-[12px] whitespace-pre-wrap text-code-ink">{w.result}</pre>
+          </div>}
+          {w.script && <details>
+            <summary className="cursor-pointer text-[13px] font-medium text-body">Script</summary>
+            <pre className="mt-1.5 max-h-100 overflow-auto rounded-[12px] bg-code px-3 py-2.5 font-mono text-[11.5px] whitespace-pre text-code-ink">{w.script}</pre>
+          </details>}
+          {!running && w.status !== 'completed' && w.runId && w.scriptPath && <ResumeWorkflow base={base} sid={sid} w={w} />}
+        </>}
+      </div>
+    </>
+  );
+}
+
+const agentLine = (a: WfAgent) => a.status === 'running' ? [a.lastTool, a.activity].filter(Boolean).join(' · ') || 'Working…'
+  : a.status === 'completed' ? a.result?.split('\n').find((l) => l.trim()) ?? 'Done'
+  : ({ pending: 'Queued', skipped: 'Skipped', killed: 'Stopped' } as Record<string, string>)[a.status] ?? 'Failed';
+
+function AgentDot({ status }: { status: string }) {
+  return (
+    <span className="flex size-5 shrink-0 items-center justify-center">
+      {status === 'running' ? <motion.span className="size-3.5 rounded-full border-2 border-rust border-t-transparent" animate={{ rotate: 360 }} transition={{ repeat: Infinity, duration: 0.9, ease: 'linear' }} />
+        : status === 'completed' ? <span className="text-ok"><Icon.Check /></span>
+        : status === 'pending' ? <span className="size-2 rounded-full bg-line" />
+        : <span className="size-2 rounded-full bg-bad" />}
+    </span>
+  );
+}
+
+function ResumeWorkflow({ base, sid, w }: { base: string; sid: string; w: Workflow }) {
+  const [note, setNote] = useState('');
+  const m = useMutation({
+    mutationFn: () => relay(base).resumeWorkflow(sid, w.id),
+    onSuccess: () => setNote('Resuming. Finished agents are reused; the rest run again.'),
+    onError: (e: Error) => setNote(`Couldn't resume: ${e.message}`),
+  });
+  return (
+    <div className="flex flex-col items-start gap-1.5">
+      <motion.button {...press} onClick={() => m.mutate()} disabled={m.isPending}
+        className="h-10 rounded-full bg-rust px-4 text-[13.5px] font-medium text-white disabled:opacity-60">{m.isPending ? 'Resuming…' : 'Resume workflow'}</motion.button>
+      <p className="px-1 text-[12px] text-muted">{note || 'Runs it again from where it stopped, in this session.'}</p>
+    </div>
+  );
+}

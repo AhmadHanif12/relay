@@ -15,7 +15,7 @@ import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, co
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
-import { withFileTasks, runningOutside, fileTaskOutput } from './watch.js';
+import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
@@ -219,6 +219,34 @@ app.get('/api/sessions/:id/tasks', async (req, reply) => {
   const ev = tasksOf(id, live);
   // Relay's own CLI reports its tasks as events; anything else running the session only leaves files.
   return withFileTasks(ev, s.sdk_session_id, !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id), live);
+});
+
+async function workflowOf(id: string, wid: string) {
+  const s = sessions.get(id);
+  if (!s) return null;
+  const live = isLive(id);
+  const ev = tasksOf(id, live).find((t) => t.id === wid && t.type === 'local_workflow') ?? null;
+  const evs = ev ? events.tasks(id).map((e) => e.data as any).filter((m) => m.task_id === wid) : [];
+  const held = !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id);
+  return workflowDetail(s.sdk_session_id, wid, ev, evs.map((m) => m.workflow_progress).filter(Array.isArray),
+    evs.find((m) => m.subtype === 'task_started'), held);
+}
+
+app.get('/api/sessions/:id/workflows/:wid', async (req, reply) => {
+  const { id, wid } = req.params as { id: string; wid: string };
+  return (await workflowOf(id, wid)) ?? reply.code(404).send({ error: 'no such workflow' });
+});
+
+// Relaunch a stopped run: agents that already finished come back from cache, the rest run again.
+app.post('/api/sessions/:id/workflows/:wid/resume', async (req, reply) => {
+  const { id, wid } = req.params as { id: string; wid: string };
+  const w = await workflowOf(id, wid);
+  if (!w) return reply.code(404).send({ error: 'no such workflow' });
+  if (w.status === 'running' || w.status === 'pending') return reply.code(409).send({ error: 'still running' });
+  if (!w.runId || !w.scriptPath) return reply.code(409).send({ error: "this run can't be resumed (its files are gone)" });
+  await syncOutside(id);
+  sendPrompt(id, `Resume the workflow "${w.name}" where it stopped: run the Workflow tool with scriptPath "${w.scriptPath}" and resumeFromRunId "${w.runId}".`, 'user', []);
+  return { ok: true };
 });
 
 app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {

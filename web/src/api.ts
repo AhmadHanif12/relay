@@ -27,6 +27,13 @@ export type Task = {
   status: 'running' | 'completed' | 'failed' | 'killed' | 'pending' | 'paused';
   summary?: string; error?: string; lastTool?: string; tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
   external?: boolean; // run by a terminal / the desktop app: watch only
+  parent?: string;    // one agent of this workflow run: shown inside the workflow, not in the list
+};
+export type WfAgent = { id: string; label: string; status: string; model?: string; lastTool?: string; activity?: string; prompt?: string; result?: string };
+/** One workflow like Claude Code's /workflows: phases in order with their agents, then result and script. */
+export type Workflow = {
+  id: string; runId?: string; name: string; description: string; status: string; external: boolean;
+  phases: { title: string; agents: WfAgent[] }[]; result?: string; script?: string; scriptPath?: string; durationMs?: number; tokens?: number;
 };
 export type TaskOutput = { size: number; truncated: boolean } & (
   { kind: 'text'; text: string } | { kind: 'transcript'; entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] });
@@ -81,6 +88,8 @@ export const relay = (base: string) => {
     events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
+    workflow: (id: string, wid: string) => r<Workflow>(`/api/sessions/${id}/workflows/${wid}`),
+    resumeWorkflow: (id: string, wid: string) => r(`/api/sessions/${id}/workflows/${wid}/resume`, {}),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
     /** Uncommitted changes of the repo holding dir, plus its worktrees. */
     git: (dir: string) => r<Git>(`/api/git?${q({ dir })}`),

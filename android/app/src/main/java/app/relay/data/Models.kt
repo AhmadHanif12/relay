@@ -358,6 +358,7 @@ data class BgTask(
     val tokens: Long? = null, val toolUses: Int? = null, val durationMs: Long? = null,
     val startSeq: Long = 0, val endTime: Long? = null,
     val external: Boolean = false,           // run by a terminal / the desktop app: Relay can watch it, not stop or message it
+    val parent: String? = null,              // one agent of this workflow run: shown inside the workflow, not in the list
 ) {
     val running get() = status == "running" || status == "pending"
     val isWorkflow get() = type == "local_workflow"
@@ -399,16 +400,45 @@ fun taskLine(t: BgTask): String = if (!t.isAgent) "Background · " + when (t.sta
 fun taskFor(tool: ChatItem.Tool, tasks: List<BgTask>) = tasks.find { it.toolUseId == tool.id }
 
 /** Running first, then newest (server order). */
-fun sortTasks(tasks: List<BgTask>) = tasks.sortedBy { if (it.running) 0 else 1 }
+fun sortTasks(tasks: List<BgTask>) = tasks.filter { it.parent == null }.sortedBy { if (it.running) 0 else 1 }
+
+// ---- One workflow, like Claude Code's /workflows (GET /api/sessions/:id/workflows/:wid) ----
+
+@Serializable
+data class WfAgent(
+    val id: String, val label: String = "", val status: String = "running", val model: String? = null,
+    val lastTool: String? = null, val activity: String? = null, val prompt: String? = null, val result: String? = null,
+) {
+    val running get() = status == "running"
+    /** For the agent's transcript screen (watch only: the SDK can't stop or message one agent of a workflow). */
+    fun asTask() = BgTask(id, description = label, type = "local_agent", subagentType = "Workflow agent", status = status, summary = result, external = true)
+}
+
+@Serializable data class WfPhase(val title: String, val agents: List<WfAgent> = emptyList())
+
+@Serializable
+data class Workflow(
+    val id: String, val runId: String? = null, val name: String = "Workflow", val description: String = "", val status: String = "running",
+    val external: Boolean = false, val phases: List<WfPhase> = emptyList(), val result: String? = null, val script: String? = null,
+    val scriptPath: String? = null, val durationMs: Long? = null, val tokens: Long? = null,
+) {
+    val running get() = status == "running" || status == "pending"
+    val agents get() = phases.flatMap { it.agents }
+    /** "2 of 5 agents done · 1m 4s · 75K tokens" */
+    val meta get() = listOfNotNull("${agents.count { it.status == "completed" }} of ${agents.size} agents done",
+        durationMs?.let(::duration), tokens?.let { "${tokens(it)} tokens" }).joinToString(" · ")
+}
 
 private fun plural(n: Int, w: String) = if (n == 1) "1 $w" else "$n ${w}s"
 
 /** Header chip: "2 agents running", "1 agent · 3 commands running"; nothing running = "N tasks". */
-fun chipLabel(tasks: List<BgTask>): String {
+fun chipLabel(all: List<BgTask>): String {
+    val tasks = all.filter { it.parent == null }
     val run = tasks.filter { it.running }
     if (run.isEmpty()) return plural(tasks.size, "task")
     val agents = run.count { it.isAgent }
-    return listOf(agents to "agent", run.size - agents to "command").filter { it.first > 0 }
+    val flows = run.count { it.isWorkflow }
+    return listOf(flows to "workflow", agents to "agent", run.size - agents - flows to "command").filter { it.first > 0 }
         .joinToString(" · ") { plural(it.first, it.second) } + " running"
 }
 
