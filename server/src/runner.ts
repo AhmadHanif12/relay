@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { transcriptFile, transcriptEvents } from './terminal.js';
+import { tasksOf } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot, fileAt } from './fsguard.js';
@@ -86,7 +87,7 @@ const runners = new Map<string, Runner>();
 /** Frees a slot for one more live CLI: closes the longest-idle one, or refuses when all are busy. */
 function makeRoom() {
   if (runners.size < MAX_LIVE) return;
-  const idle = [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length);
+  const idle = [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length && !bgTasks(id));
   if (!idle.length) throw Object.assign(new Error(`${MAX_LIVE} sessions are already working. Wait for one to finish, or stop one.`), { statusCode: 429 });
   idle.sort((a, b) => (sessions.get(a)?.updated_at ?? 0) - (sessions.get(b)?.updated_at ?? 0));
   stop(idle[0]);
@@ -156,7 +157,7 @@ async function pump(sessionId: string, r: Runner) {
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
         turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
-        r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
+        closeWhenIdle(sessionId, r);
       }
     }
   } catch (err) {
@@ -230,11 +231,28 @@ export function syncOutside(sessionId: string): Promise<void> {
     sessions.setSynced(sessionId, from + end);
     const ev = transcriptEvents(buf.subarray(0, end).toString('utf8'), s.sdk_session_id, true);
     if (!ev.length) return;
-    if (sessions.get(sessionId)?.status !== 'running') stop(sessionId);
+    if (sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
     for (const e of ev) emit(sessionId, e.type, e.data);
   })().catch(() => {}).finally(() => syncing.delete(sessionId));
   syncing.set(sessionId, p);
   return p;
+}
+
+/** Background tasks (workflows, agents, commands) still running in the session's live CLI. */
+export const bgTasks = (sessionId: string) =>
+  runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
+
+/**
+ * Closes the CLI after IDLE_CLOSE_MS without a turn, but never while a background task still runs in it: closing
+ * would kill the task, and its result (which starts the next turn on its own) would never come. Checks again later.
+ */
+function closeWhenIdle(sessionId: string, r: Runner) {
+  clearTimeout(r.idleTimer);
+  r.idleTimer = setTimeout(() => {
+    if (runners.get(sessionId) !== r) return;
+    if (bgTasks(sessionId)) closeWhenIdle(sessionId, r);
+    else stop(sessionId);
+  }, IDLE_CLOSE_MS);
 }
 
 function stop(sessionId: string) {

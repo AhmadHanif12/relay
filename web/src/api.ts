@@ -13,6 +13,7 @@ export type Session = {
   open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
   waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
+  bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
 };
 /** A Claude Code session started outside Relay (terminal, desktop app). */
 export type Outside = { id: string; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };

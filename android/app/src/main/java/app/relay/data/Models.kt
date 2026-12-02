@@ -28,10 +28,13 @@ data class Session(
     val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
     val agent: String = "claude",            // claude | codex
     @SerialName("sdk_session_id") val sdkSessionId: String? = null,
+    val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
     val running get() = status == "running"
+    /** Replying, or a background task (workflow, agent, command) still running after the reply. */
+    val busy get() = running || bg > 0
     val key get() = "$machineId/$id"
     val waitingIds get() = (waiting as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
     val waitingCount get() = (waiting as? JsonPrimitive)?.intOrNull ?: waitingIds?.size ?: 0

@@ -199,9 +199,9 @@ function Folders({ list, c, offset }: { list: Session[]; c: Ctx; offset: number 
 
 function Folder({ cwd, ss: unsorted, c, offset }: { cwd: string; ss: Session[]; c: Ctx; offset: number }) {
   // Waiting and running sessions lead the folder so they're never behind "more".
-  const rank = (s: Session) => ((s.waiting as number) > 0 ? 2 : s.status === 'running' ? 1 : 0);
+  const rank = (s: Session) => ((s.waiting as number) > 0 ? 2 : s.status === 'running' || (s.bg ?? 0) > 0 ? 1 : 0);
   const ss = [...unsorted].sort((a, b) => rank(b) - rank(a));
-  const nRun = ss.filter((s) => s.status === 'running').length;
+  const nRun = ss.filter((s) => s.status === 'running' || (s.bg ?? 0) > 0).length;
   const [open, setOpen] = useState(true);
   const [all, setAll] = useState(false);
   const shown = all ? ss : ss.slice(0, PREVIEW);
@@ -299,7 +299,7 @@ const ACTIONS_W = 304;
 
 function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
   const models = useModels(m.url);
-  const run = s.status === 'running';
+  const run = s.status === 'running' || (s.bg ?? 0) > 0;
   const [scope, animate] = useAnimate();
   const [open, setOpen] = useState(false);
   const dragged = useRef(false);
@@ -340,7 +340,8 @@ function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder },
           {!folder && <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>}
           {(s.waiting as number) > 0
             ? <span className="flex items-center gap-1.5 self-start rounded-full bg-amber-tint px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-amber-dot" />Needs approval</span>
-            : run && <span className="text-[12.5px] text-amber">Working…</span>}
+            : s.status === 'running' ? <span className="text-[12.5px] text-amber">Working…</span>
+            : run && <span className="text-[12.5px] text-amber">{s.bg === 1 ? 'Background task running…' : `${s.bg} background tasks running…`}</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">

@@ -329,11 +329,11 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                     // Waiting and running ones lead their folder so they're never behind "more".
                     fun folders(mid: String, tops: List<Session>, all: List<Session>, home: String?, firstTop: Dp) {
                         tops.groupBy { it.cwd }.entries.forEachIndexed { fi, (cwd, unsorted) ->
-                            val list = unsorted.sortedByDescending { if (it.waitingCount > 0) 2 else if (it.running) 1 else 0 }
+                            val list = unsorted.sortedByDescending { if (it.waitingCount > 0) 2 else if (it.busy) 1 else 0 }
                             val fk = "fold:$mid:$cwd"; val mk = "more:$mid:$cwd"
                             val open = fk !in vm.expanded // folders start open; the set records collapsed ones
                             item("fh/$mid/$cwd") {
-                                FolderHeader(cwd, home, list.size, list.count { it.running }, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem(), onAdd = { onNew(mid, cwd) }) {
+                                FolderHeader(cwd, home, list.size, list.count { it.busy }, open, if (fi == 0) firstTop else 18.dp, Modifier.animateItem(), onAdd = { onNew(mid, cwd) }) {
                                     if (!vm.expanded.remove(fk)) vm.expanded += fk
                                 }
                             }
@@ -597,7 +597,7 @@ private fun SessionRow(
         val step = if (x + d < -wPx && d < 0) d * 0.3f else d
         x = (x + step).coerceIn(-wPx - overshootPx, 0f)
     }
-    val run = s.running
+    val run = s.busy
 
     Box(
         modifier.fillMaxWidth()
@@ -649,7 +649,8 @@ private fun SessionRow(
                 if (home != FOLDER) Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (s.waitingCount > 0) Text("Needs approval", Modifier.padding(top = 2.dp).clip(CircleShape).background(Relay.Amber)
                     .padding(horizontal = 8.dp, vertical = 2.dp), style = Type.small.copy(fontSize = 11.5.sp, color = Relay.Ivory, fontWeight = FontWeight.SemiBold))
-                else if (run) Text("Working…", style = Type.small.copy(color = Relay.Amber))
+                else if (s.running) Text("Working…", style = Type.small.copy(color = Relay.Amber))
+                else if (s.bg > 0) Text(if (s.bg == 1) "Background task running…" else "${s.bg} background tasks running…", style = Type.small.copy(color = Relay.Amber))
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))
             }
 

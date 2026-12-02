@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent } from './runner.js';
+import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks } from './runner.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -246,7 +246,7 @@ app.get('/api/search', async (req) => {
   const text = String((req.query as { q?: unknown }).q ?? '').slice(0, 200);
   return search(text).map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length }));
 });
-app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length })));
+app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length, bg: bgTasks(s.id) })));
 
 app.get('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
