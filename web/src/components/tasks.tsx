@@ -24,15 +24,16 @@ const meta = (t: Task) => [
 ].filter(Boolean).join(' · ');
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
-/** While running (pulsing dot): "2 agents", or "3 running" for a mix; else "N tasks". Mirrors chipLabel in Models.kt. */
+/** "1 workflow running", "1 workflow +2" with others running, "2 agents running"; else "N tasks". Mirrors chipLabel in Models.kt. */
 const isWorkflow = (t: Task) => t.type === 'local_workflow';
 const chipLabel = (all: Task[]) => {
   const tasks = all.filter((t) => !t.parent);
   const run = tasks.filter(live);
   if (!run.length) return plural(tasks.length, 'task');
   const a = run.filter(isAgent).length, w = run.filter(isWorkflow).length;
-  const kinds = [w && plural(w, 'workflow'), a && plural(a, 'agent'), run.length - a - w && plural(run.length - a - w, 'command')].filter(Boolean);
-  return kinds.length === 1 ? String(kinds[0]) : `${run.length} running`; // the pulsing dot already says running; short keeps the title visible
+  // Name the most important thing running (workflow > agent > command): "1 workflow running", or "1 workflow +2" with others.
+  const [n, k] = ([[w, 'workflow'], [a, 'agent'], [run.length - a - w, 'command']] as [number, string][]).find(([c]) => c > 0)!;
+  return plural(n, k) + (run.length > n ? ` +${run.length - n}` : ' running');
 };
 export const runningAgents = (tasks: Task[]) => tasks.filter((t) => isAgent(t) && live(t));
 const agentMessage = (t: Task, text: string) =>

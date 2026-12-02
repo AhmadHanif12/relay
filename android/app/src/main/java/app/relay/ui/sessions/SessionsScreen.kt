@@ -649,6 +649,7 @@ private fun SessionRow(
                 if (home != FOLDER) Text(tilde(s.cwd, home), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (s.waitingCount > 0) Text("Needs approval", Modifier.padding(top = 2.dp).clip(CircleShape).background(Relay.Amber)
                     .padding(horizontal = 8.dp, vertical = 2.dp), style = Type.small.copy(fontSize = 11.5.sp, color = Relay.Ivory, fontWeight = FontWeight.SemiBold))
+                else if (s.wf > 0) Text(if (s.wf == 1) "Workflow running…" else "${s.wf} workflows running…", style = Type.small.copy(color = Relay.Amber))
                 else if (s.running) Text("Working…", style = Type.small.copy(color = Relay.Amber))
                 else if (s.bg > 0) Text(if (s.bg == 1) "Background task running…" else "${s.bg} background tasks running…", style = Type.small.copy(color = Relay.Amber))
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))

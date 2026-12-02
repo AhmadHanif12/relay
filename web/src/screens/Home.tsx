@@ -340,6 +340,7 @@ function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder },
           {!folder && <span className="truncate font-mono text-[11.5px] text-muted">{tilde(s.cwd, home)}</span>}
           {(s.waiting as number) > 0
             ? <span className="flex items-center gap-1.5 self-start rounded-full bg-amber-tint px-2 py-0.5 text-[12px] font-semibold text-amber"><span className="size-1.5 rounded-full bg-amber-dot" />Needs approval</span>
+            : s.wf ? <span className="text-[12.5px] text-amber">{s.wf === 1 ? 'Workflow running…' : `${s.wf} workflows running…`}</span>
             : s.status === 'running' ? <span className="text-[12.5px] text-amber">Working…</span>
             : run && <span className="text-[12.5px] text-amber">{s.bg === 1 ? 'Background task running…' : `${s.bg} background tasks running…`}</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}

@@ -137,10 +137,10 @@ export async function fileTaskOutput(sdkId: string, taskId: string) {
 }
 
 /** Running work outside Relay, for the session list. Skips sessions untouched for a day (nothing can still run there). */
-export async function runningOutside(sdkId: string, held: boolean): Promise<number> {
+export async function runningOutside(sdkId: string, held: boolean): Promise<FileTask[]> {
   const dir = await sessionDir(sdkId);
-  if (!dir || (!held && Date.now() - (await mtime(`${dir}.jsonl`)) > 86_400_000)) return 0;
-  return (await fileTasks(sdkId, held)).filter((t) => t.status === 'running' && !t.parent).length;
+  if (!dir || (!held && Date.now() - (await mtime(`${dir}.jsonl`)) > 86_400_000)) return [];
+  return (await fileTasks(sdkId, held)).filter((t) => t.status === 'running' && !t.parent);
 }
 
 // ---- One workflow, laid out like Claude Code's /workflows: phases, their agents, result, script. ----

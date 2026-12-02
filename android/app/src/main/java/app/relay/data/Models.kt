@@ -29,6 +29,7 @@ data class Session(
     val agent: String = "claude",            // claude | codex
     @SerialName("sdk_session_id") val sdkSessionId: String? = null,
     val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
+    val wf: Int = 0,                         // of those, workflows
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
@@ -431,16 +432,17 @@ data class Workflow(
 
 private fun plural(n: Int, w: String) = if (n == 1) "1 $w" else "$n ${w}s"
 
-/** Header chip while something runs (next to a pulsing dot): "2 agents", or "3 running" for a mix; else "N tasks". */
+/** Header chip: "1 workflow running", "1 workflow +2" when other things run too, "2 agents running"; nothing running = "N tasks". */
 fun chipLabel(all: List<BgTask>): String {
     val tasks = all.filter { it.parent == null }
     val run = tasks.filter { it.running }
     if (run.isEmpty()) return plural(tasks.size, "task")
     val agents = run.count { it.isAgent }
     val flows = run.count { it.isWorkflow }
-    val kinds = listOf(flows to "workflow", agents to "agent", run.size - agents - flows to "command").filter { it.first > 0 }
-    // The chip's pulsing dot already says "running": "2 agents", or "3 running" for a mix. Short, so the title keeps room.
-    return kinds.singleOrNull()?.let { plural(it.first, it.second) } ?: "${run.size} running"
+    // Name the most important thing running (workflow > agent > command): "1 workflow running", or "1 workflow +2" with others.
+    val (n, w) = listOf(flows to "workflow", agents to "agent", run.size - agents - flows to "command").first { it.first > 0 }
+    val others = run.size - n
+    return plural(n, w) + if (others > 0) " +$others" else " running"
 }
 
 /** Pill above the composer while agents run: "Explore: Speed up loading" for one, "2 agents running" for more. */

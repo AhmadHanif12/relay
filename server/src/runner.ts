@@ -244,6 +244,9 @@ export function syncOutside(sessionId: string): Promise<void> {
 /** Background tasks (workflows, agents, commands) still running in the session's live CLI. */
 export const bgTasks = (sessionId: string) =>
   runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
+/** Of those, workflows: Home names them ("Workflow running…") rather than counting tasks. */
+export const bgWorkflows = (sessionId: string) =>
+  runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.type === 'local_workflow' && (t.status === 'running' || t.status === 'pending')).length : 0;
 
 /**
  * Closes the CLI after IDLE_CLOSE_MS without a turn, but never while a background task still runs in it: closing

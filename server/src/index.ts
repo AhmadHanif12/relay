@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { sessions, events, slim, search } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks } from './runner.js';
+import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows } from './runner.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -288,8 +288,10 @@ app.get('/api/sessions', async () => {
   return Promise.all(sessions.list().map(async (s) => {
     const live = isLive(s.id);
     // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
-    const bg = live || !s.sdk_session_id ? bgTasks(s.id) : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
-    return { ...s, live, waiting: waitingOn(s.id).length, bg };
+    const out = live || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
+    const bg = out ? out.length : bgTasks(s.id);
+    const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
+    return { ...s, live, waiting: waitingOn(s.id).length, bg, wf };
   }));
 });
 
