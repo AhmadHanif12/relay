@@ -357,8 +357,10 @@ data class BgTask(
     val summary: String? = null, val error: String? = null, val lastTool: String? = null,
     val tokens: Long? = null, val toolUses: Int? = null, val durationMs: Long? = null,
     val startSeq: Long = 0, val endTime: Long? = null,
+    val external: Boolean = false,           // run by a terminal / the desktop app: Relay can watch it, not stop or message it
 ) {
     val running get() = status == "running" || status == "pending"
+    val isWorkflow get() = type == "local_workflow"
     val isAgent get() = type == "local_agent" || subagentType != null
 }
 

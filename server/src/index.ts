@@ -15,6 +15,7 @@ import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, co
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
+import { withFileTasks, runningOutside, fileTaskOutput } from './watch.js';
 import { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
@@ -212,12 +213,18 @@ app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
 
 app.get('/api/sessions/:id/tasks', async (req, reply) => {
   const { id } = req.params as { id: string };
-  return sessions.get(id) ? tasksOf(id, isLive(id)) : reply.code(404).send({ error: 'not found' });
+  const s = sessions.get(id);
+  if (!s) return reply.code(404).send({ error: 'not found' });
+  const live = isLive(id);
+  const ev = tasksOf(id, live);
+  // Relay's own CLI reports its tasks as events; anything else running the session only leaves files.
+  return withFileTasks(ev, s.sdk_session_id, !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id), live);
 });
 
 app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {
   const { id, tid } = req.params as { id: string; tid: string };
-  const out = sessions.get(id) && taskOutput(id, tid);
+  const s = sessions.get(id);
+  const out = s && (taskOutput(id, tid) || (s.sdk_session_id && await fileTaskOutput(s.sdk_session_id, tid)));
   return out || reply.code(404).send({ error: 'no output (yet)' });
 });
 
@@ -246,7 +253,15 @@ app.get('/api/search', async (req) => {
   const text = String((req.query as { q?: unknown }).q ?? '').slice(0, 200);
   return search(text).map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length }));
 });
-app.get('/api/sessions', async () => sessions.list().map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length, bg: bgTasks(s.id) })));
+app.get('/api/sessions', async () => {
+  const held = await openElsewhere();
+  return Promise.all(sessions.list().map(async (s) => {
+    const live = isLive(s.id);
+    // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
+    const bg = live || !s.sdk_session_id ? bgTasks(s.id) : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
+    return { ...s, live, waiting: waitingOn(s.id).length, bg };
+  }));
+});
 
 app.get('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };

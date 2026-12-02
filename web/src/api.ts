@@ -26,6 +26,7 @@ export type Task = {
   id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
   status: 'running' | 'completed' | 'failed' | 'killed' | 'pending' | 'paused';
   summary?: string; error?: string; lastTool?: string; tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
+  external?: boolean; // run by a terminal / the desktop app: watch only
 };
 export type TaskOutput = { size: number; truncated: boolean } & (
   { kind: 'text'; text: string } | { kind: 'transcript'; entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] });

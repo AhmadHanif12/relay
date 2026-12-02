@@ -11,7 +11,8 @@ import { buzz, press, soft, spring, Sheet, Skeleton } from '@/motion';
 import * as Icon from '@/icons';
 
 export const useTasks = (base: string, id: string) =>
-  useQuery({ queryKey: [base, 'tasks', id], queryFn: () => relay(base).tasks(id) }).data ?? [];
+  // Polled: work run by a terminal / the desktop app, and a workflow's agents, only leave files (no events to refetch on).
+  useQuery({ queryKey: [base, 'tasks', id], queryFn: () => relay(base).tasks(id), refetchInterval: 10_000 }).data ?? [];
 
 const isAgent = (t: Task) => t.type === 'local_agent' || !!t.subagentType;
 const live = (t: Task) => t.status === 'running' || t.status === 'pending';
@@ -113,14 +114,14 @@ export function TasksSheet({ base, sid, tasks, open, onOpenChange, taskId, setTa
                   initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, transition: { ...spring, delay: 0.05 + Math.min(i, 8) * 0.04 } }}
                   className="flex min-h-16 w-full cursor-pointer items-center gap-3 border-b border-line-soft px-3.5 py-2.5 text-left text-ink last:border-0">
                   <span className={cn('flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-paper', live(t) ? 'text-rust-ink' : 'text-muted')}>
-                    {isAgent(t) ? <Icon.Spark size={17} /> : <Icon.Terminal />}
+                    {isAgent(t) || t.type === 'local_workflow' ? <Icon.Spark size={17} /> : <Icon.Terminal />}
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="truncate text-[14px] font-semibold">{t.description}</span>
-                    <span className="truncate text-[12px] text-muted">{[t.subagentType ?? (isAgent(t) ? 'Agent' : 'Shell'), meta(t)].filter(Boolean).join(' · ')}</span>
+                    <span className="truncate text-[12px] text-muted">{[t.subagentType ?? (t.type === 'local_workflow' ? 'Workflow' : isAgent(t) ? 'Agent' : 'Shell'), meta(t)].filter(Boolean).join(' · ')}</span>
                     {live(t) && t.lastTool && <span className="truncate text-[12px] text-muted">Last: <span className="font-mono">{toolLabel(t.lastTool)}</span></span>}
                   </span>
-                  {live(t) ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending && stop.variables === t.id} /> : <StatusPill status={t.status} />}
+                  {live(t) && !t.external ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending && stop.variables === t.id} /> : <StatusPill status={t.status} />}
                 </motion.div>
               ))}
             </div>
@@ -143,7 +144,7 @@ function Detail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: 
       <div className="-mt-2 flex items-center gap-2 px-4 pb-2">
         <button onClick={onBack} className="flex h-9 shrink-0 items-center gap-1 text-[13.5px] font-medium text-rust-ink"><Icon.Back />Tasks</button>
         <span className="flex-1" />
-        {running ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending} /> : <StatusPill status={t.status} />}
+        {running && !t.external ? <StopButton onClick={() => stop.mutate(t.id)} busy={stop.isPending} /> : <StatusPill status={t.status} />}
       </div>
       <div className="flex flex-col gap-0.5 px-5 pb-3">
         <span className="text-[15px] font-semibold">{t.description}</span>
@@ -164,7 +165,7 @@ function Detail({ base, sid, t, onBack, stop }: { base: string; sid: string; t: 
             {running && data?.kind === 'transcript' && <motion.p animate={{ opacity: [0.4, 1, 0.4] }} transition={{ repeat: Infinity, duration: 1.4 }} className="text-[12.5px] text-muted">Working…</motion.p>}
           </div>
         )}
-      {running && isAgent(t) && <MessageAgent base={base} sid={sid} t={t} />}
+      {running && isAgent(t) && !t.external && <MessageAgent base={base} sid={sid} t={t} />}
     </>
   );
 }

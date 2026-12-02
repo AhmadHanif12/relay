@@ -1,0 +1,41 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const root = mkdtempSync(join(tmpdir(), 'relay-projects-'));
+process.env.RELAY_CLAUDE_PROJECTS = root;
+const { fileTasks, withFileTasks } = await import('./watch.ts');
+
+test('workflows and subagents run outside Relay are read from their files', async () => {
+  const s = join(root, 'p', 'www');
+  const run = join(s, 'subagents', 'workflows', 'wf_1');
+  mkdirSync(run, { recursive: true });
+  mkdirSync(join(s, 'workflows', 'scripts'), { recursive: true });
+  writeFileSync(join(root, 'p', 'www.jsonl'), '{}\n');
+  writeFileSync(join(s, 'workflows', 'scripts', 'probe-wf_1.js'), "export const meta = { name: 'probe', description: 'Check things' }");
+  writeFileSync(join(run, 'journal.jsonl'), [
+    { type: 'launched' }, { type: 'started', agentId: 'a1', label: 'one', phase: 'Scan' }, { type: 'started', agentId: 'a2', label: 'two', phase: 'Scan' },
+    { type: 'result', agentId: 'a1', result: 'ok' }].map((j) => JSON.stringify(j)).join('\n') + '\n');
+  writeFileSync(join(s, 'subagents', 'agent-b1.meta.json'), JSON.stringify({ agentType: 'Explore', description: 'Look around', toolUseId: 'tu1', finished: true }));
+  writeFileSync(join(s, 'subagents', 'agent-b1.jsonl'), '{}\n');
+
+  const t = await fileTasks('www', false);
+  const by = (id: string) => t.find((x) => x.id === id)!;
+  assert.deepEqual([by('wf_1').status, by('wf_1').description, by('wf_1').summary], ['running', 'Check things', '1 of 2 agents done']);
+  assert.deepEqual([by('a1').status, by('a1').description, by('a1').summary], ['completed', 'Scan: one', 'ok']);
+  assert.equal(by('a2').status, 'running');
+  assert.deepEqual([by('b1').status, by('b1').subagentType], ['completed', 'Explore']);
+
+  // Relay's own events already list the subagent (same tool call): no duplicate; while live only workflow agents are added.
+  const merged = await withFileTasks([{ id: 'x', toolUseId: 'tu1', description: 'Look around', backgrounded: false, status: 'completed', startSeq: 1 }], 'www', false);
+  assert.deepEqual(merged.map((x) => x.id).sort(), ['a1', 'a2', 'wf_1', 'x']);
+  assert.deepEqual((await withFileTasks([], 'www', false, true)).map((x) => x.id).sort(), ['a1', 'a2']);
+
+  // Nothing written for a long time and no process holds the session: it was stopped.
+  const old = (Date.now() - 3_600_000) / 1000;
+  utimesSync(join(run, 'journal.jsonl'), old, old);
+  assert.equal((await fileTasks('www', false)).find((x) => x.id === 'wf_1')!.status, 'killed');
+  assert.equal((await fileTasks('www', true)).find((x) => x.id === 'wf_1')!.status, 'running');
+});

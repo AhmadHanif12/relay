@@ -78,7 +78,11 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s
 /** Subagent transcripts are JSONL; turn them into readable entries. Background commands are plain text. */
 export function taskOutput(sessionId: string, taskId: string, bytes = 2_000_000) {
   const path = outputPath(sessionId, taskId);
-  if (!path) return null;
+  return path ? outputOf(path, bytes) : null;
+}
+
+/** A task's output file: JSONL transcripts become readable entries, anything else is text. */
+export function outputOf(path: string, bytes = 2_000_000) {
   const { text, size, truncated } = tail(path, bytes);
   const lines = text.split('\n').filter(Boolean);
   const isJsonl = lines.length > 0 && lines.slice(0, 3).every((l) => l.startsWith('{'));

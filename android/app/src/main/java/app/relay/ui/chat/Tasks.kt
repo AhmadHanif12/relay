@@ -152,12 +152,12 @@ private fun TaskList(tasks: List<BgTask>, onOpen: (BgTask) -> Unit, onStop: (Str
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(t.description.ifEmpty { t.id }, style = Type.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(listOf(t.subagentType ?: if (t.isAgent) "Agent" else "Shell", taskMeta(t)).filter { it.isNotEmpty() }.joinToString(" · "),
+                    Text(listOf(t.subagentType ?: if (t.isWorkflow) "Workflow" else if (t.isAgent) "Agent" else "Shell", taskMeta(t)).filter { it.isNotEmpty() }.joinToString(" · "),
                         style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (t.running && t.lastTool != null) Text("Last: ${t.lastTool}", style = Type.path, maxLines = 1)
                 }
                 Spacer(Modifier.width(8.dp))
-                if (t.running) StopButton { onStop(t.id) } else TaskPill(t)
+                if (t.running && !t.external) StopButton { onStop(t.id) } else TaskPill(t)
             }
         }
     }
@@ -166,7 +166,7 @@ private fun TaskList(tasks: List<BgTask>, onOpen: (BgTask) -> Unit, onStop: (Str
 @Composable
 private fun TaskIcon(t: BgTask) {
     Box(Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(Relay.Paper), contentAlignment = Alignment.Center) {
-        if (t.isAgent) Spark(17.dp) else Glyph(TERMINAL_D, Relay.Muted, 17.dp)
+        if (t.isAgent || t.isWorkflow) Spark(17.dp) else Glyph(TERMINAL_D, Relay.Muted, 17.dp)
     }
 }
 
@@ -230,10 +230,10 @@ private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() 
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(t.description.ifEmpty { t.id }, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(listOf(t.subagentType ?: if (t.isAgent) "Agent" else "Shell", taskMeta(t)).filter { it.isNotEmpty() }.joinToString(" · "), style = Type.small, maxLines = 2)
+                Text(listOf(t.subagentType ?: if (t.isWorkflow) "Workflow" else if (t.isAgent) "Agent" else "Shell", taskMeta(t)).filter { it.isNotEmpty() }.joinToString(" · "), style = Type.small, maxLines = 2)
             }
             Spacer(Modifier.width(8.dp))
-            if (t.running) StopButton(onStop) else TaskPill(t)
+            if (t.running && !t.external) StopButton(onStop) else TaskPill(t)
         }
         val o = out
         Box(Modifier.weight(1f)) { when {
@@ -242,7 +242,7 @@ private fun TaskDetail(api: RelayApi, sessionId: String, t: BgTask, onBack: (() 
             o.kind == "text" -> ShellOutput(o)
             else -> AgentTranscript(t, o)
         } }
-        if (t.isAgent && t.running) MessageAgent(onMessage)
+        if (t.isAgent && t.running && !t.external) MessageAgent(onMessage)
     }
 }
 

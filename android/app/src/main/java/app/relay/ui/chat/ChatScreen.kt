@@ -165,7 +165,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val state by store.state.collectAsState()
     var session by remember(sessionId) { mutableStateOf<Session?>(null) }
     // Re-read every 10s too, so the "open on your computer" warning follows the desktop app / terminal.
-    LaunchedEffect(sessionId, state.settingsBump) { while (true) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it }; delay(10_000) } }
+    // Tasks too: a terminal / the desktop app (or a workflow's agents) only leave files, which send no events.
+    LaunchedEffect(sessionId, state.settingsBump) { while (true) { runCatching { api.session(sessionId) }.getOrNull()?.let { session = it; if (!it.live || store.state.value.tasks.any { t -> t.running }) store.refreshTasks(0) }; delay(10_000) } }
     val parentId = session?.parentId
     val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
