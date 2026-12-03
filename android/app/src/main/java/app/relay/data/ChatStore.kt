@@ -378,6 +378,7 @@ internal fun toolLabel(name: String) = FRIENDLY[name] ?: MCP_NAME.matchEntire(na
 internal fun toolSummary(name: String, input: JsonElement?): String {
     val o = input.obj
     val v = when (name) {
+        "Bash" -> o.str("description")?.takeIf { it.isNotBlank() } // what it's for, as the desktop app shows it
         "AskUserQuestion" -> (o?.get("questions") as? JsonArray)?.firstOrNull().obj.str("question")
         "ExitPlanMode" -> o.str("plan")?.trimStart()?.trimStart('#')
         else -> null

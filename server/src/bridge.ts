@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideEvents, modelAlias, heldOnComputer } from './terminal.js';
-import { ask, cancelAsk, emit, expectEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
+import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
 // A prompt sent from the phone for a session open on the computer then runs in that session itself: one process, one
@@ -156,6 +156,7 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
   if (!s) return;
   if (p.phase === 'start') {
     if (b && p.fromPhone !== undefined) b.fromPhone = p.fromPhone;
+    turnStarting(s.id); // the repo as the turn found it, for the files-changed card at its end
     if (s.status !== 'running') setStatus(s.id, 'running');
     follow(s.id);
     return;
@@ -168,7 +169,7 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
   if (s.status === 'running' || sessions.get(s.id)?.status === 'running') {
     // Notify the phone only when it's in the conversation: it sent the prompt, or the computer said "away".
     if (b?.fromPhone || b?.away) turnEnded(s.id, p.text, !!p.failed);
-    else setStatus(s.id, 'idle');
+    else { turnChanges(s.id); setStatus(s.id, 'idle'); }
   }
   if (b) b.fromPhone = false;
 }

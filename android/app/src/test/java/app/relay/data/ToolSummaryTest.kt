@@ -19,7 +19,8 @@ class ToolSummaryTest {
         assertEquals("pdf", s("Skill", """{"skill":"pdf","args":"x"}"""))
         assertEquals("Ping", s("SendMessage", """{"to":"a1","message":"long","summary":"Ping"}"""))
         assertEquals("b2", s("TaskStop", """{"task_id":"b2"}"""))
-        assertEquals("ls", s("Bash", """{"command":"ls","description":"List"}"""))
+        assertEquals("List", s("Bash", """{"command":"ls","description":"List"}""")) // what it is for, as the desktop app shows
+        assertEquals("ls", s("Bash", """{"command":"ls"}"""))
         assertEquals("Which one?", s("AskUserQuestion", """{"questions":[{"question":"Which one?"}]}"""))
         assertEquals("Fix it", s("ExitPlanMode", """{"plan":"\n# Fix it\nmore"}"""))
         assertEquals("", s("mcp__claude-in-chrome__browser_batch", """{"actions":[{"action":"click"}]}"""))

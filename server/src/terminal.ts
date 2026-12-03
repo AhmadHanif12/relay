@@ -140,6 +140,11 @@ function wrapped(t: string): TranscriptEvent[] | null {
   }
   return null;
 }
+// Recent tool calls by id: a background command's result names only its tool_use, whose description came lines (or a
+// sync) earlier. ponytail: last 500 calls, any session; plenty for a result that follows its call within seconds.
+const calls = new Map<string, any>();
+const remember = (id: string, input: unknown) => { calls.set(id, input); if (calls.size > 500) calls.delete(calls.keys().next().value!); };
+
 const KEPT = ['"type":"user"', '"type":"assistant"', '"type":"system"', '"queued_command"', '"hook_system_message"', '"type":"custom-title"'];
 export function transcriptEvents(raw: string, id: string, notRelay = false): TranscriptEvent[] {
   const ev: TranscriptEvent[] = [];
@@ -165,7 +170,11 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     if (q?.type === 'hook_system_message' && typeof q.content === 'string') { ev.push({ type: 'relay_error', data: { message: q.content } }); continue; }
     // A compaction's summary is for the model; the apps draw the compaction itself (compact_boundary above).
     if (o.isMeta || o.isCompactSummary || !o.message) continue;
-    if (o.type === 'assistant') { ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } }); continue; }
+    if (o.type === 'assistant') {
+      for (const b of Array.isArray(o.message.content) ? o.message.content : []) if (b?.type === 'tool_use' && (b.name === 'Bash' || b.name === 'Agent' || b.name === 'Task')) remember(b.id, b.input);
+      ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
+      continue;
+    }
     const c = o.message.content;
     const text = typeof c === 'string' ? c : Array.isArray(c) && c.length === 1 && c[0]?.type === 'text' ? String(c[0].text) : null;
     if (text?.startsWith('[Request interrupted')) { ev.push({ type: 'result', data: { type: 'result', subtype: 'error_during_execution' } }); continue; }
@@ -179,10 +188,11 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
       ...(imgs.length && { images: imgs.map((b: any) => ({ media_type: b.source.media_type, data: b.source.data })) }) });
     else if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) {
       ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
-      // An agent sent to the background: its card says running (not done) until its task-notification.
-      const r = o.toolUseResult;
-      if (r?.status === 'async_launched' && r.agentId) ev.push({ type: 'system', data: { type: 'system', subtype: 'task_started', task_id: r.agentId,
-        tool_use_id: c.find((b: any) => b?.type === 'tool_result')?.tool_use_id, description: r.description ?? 'Agent', task_type: 'local_agent', is_backgrounded: true } });
+      // An agent or command sent to the background: running (in the tasks sheet, Home, its card) until its task-notification.
+      const r = o.toolUseResult, use = c.find((b: any) => b?.type === 'tool_result')?.tool_use_id;
+      const bg = r?.status === 'async_launched' && r.agentId ? { task_id: r.agentId, description: r.description ?? calls.get(use)?.description ?? 'Agent', task_type: 'local_agent' }
+        : r?.backgroundTaskId ? { task_id: r.backgroundTaskId, description: calls.get(use)?.description ?? calls.get(use)?.command ?? 'Background command', task_type: 'local_bash' } : null;
+      if (bg) ev.push({ type: 'system', data: { type: 'system', subtype: 'task_started', tool_use_id: use, is_backgrounded: true, ...bg } });
     }
   }
   return ev;

@@ -191,13 +191,13 @@ export function setStatus(sessionId: string, status: string) {
 type Snap = { root: string; tree: string } | null;
 const turnBase = new Map<string, Promise<Snap>>();
 
-function turnStarting(sessionId: string) {
+export function turnStarting(sessionId: string) {
   const s = sessions.get(sessionId);
   if (s && s.status !== 'running') turnBase.set(sessionId, snapshotOf(s.cwd));
 }
 
 /** Snapshot again and, if the turn changed files, add a relay_changes card. The new tree is the next queued turn's base. */
-function turnChanges(sessionId: string) {
+export function turnChanges(sessionId: string) {
   const base = turnBase.get(sessionId);
   if (!base) return;
   const next: Promise<Snap> = base.then((b) => b && snapshot(b.root).then((tree) => ({ root: b.root, tree }))).catch(() => null);

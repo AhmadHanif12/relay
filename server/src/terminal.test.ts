@@ -106,6 +106,8 @@ test('what the computer shows beyond prompts and replies: commands, their output
     line({ type: 'attachment', attachment: { type: 'hook_system_message', content: 'Claude Desktop didn\'t respond.' } }),
     line({ type: 'system', subtype: 'api_error', error: { formatted: 'Can\'t reach the API server' }, retryAttempt: 1, maxRetries: 10 }),
     u([{ type: 'tool_result', tool_use_id: 'tu9', content: 'launched' }], { toolUseResult: { status: 'async_launched', agentId: 'ag1', description: 'Look around' } }),
+    line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tb1', name: 'Bash', input: { command: 'npm run dev', description: 'Start dev server', run_in_background: true } }] } }),
+    u([{ type: 'tool_result', tool_use_id: 'tb1', content: 'started' }], { toolUseResult: { backgroundTaskId: 'b1' } }),
     u('<task-notification>\n<task-id>ag1</task-id>\n<status>completed</status>\n<summary>Agent "Look around" finished</summary>\n</task-notification>'),
   ].join('\n');
   const got = transcriptEvents(raw, 's').map((e) => [e.type, e.data.text ?? e.data.title ?? e.data.message?.content ?? e.data.state ?? e.data.subtype ?? e.data.message]);
@@ -121,6 +123,11 @@ test('what the computer shows beyond prompts and replies: commands, their output
     ['relay_error', 'Claude Desktop didn\'t respond.'],
     ['user', 'tool_result'],
     ['system', 'task_started'],
+    ['assistant', [{ type: 'tool_use', id: 'tb1', name: 'Bash', input: { command: 'npm run dev', description: 'Start dev server', run_in_background: true } }]],
+    ['user', 'tool_result'],
+    ['system', 'task_started'],
     ['system', 'task_notification'],
   ]);
+  const shell = transcriptEvents(raw, 's').filter((e) => e.data.subtype === 'task_started').map((e) => [e.data.task_id, e.data.task_type, e.data.description]);
+  assert.deepEqual(shell, [['ag1', 'local_agent', 'Look around'], ['b1', 'local_bash', 'Start dev server']]);
 });

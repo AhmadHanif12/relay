@@ -453,7 +453,7 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-2.5">
             <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input, t.name)}</span>
+            <span className={cn('min-w-0 flex-1 truncate text-muted', t.name === 'Bash' && t.input?.description ? 'text-[13px]' : 'font-mono text-xs')}>{summary(t.input, t.name)}</span>
           </span>
           {linked && (
             <AnimatePresence mode="popLayout" initial={false}>

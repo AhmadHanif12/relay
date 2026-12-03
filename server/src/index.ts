@@ -20,7 +20,7 @@ import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { startAwake } from './awake.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
-import { outsideSessions, openElsewhere, titleTranscript } from './terminal.js';
+import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -266,7 +266,8 @@ app.get('/api/sessions/:id/tasks', async (req, reply) => {
   const s = sessions.get(id);
   if (!s) return reply.code(404).send({ error: 'not found' });
   const live = isLive(id);
-  const ev = tasksOf(id, live);
+  // A terminal or the desktop app holding the session keeps its background work going (its events come from the transcript).
+  const ev = tasksOf(id, live || (!!s.sdk_session_id && heldOnComputer(s.sdk_session_id)));
   // Relay's own CLI reports its tasks as events; anything else running the session only leaves files.
   return withFileTasks(ev, s.sdk_session_id, !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id), live);
 });
@@ -337,6 +338,9 @@ app.get('/api/sessions', async () => {
     const live = isLive(s.id);
     // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
     const out = live || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
+    // Background commands and agents the computer reported in its transcript (files only cover agents and workflows).
+    if (out && held.has(s.sdk_session_id!)) for (const t of tasksOf(s.id))
+      if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
     const bg = out ? out.length : bgTasks(s.id);
     const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
     return { ...s, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) };

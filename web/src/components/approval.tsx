@@ -22,7 +22,8 @@ export const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.match(/^mcp_
 const KEYS = ['title', 'skill', 'summary', 'command', 'file_path', 'pattern', 'url', 'query', 'description', 'to', 'task_id', 'session_id', 'path', 'action', 'prompt', 'text'];
 /** One line for a tool call: the question, the plan's heading, a telling field, else the first short string. Never the whole input. */
 export const summary = (input: any, tool?: string): string => {
-  const first = tool === 'AskUserQuestion' ? input?.questions?.[0]?.question : tool === 'ExitPlanMode' ? input?.plan?.replace(/^\s*#+/, '') : undefined;
+  // Bash: its description says what it's for, as the desktop app shows it; the command is in the card.
+  const first = tool === 'Bash' ? input?.description : tool === 'AskUserQuestion' ? input?.questions?.[0]?.question : tool === 'ExitPlanMode' ? input?.plan?.replace(/^\s*#+/, '') : undefined;
   const v = [first, ...KEYS.map((k) => input?.[k]), ...Object.values(input ?? {}).filter((x) => typeof x === 'string' && x.length <= 200)]
     .find((x) => (typeof x === 'string' && x.trim()) || typeof x === 'number');
   return String(v ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 200) ?? '';
