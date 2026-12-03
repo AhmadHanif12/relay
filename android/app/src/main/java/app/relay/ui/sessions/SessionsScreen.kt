@@ -136,15 +136,22 @@ class SessionsViewModel : ViewModel() {
         byMachine = res
     }
 
+    // Failed loads in a row, per machine. One slow answer (a tailnet path through a relay, a laptop waking up) isn't
+    // "offline": the list stays as it was until a second load in a row fails, and even then stays on screen.
+    private val fails = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
     private suspend fun loadOne(m: Machine): MachineSessions {
         val prev = byMachine[m.id]
         return try {
             val home = prev?.home ?: m.api.home()
             MachineSessions(m.api.sessions().map { it.copy(machineId = m.id) }.filter { it.key !in archived }, null, home)
+                .also { fails.remove(m.id) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            MachineSessions(prev?.sessions, e.message ?: e.javaClass.simpleName, prev?.home)
+            val n = fails.merge(m.id, 1, Int::plus)!!
+            if (n < 2 && prev?.sessions != null) prev
+            else MachineSessions(prev?.sessions, e.message ?: e.javaClass.simpleName, prev?.home)
         }
     }
 
@@ -382,6 +389,14 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
                         }
                         when {
                             st == null -> item("sk/${m.id}") { SkeletonCard(2, Modifier.animateItem()) }
+                            offline && all.isNotEmpty() -> {
+                                item("off/${m.id}") {
+                                    Text("Not answering right now (${st?.error.orEmpty()}). This is the last list it sent.",
+                                        style = Type.small.copy(fontSize = 12.sp, color = Relay.Muted), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.animateItem().padding(start = 4.dp, bottom = 8.dp))
+                                }
+                                folders(m.id, topLevel(all), all, st?.home, 0.dp)
+                            }
                             offline -> item("off/${m.id}") {
                                 Column(Modifier.animateItem().fillMaxWidth().card().padding(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text("Offline", style = Type.body.copy(fontSize = 13.sp, color = Relay.Muted, fontWeight = FontWeight.Medium))
