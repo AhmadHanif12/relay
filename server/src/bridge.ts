@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideEvents, modelAlias, heldOnComputer } from './terminal.js';
-import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
+import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
 // A prompt sent from the phone for a session open on the computer then runs in that session itself: one process, one
@@ -172,6 +172,14 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
     else { turnChanges(s.id); setStatus(s.id, 'idle'); }
   }
   if (b) b.fromPhone = false;
+}
+
+/** The computer's Claude Code wouldn't take a phone prompt (it refuses a mod's input for a while after a Stop there). */
+export function dropped(sdkId: string, text: string, why: string) {
+  const s = sessions.bySdk(sdkId);
+  if (!s) return;
+  forgetEcho(s.id, text.trim());
+  emit(s.id, 'relay_error', { message: `Your computer didn't take "${text.length > 60 ? `${text.slice(0, 60)}…` : text}"${why ? ` (${why})` : ''}. Claude there was just stopped; send it again, or type anything there first.` });
 }
 
 /** The reply as the model writes it (the transcript only has it once a block is done): live-only, like Relay's own. */

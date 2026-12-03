@@ -9,6 +9,7 @@ export type Task = {
   id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
   status: string; activity?: string; summary?: string; error?: string; lastTool?: string;
   tokens?: number; toolUses?: number; durationMs?: number; startSeq: number; endTime?: number;
+  outputFile?: string; // where the computer's Claude Code writes it (after /clear, not under the session's own id)
 };
 
 /** `live` false = the CLI for this session is gone (idle-closed or server restart), so nothing can still be running. */
@@ -24,7 +25,7 @@ export function tasksOf(sessionId: string, live = true): Task[] {
       // A command a subagent or workflow agent runs: part of that agent's work (see its transcript), not its own task.
       if (m.owned_by_subagent) continue;
       t = { id: m.task_id, toolUseId: m.tool_use_id, description: m.description, type: m.task_type, subagentType: m.subagent_type,
-        backgrounded: !!m.is_backgrounded, status: 'running', startSeq: e.seq };
+        backgrounded: !!m.is_backgrounded, status: 'running', startSeq: e.seq, ...(typeof m.output_file === 'string' && { outputFile: m.output_file }) };
       map.set(m.task_id, t);
       continue;
     }
@@ -50,6 +51,12 @@ export function tasksOf(sessionId: string, live = true): Task[] {
   // look busy forever and hold back updates).
   if (listed) for (const t of map.values())
     if ((t.status === 'running' || t.status === 'pending') && t.backgrounded && t.startSeq < listed.seq && !listed.ids.has(t.id)) t.status = 'completed';
+  // A command stopped without a notification (Stop from the phone ends it with TaskStop): its output file says how it ended.
+  for (const t of map.values()) if (t.status === 'running' && t.type === 'local_bash') {
+    const f = t.outputFile && existsSync(t.outputFile) ? t.outputFile : outputPath(sessionId, t.id);
+    const end = f ? tail(f, 200).text.match(/\[(killed|exited with code (\d+))\]\s*$/) : null;
+    if (end) t.status = end[1] === 'killed' ? 'killed' : end[2] === '0' ? 'completed' : 'failed';
+  }
   const list = [...map.values()].reverse();
   if (!live) for (const t of list) if (t.status === 'running' || t.status === 'pending') t.status = 'killed';
   return list;

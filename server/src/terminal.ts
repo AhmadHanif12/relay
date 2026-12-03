@@ -124,7 +124,10 @@ const tag = (t: string, name: string) => t.match(new RegExp(`<${name}>([\\s\\S]*
 const output = (text: string, err = false): TranscriptEvent =>
   ({ type: 'user', data: { type: 'user', message: { role: 'user', content: `<local-command-${err ? 'stderr' : 'stdout'}>${text}</local-command-${err ? 'stderr' : 'stdout'}>` }, parent_tool_use_id: null } });
 /** What the person typed or saw that the transcript keeps in a wrapper: slash commands, `!` commands and their output. */
-function wrapped(t: string): TranscriptEvent[] | null {
+// The terminal's colours (/context draws bars in them); the phone shows plain text.
+const plain = (t: string) => t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+function wrapped(raw: string): TranscriptEvent[] | null {
+  const t = plain(raw);
   const name = tag(t, 'command-name');
   if (name) return [{ type: 'relay_prompt', data: { text: `${name.startsWith('/') ? '' : '/'}${name} ${tag(t, 'command-args')}`.trim(), from: 'user' } }];
   if (t.includes('<bash-input>')) return [{ type: 'relay_prompt', data: { text: `!${tag(t, 'bash-input')}`, from: 'user' } }];
@@ -190,8 +193,8 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
       ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
       // An agent or command sent to the background: running (in the tasks sheet, Home, its card) until its task-notification.
       const r = o.toolUseResult, use = c.find((b: any) => b?.type === 'tool_result')?.tool_use_id;
-      const bg = r?.status === 'async_launched' && r.agentId ? { task_id: r.agentId, description: r.description ?? calls.get(use)?.description ?? 'Agent', task_type: 'local_agent' }
-        : r?.backgroundTaskId ? { task_id: r.backgroundTaskId, description: calls.get(use)?.description ?? calls.get(use)?.command ?? 'Background command', task_type: 'local_bash' } : null;
+      const bg = r?.status === 'async_launched' && r.agentId ? { task_id: r.agentId, description: r.description ?? calls.get(use)?.description ?? 'Agent', task_type: 'local_agent', output_file: r.outputFile }
+        : r?.backgroundTaskId ? { task_id: r.backgroundTaskId, description: calls.get(use)?.description ?? calls.get(use)?.command ?? 'Background command', task_type: 'local_bash', output_file: r.backgroundOutputPath } : null;
       if (bg) ev.push({ type: 'system', data: { type: 'system', subtype: 'task_started', tool_use_id: use, is_backgrounded: true, ...bg } });
     }
   }

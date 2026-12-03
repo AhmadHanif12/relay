@@ -29,7 +29,7 @@ const SELF = 'relay-bridge'
 // ponytail: matched by tool name; two prompts for the same tool at once both go when either call finishes.
 // where: the surface last seen. The desktop app keeps a session's process running after you switch to another session
 // (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
-const my: { conf: Conf | null; turnId?: string; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string } =
+const my: { conf: Conf | null; turnId?: string; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean } =
   { conf: null, fromPhone: false, started: false, asks: new Map() }
 
 /** Takes the phone's cards back: the call was answered here, ran, or its turn ended. */
@@ -121,14 +121,28 @@ async function run($: EngineInterface, cmd: Cmd) {
     return
   }
   if (cmd.kind === 'interrupt') {
-    if (my.turnId !== undefined) await $.turn.abort({ turnId: my.turnId })
+    // Ending the turn sends a command still running to the background (tool.call below stops it, as Esc here would).
+    if (my.turnId !== undefined) { my.stopping = true; await $.turn.abort({ turnId: my.turnId }) }
     return
   }
   my.fromPhone = true
   $.ui.toast('Prompt from your phone')
-  // As if typed here: idle, it starts a turn; mid-turn, it joins the running one after the tool calls under way (as a
-  // prompt typed here mid-turn does), rather than waiting for the turn to end.
-  void $.prompt.submit({ text: cmd.text, asUser: true, ...(my.turnId !== undefined && { wait: false }) })
+  void deliver($, cmd.text)
+}
+
+/** As if typed here: idle, it starts a turn; mid-turn, it joins the running one after the tool calls under way (as a
+ *  prompt typed here mid-turn does). Right after a Stop the session refuses a mod's prompts for a moment: try again,
+ *  and if it still won't take it, the phone hears so instead of showing it as sent. */
+async function deliver($: EngineInterface, text: string) {
+  let why = ''
+  for (const ms of [0, 1000, 3000, 8000]) {
+    if (ms) await new Promise<void>(r => $.clock.after(ms, () => r()))
+    const r = await $.prompt.submit({ text, asUser: true, ...(my.turnId !== undefined && { wait: false }) })
+      .catch((e: unknown) => ({ drop: String((e as Error)?.message ?? e) }))
+    if (!r || !('drop' in r)) return
+    why = String(r.drop)
+  }
+  await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why })
 }
 
 export const register: Register = on => {
@@ -170,6 +184,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       my.turnId = e.turnId
+      my.stopping = false
       void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'start', fromPhone: my.fromPhone })
     }
     return next(e)
@@ -178,6 +193,12 @@ export const register: Register = on => {
   // The dialog here and the phone's card are up together: whichever answers first, the other goes.
   on('tool.call', async ($, e, next) => {
     const r = await next(e)
+    // Stopped from the phone: the command the Stop sent to the background ends (as Esc here would end it), rather than
+    // running on and waking Claude when it's done.
+    const res = (r as { result?: { backgroundTaskId?: string; backgroundedByTurnAbort?: boolean } }).result
+    // Outside this call: from inside the aborted turn's hook it would be refused along with the turn.
+    const id = my.stopping && res?.backgroundedByTurnAbort ? res.backgroundTaskId : undefined
+    if (id) $.clock.after(300, () => void $.tool.call({ tool: 'TaskStop', task_id: id } as never).catch(() => {}))
     if (my.asks.size) await withdraw($, String(e.tool))
     return r
   })

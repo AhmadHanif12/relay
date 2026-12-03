@@ -185,6 +185,12 @@ app.post('/api/bridge/turn', async (req, reply) => {
   await bridge.turn({ session: b.session!, phase: b.phase, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, text: typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined, failed: !!b.failed });
   return { ok: true };
 });
+app.post('/api/bridge/dropped', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; text?: unknown; why?: unknown };
+  if (!sdkId(b.session) || typeof b.text !== 'string') return reply.code(400).send({ error: 'session, text' });
+  bridge.dropped(b.session!, b.text, String(b.why ?? '').slice(0, 300));
+  return { ok: true };
+});
 app.post('/api/bridge/stream', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; text?: unknown; fresh?: unknown };
   if (!sdkId(b.session) || !Array.isArray(b.text)) return reply.code(400).send({ error: 'session, text' });

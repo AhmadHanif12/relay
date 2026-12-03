@@ -245,6 +245,10 @@ export function syncOutside(sessionId: string): Promise<void> {
     if (!ev.length) return;
     if (sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
     for (const e of ev) {
+      // The model the computer runs it on (a session brought in before its first reply guessed one): Relay continues on it.
+      const m = e.type === 'assistant' ? String(e.data.message?.model ?? '') : '';
+      const alias = ['opus', 'sonnet', 'haiku', 'fable'].find((a) => m.includes(a));
+      if (alias && alias !== sessions.get(sessionId)?.model) sessions.update(sessionId, { model: alias });
       if (e.type === 'relay_title') { if (e.data.title !== sessions.get(sessionId)?.title) sessions.update(sessionId, { title: String(e.data.title).slice(0, 120) }); }
       else if (!isEcho(sessionId, e)) emit(sessionId, e.type, withImages(e));
     }
@@ -259,6 +263,7 @@ export const withImages = (e: TranscriptEvent) => (e.images ? { ...e.data, image
 // Prompts the phone sent through the bridge are shown at once; their copy in the transcript is then skipped.
 const echoes = new Map<string, string[]>();
 export const expectEcho = (sessionId: string, text: string) => echoes.set(sessionId, [...(echoes.get(sessionId) ?? []), text].slice(-20));
+export const forgetEcho = (sessionId: string, text: string) => { const l = echoes.get(sessionId), i = l?.indexOf(text) ?? -1; if (i >= 0) l!.splice(i, 1); };
 function isEcho(sessionId: string, e: { type: string; data: unknown }) {
   const list = echoes.get(sessionId);
   const i = e.type === 'relay_prompt' && list ? list.indexOf((e.data as { text: string }).text.trim()) : -1;
