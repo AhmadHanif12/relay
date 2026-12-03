@@ -247,6 +247,10 @@ private fun ServerUpdates(url: String) {
             HorizontalDivider(color = Relay.LineSoft)
             SwitchRow("Update automatically", "Checks every hour; never interrupts running work", s.auto, enabled = !busy) { on -> act { api.setAutoUpdate(on) } }
         }
+        if (s.keepAwake != null) { // null = an older server without it
+            HorizontalDivider(color = Relay.LineSoft)
+            SwitchRow("Keep awake while working", "Stops this computer sleeping while Claude runs; locking is fine", s.keepAwake, enabled = !busy) { on -> act { api.setKeepAwake(on) } }
+        }
     }
 }
 

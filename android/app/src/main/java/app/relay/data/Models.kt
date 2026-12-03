@@ -58,7 +58,7 @@ data class Bridge(val surface: String = "terminal", val running: Boolean = false
  *  managed = false for a source checkout (updated with git, not by Relay). */
 @Serializable
 data class ServerUpdate(
-    val version: String, val managed: Boolean = false, val auto: Boolean = true, val latest: String? = null,
+    val version: String, val managed: Boolean = false, val auto: Boolean = true, val keepAwake: Boolean? = null, val latest: String? = null,
     val available: Boolean = false, val staged: String? = null, val error: String? = null, val installing: Boolean = false,
 )
 
