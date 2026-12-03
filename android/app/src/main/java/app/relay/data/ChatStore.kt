@@ -262,7 +262,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         val running = status?.let { it == "running" } ?: fallbackRunning ?: false
         val items = toItems(events)
         val compacting = running && events.lastOrNull { it.type == "relay_compact" }?.data.obj.str("state") == "running"
-        _state.update { it.copy(items = items, running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
+        _state.update { it.copy(items = items, plan = livePlan(events), running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
     }
 
     private companion object {
@@ -402,12 +402,26 @@ internal fun approvalLine(a: ChatItem.Approval): String {
 }
 private val REPORT_TITLE = Regex("^\\[Sub-session \"(.*)\" \\(")
 
-// Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. Drawn as one card, not tool rows.
+// Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the list
+// (relay_plan events); it's pinned above the composer, not drawn as tool rows.
 private val PLAN_TOOLS = setOf("mcp__ccd_turn__update_plan", "TodoWrite", "TaskCreate", "TaskUpdate")
 private const val WRAP_UP = "mcp__ccd_turn__wrap_up"
 // wrap_up buttons that are desktop-app actions carry no label; these read as a reply. archive/new_session have no chat meaning.
 private val APP_ACTIONS = mapOf("commit" to "Commit", "create_pr" to "Create a PR", "merge" to "Merge", "fix_ci" to "Fix CI",
     "address_comments" to "Address the comments", "resolve_conflicts" to "Resolve the conflicts", "verify" to "Verify")
+
+/** The newest task list among [events] (relay_plan); empty once it's all done and a prompt came after; null if none loaded. */
+internal fun livePlan(events: List<Event>): List<Step>? {
+    var prompted = false
+    for (e in events.asReversed()) {
+        if (e.type == "relay_prompt") prompted = true
+        if (e.type != "relay_plan") continue
+        val steps = (e.data.obj?.get("steps") as? JsonArray).orEmpty().mapNotNull { x ->
+            x.obj?.let { Step(it.str("content").orEmpty(), it.str("status") ?: "pending", it.str("id")) } }
+        return if (prompted && steps.all { it.status == "completed" }) emptyList() else steps
+    }
+    return null
+}
 
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
 internal fun toItems(events: List<Event>): List<ChatItem> {
@@ -417,44 +431,11 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     val approvals = HashMap<String, Int>() // approval id -> index of its card
     val changes = HashMap<Long, Int>() // relay_changes seq -> index of its card
     var planFile: String? = null // last Write to ~/.claude/plans/*, for an ExitPlanMode that arrives without `plan`
-    val steps = mutableListOf<Step>() // the current task list, drawn at items[planAt]
-    var planAt = -1
-    var planOld = false // a prompt came after the card was made
-    var taskIds = 0 // the CLI numbers tasks per session
     var next: ChatItem.Next? = null // shown at the end of its turn, like the desktop app's box
     fun flushNext() { next?.let { items += it }; next = null }
-    fun planCall(name: String, input: JsonObject?) {
-        // A whole new list, or a change after a prompt to a finished list, starts a new card.
-        val whole = name == "TodoWrite" || input?.get("items") is JsonArray
-        if (planAt < 0 || whole || (planOld && steps.all { it.status == "completed" })) {
-            steps.clear()
-            if (whole) (input?.get(if (name == "TodoWrite") "todos" else "items") as? JsonArray).orEmpty()
-                .forEach { x -> steps += Step(x.obj.str("content").orEmpty(), x.obj.str("status") ?: "pending") }
-            planAt = items.size; items += ChatItem.Plan(emptyList()); planOld = false
-        }
-        fun set(i: Int, status: String) { if (i in steps.indices) steps[i] = steps[i].copy(status = status) }
-        if (!whole) when (name) {
-            "mcp__ccd_turn__update_plan" -> {
-                if ((input?.get("advance") as? JsonPrimitive)?.booleanOrNull == true) {
-                    set(steps.indexOfFirst { it.status == "in_progress" }, "completed")
-                    set(steps.indexOfFirst { it.status == "pending" }, "in_progress")
-                }
-                (input?.get("done") as? JsonArray).orEmpty().forEach { n -> (n as? JsonPrimitive)?.intOrNull?.let { set(it - 1, "completed") } }
-                (input?.get("start") as? JsonPrimitive)?.intOrNull?.let { set(it - 1, "in_progress") }
-            }
-            // ponytail: ids counted from TaskCreate calls; read "Task #N created" from the result if the CLI ever skips numbers.
-            "TaskCreate" -> steps += Step(input.str("subject").orEmpty(), "pending", (++taskIds).toString())
-            "TaskUpdate" -> {
-                val i = steps.indexOfFirst { it.id == input.str("taskId") }
-                if (i >= 0 && input.str("status") == "deleted") steps.removeAt(i)
-                else if (i >= 0) steps[i] = steps[i].copy(status = input.str("status") ?: steps[i].status, content = input.str("subject") ?: steps[i].content)
-            }
-        }
-        items[planAt] = ChatItem.Plan(steps.toList())
-    }
     for (e in events) {
         val d = e.data.obj
-        if (e.type == "relay_prompt") { next = next?.copy(open = false); flushNext(); planOld = true }
+        if (e.type == "relay_prompt") { next = next?.copy(open = false); flushNext() }
         when (e.type) {
             "relay_prompt" -> {
                 val t = d.str("text").orEmpty()
@@ -512,9 +493,8 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                             val name = o.str("name").orEmpty()
                             if (name == "mcp__relay__send_file") continue // the relay_file card shows it
                             if (name == "TaskList" || name == "TaskGet") continue // reads the list; nothing to draw
-                            if (name in PLAN_TOOLS) { planCall(name, input.obj); continue }
+                            if (name in PLAN_TOOLS) continue // pinned above the composer (livePlan)
                             if (name == WRAP_UP) {
-                                if (planAt >= 0) { steps.replaceAll { if (it.status == "in_progress") it.copy(status = "completed") else it }; items[planAt] = ChatItem.Plan(steps.toList()) }
                                 val i = input.obj
                                 val actions = (i?.get("actions") as? JsonArray).orEmpty().mapNotNull { a -> a.obj.str("action")?.let { APP_ACTIONS[it] } ?: a.obj.str("label") }
                                 i.str("ask")?.takeIf { it.isNotBlank() }?.let { next = ChatItem.Next(i.str("recap").orEmpty(), it, actions, open = true) }

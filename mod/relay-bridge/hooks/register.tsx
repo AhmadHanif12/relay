@@ -126,8 +126,9 @@ async function run($: EngineInterface, cmd: Cmd) {
   }
   my.fromPhone = true
   $.ui.toast('Prompt from your phone')
-  // Queued until this session is idle, then a turn of its own, as if typed here.
-  void $.prompt.submit({ text: cmd.text, asUser: true })
+  // As if typed here: idle, it starts a turn; mid-turn, it joins the running one after the tool calls under way (as a
+  // prompt typed here mid-turn does), rather than waiting for the turn to end.
+  void $.prompt.submit({ text: cmd.text, asUser: true, ...(my.turnId !== undefined && { wait: false }) })
 }
 
 export const register: Register = on => {

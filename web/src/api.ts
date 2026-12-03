@@ -14,6 +14,7 @@ export type Session = {
   bridge?: Bridge | null; // open on the computer with Relay's mod connected: prompts sent here run there
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
   waiting?: number | string[]; // list rows: count; GET /sessions/:id: pending approval ids
+  plan?: { content: string; status: string; id?: string }[] | null; // GET /sessions/:id: the task list to pin, if any
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
   wf?: number; // of those, workflows
 };

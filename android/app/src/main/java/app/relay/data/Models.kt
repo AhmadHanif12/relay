@@ -31,6 +31,7 @@ data class Session(
     val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
     val wf: Int = 0,                         // of those, workflows
     val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there
+    val plan: List<Step>? = null,            // GET /api/sessions/:id: the task list to pin, if any (older than the loaded page)
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
@@ -186,12 +187,11 @@ sealed interface ChatItem {
     ) : ChatItem
     /** Files one turn changed (relay_changes at [seq]); [done] from relay_changes_done. */
     data class Changes(val seq: Long, val c: TurnChanges, val done: ChangesDone? = null) : ChatItem
-    /** A task list (desktop update_plan, CLI TaskCreate/TaskUpdate, TodoWrite), one card updated in place. */
-    data class Plan(val steps: List<Step>) : ChatItem
     /** The desktop app's next-step box (wrap_up); [open] = no prompt since, so its buttons still answer. */
     data class Next(val recap: String, val ask: String, val actions: List<String>, val open: Boolean) : ChatItem
 }
-data class Step(val content: String, val status: String, val id: String? = null)
+@Serializable
+data class Step(val content: String = "", val status: String = "pending", val id: String? = null)
 /** What find-in-chat matches against: the words a person reads in the row, or null for rows with none. */
 fun ChatItem.findText(): String? = when (this) {
     is ChatItem.User -> text
@@ -201,7 +201,6 @@ fun ChatItem.findText(): String? = when (this) {
     is ChatItem.File -> name
     is ChatItem.Note -> text
     is ChatItem.Tool -> summary
-    is ChatItem.Plan -> steps.joinToString("\n") { it.content }
     is ChatItem.Next -> "$recap\n$ask"
     else -> null
 }
@@ -286,6 +285,7 @@ data class ChatState(
     val hasOlder: Boolean = false,           // history before items[0] not loaded yet (see ChatStore.loadOlder)
     val suggestion: String? = null,          // predicted next prompt after the last turn; cleared by the next prompt
     val head: Int = 0,                       // items prepended by loadOlder; index - head is a stable row key
+    val plan: List<Step>? = null,            // newest relay_plan loaded (empty = finished and moved on); null = none loaded
 )
 
 /** Pending = no result and (as far as we know) still held by the server; else it expired on a restart. */

@@ -1,3 +1,4 @@
+import { nextPlan, planOf, touchesPlan } from './plan.js';
 import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -33,8 +34,11 @@ export function subscribe(sessionId: string, fn: Listener) {
 
 export function emit(sessionId: string, type: string, data: unknown) {
   if (!sessions.get(sessionId)) return; // deleted: a closing CLI's last words go nowhere
+  // The task list it leads to, from the list before it (planOf may rebuild from history, which mustn't include it yet).
+  const plan = type === 'assistant' && touchesPlan(data) ? nextPlan(planOf(sessionId), data) : null;
   const e = events.append(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
+  if (plan) emit(sessionId, 'relay_plan', { steps: plan.steps, n: plan.n });
 }
 
 /** A live-only streaming event (token deltas), never stored. */

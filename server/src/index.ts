@@ -1,3 +1,4 @@
+import { shownPlan } from './plan.js';
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
@@ -351,7 +352,7 @@ app.get('/api/sessions/:id', async (req, reply) => {
   // With the bridge mod connected, prompts run in that copy instead, so it's no longer behind.
   const b = bridge.bridgeInfo(s.sdk_session_id);
   const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
-  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b };
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id) };
 });
 
 app.post('/api/sessions', async (req, reply) => {

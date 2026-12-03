@@ -81,6 +81,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import app.relay.data.Command
 import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
+import app.relay.data.Step
 import app.relay.data.UsageWindow
 import app.relay.data.MODES
 import app.relay.data.ModelInfo
@@ -453,6 +454,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy())) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
         }
+        (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
         session?.bridge?.let { b ->
             Text((if (b.offline) "Open in ${b.where} on your computer, which isn't answering right now (asleep, or reconnecting). What you send waits and runs there when it's back."
                 else "Live in ${b.where} on your computer: what you send runs there, and its work shows here as it happens.") +
@@ -737,38 +739,45 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
-        is ChatItem.Plan -> PlanCard(it, modifier.entrance(fresh))
         is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
     }
 }
 
-/** The session's task list, updated in place; folds to one line once every step is done. */
+/** The task list, pinned above the composer and live: one line (progress + the step under way), tap for every step. */
 @Composable
-private fun PlanCard(p: ChatItem.Plan, modifier: Modifier) {
-    val done = p.steps.count { it.status == "completed" }
-    val finished = done == p.steps.size
+private fun PlanBar(steps: List<Step>) {
+    val done = steps.count { it.status == "completed" }
+    val now = steps.firstOrNull { it.status == "in_progress" } ?: steps.firstOrNull { it.status != "completed" }
     var open by remember { mutableStateOf(false) }
-    Column(modifier.fillMaxWidth().card(14.dp).animateContentSize(Motion.snappy()).padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).then(if (finished) Modifier.pressable { open = !open } else Modifier), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().animateContentSize(Motion.snappy()).padding(horizontal = 14.dp, vertical = 6.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).pressable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
             Text("Tasks", fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink)
             Spacer(Modifier.width(8.dp))
-            Text("$done/${p.steps.size}" + if (finished) " done" else "", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.weight(1f))
-            if (finished) Glyph(CHEVRON, 14.dp, Relay.Muted, Modifier.rotate(if (open) 90f else 0f))
+            Text("$done/${steps.size}" + if (done == steps.size) " done" else "", style = Type.small.copy(fontSize = 13.sp))
+            Spacer(Modifier.width(8.dp))
+            Text(if (open) "" else now?.content.orEmpty(), fontFamily = Inter, fontSize = 13.sp, color = Relay.Body, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Glyph(CHEVRON, 14.dp, Relay.Muted, Modifier.rotate(if (open) 90f else 0f))
         }
-        if (!finished || open) p.steps.forEach { x ->
-            Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
-                Box(Modifier.size(width = 16.dp, height = 19.dp), contentAlignment = Alignment.Center) {
-                    when (x.status) {
-                        "completed" -> Glyph(CHECK, 14.dp, Relay.Ok)
-                        "in_progress" -> Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Rust))
-                        else -> Box(Modifier.size(10.dp).border(1.5.dp, Relay.Faint, CircleShape))
+        Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(Relay.Line)) {
+            Box(Modifier.fillMaxWidth(if (steps.isEmpty()) 0f else done / steps.size.toFloat()).fillMaxHeight().background(Relay.Ok))
+        }
+        if (open) Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()).padding(top = 6.dp)) {
+            steps.forEach { x ->
+                Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
+                    Box(Modifier.size(width = 16.dp, height = 19.dp), contentAlignment = Alignment.Center) {
+                        when (x.status) {
+                            "completed" -> Glyph(CHECK, 14.dp, Relay.Ok)
+                            "in_progress" -> Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Rust))
+                            else -> Box(Modifier.size(10.dp).border(1.5.dp, Relay.Faint, CircleShape))
+                        }
                     }
+                    Spacer(Modifier.width(8.dp))
+                    Text(x.content, fontFamily = Inter, fontSize = 13.5.sp, lineHeight = 19.sp,
+                        fontWeight = if (x.status == "in_progress") FontWeight.Medium else FontWeight.Normal,
+                        color = when (x.status) { "completed" -> Relay.Muted; "in_progress" -> Relay.Ink; else -> Relay.Body },
+                        textDecoration = if (x.status == "completed") TextDecoration.LineThrough else null)
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(x.content, fontFamily = Inter, fontSize = 13.5.sp, lineHeight = 19.sp,
-                    fontWeight = if (x.status == "in_progress") FontWeight.Medium else FontWeight.Normal,
-                    color = when (x.status) { "completed" -> Relay.Muted; "in_progress" -> Relay.Ink; else -> Relay.Body },
-                    textDecoration = if (x.status == "completed") TextDecoration.LineThrough else null)
             }
         }
     }

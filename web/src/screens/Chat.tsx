@@ -26,37 +26,16 @@ import * as Icon from '@/icons';
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
-type Plan = { k: 'plan'; steps: Step[] };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
 type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Plan | Next;
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
 
-// Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. Drawn as one card, not tool rows.
+// Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
+// list (relay_plan events); it's pinned above the composer (PlanBar), not drawn as tool rows.
 const PLAN_TOOLS = /^(mcp__ccd_turn__update_plan|TodoWrite|TaskCreate|TaskUpdate)$/;
 const WRAP_UP = 'mcp__ccd_turn__wrap_up';
 // wrap_up buttons that are desktop-app actions carry no label; these read as a reply. archive/new_session have no chat meaning.
 const APP_ACTIONS: Record<string, string> = { commit: 'Commit', create_pr: 'Create a PR', merge: 'Merge', fix_ci: 'Fix CI', address_comments: 'Address the comments', resolve_conflicts: 'Resolve the conflicts', verify: 'Verify' };
-
-/** A task-list call that replaces the whole list. */
-const wholeList = (name: string, input: any) => name === 'TodoWrite' || Array.isArray(input?.items);
-const listOf = (name: string, input: any): Step[] =>
-  ((name === 'TodoWrite' ? input?.todos : input?.items) ?? []).map((x: any) => ({ content: String(x.content ?? ''), status: String(x.status ?? 'pending') }));
-/** Applies one change (advance, done/start, TaskCreate/TaskUpdate) to the list in place. ids: the CLI numbers tasks per session. */
-function planStep(steps: Step[], name: string, input: any, ids: { n: number }) {
-  const at = (n: number) => steps[n - 1];
-  if (name === 'mcp__ccd_turn__update_plan') {
-    if (input?.advance) { const i = steps.findIndex((x) => x.status === 'in_progress'); if (i >= 0) steps[i].status = 'completed'; const n = steps.find((x) => x.status === 'pending'); if (n) n.status = 'in_progress'; }
-    for (const n of input?.done ?? []) if (at(n)) at(n).status = 'completed';
-    if (input?.start && at(input.start)) at(input.start).status = 'in_progress';
-  }
-  // ponytail: ids counted from TaskCreate calls; read "Task #N created" from the result if the CLI ever skips numbers.
-  if (name === 'TaskCreate') steps.push({ content: input?.subject ?? '', status: 'pending', id: String(++ids.n) });
-  if (name === 'TaskUpdate') {
-    const t = steps.find((x) => x.id === String(input?.taskId));
-    if (t && input.status === 'deleted') steps.splice(steps.indexOf(t), 1);
-    else if (t) Object.assign(t, input.status && { status: input.status }, input.subject && { content: input.subject });
-  }
-}
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => !(b.type === 'image' && b.file)).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -81,12 +60,10 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const children = new Map<string, Child>();
   const approvals = new Map<string, Approval>();
   const changes = new Map<number, Changes>();
-  let plan: Plan | null = null, planOld = false; // planOld: a prompt came after the card was made
-  const ids = { n: 0 };
   let next: Next | null = null; // shown at the end of its turn, like the desktop app's box
   const flush = () => { if (next) items.push(next); next = null; };
   for (const { type, data, seq } of events) {
-    if (type === 'relay_prompt') { if (next) next.open = false; flush(); planOld = true; }
+    if (type === 'relay_prompt') { if (next) next.open = false; flush(); }
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
@@ -110,17 +87,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
         else if (b.type === 'text' && b.text.trim()) items.push({ k: 'text', text: b.text });
         else if (b.type === 'tool_use' && b.name === 'mcp__relay__send_file') { /* shown by the relay_file card */ }
         else if (b.type === 'tool_use' && /^Task(List|Get)$/.test(b.name)) { /* reads the list; nothing to draw */ }
-        else if (b.type === 'tool_use' && PLAN_TOOLS.test(b.name)) {
-          // One card per list, updated in place; a whole new list, or a change after a prompt to a finished list, starts a new card.
-          const whole = wholeList(b.name, b.input);
-          if (!plan || whole || (planOld && plan.steps.every((x) => x.status === 'completed'))) {
-            plan = { k: 'plan', steps: whole ? listOf(b.name, b.input) : [] };
-            planOld = false;
-            items.push(plan);
-          }
-          if (!whole) planStep(plan.steps, b.name, b.input, ids);
-        } else if (b.type === 'tool_use' && b.name === WRAP_UP) {
-          for (const x of plan?.steps ?? []) if (x.status === 'in_progress') x.status = 'completed'; // wrap_up checks the list off
+        else if (b.type === 'tool_use' && PLAN_TOOLS.test(b.name)) { /* pinned PlanBar */ }
+        else if (b.type === 'tool_use' && b.name === WRAP_UP) {
           const actions = (b.input?.actions ?? []).map((a: any) => (a.action ? APP_ACTIONS[a.action] : a.label)).filter(Boolean);
           if (b.input?.ask) next = { k: 'next', recap: String(b.input.recap ?? ''), ask: String(b.input.ask), actions, open: true };
         }
@@ -153,7 +121,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
 /** What find-in-chat matches: the words a person reads in the row. */
 const findText = (it: Item): string | undefined =>
   it.k === 'user' || it.k === 'text' || it.k === 'note' ? it.text : it.k === 'report' ? `${it.title}\n${it.text}`
-    : it.k === 'plan' ? it.steps.map((x) => x.content).join('\n') : it.k === 'next' ? `${it.recap}\n${it.ask}`
+    : it.k === 'next' ? `${it.recap}\n${it.ask}`
     : it.k === 'file' ? it.name : it.k === 'child' ? `${it.title}\n${it.summary ?? ''}` : it.k === 'tool' ? `${it.name} ${typeof it.input === 'object' ? Object.values(it.input ?? {}).filter((x) => typeof x === 'string').join(' ') : ''}` : undefined;
 
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
@@ -184,6 +152,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const [tool, setTool] = useState<'changes' | 'preview' | null>(null);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
+  const plan = useMemo(() => (mine ? livePlan(events, session?.plan) : null), [events, mine, session?.plan]);
   const compacting = running && mine && [...events].reverse().find((e) => e.type === 'relay_compact')?.data.state === 'running';
   // Suggested next prompt: the latest one, until the user sends something.
   const last = mine ? [...events].reverse().find((e) => e.type === 'prompt_suggestion' || e.type === 'relay_prompt') : undefined;
@@ -374,6 +343,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       <AnimatePresence>
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
+      {plan && <PlanBar steps={plan} />}
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.bridge && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-muted">
         {session.bridge.offline
@@ -460,7 +430,6 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
-  if (it.k === 'plan') return <motion.div {...enter}><PlanCard p={it} /></motion.div>;
   if (it.k === 'next') return <motion.div {...enter}><NextCard n={it} base={ac.base} sid={ac.sid} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
@@ -845,22 +814,36 @@ function ReportNote({ title, text }: { title: string; text: string }) {
   );
 }
 
-/** The session's task list, updated in place; folds to one line once every step is done. */
-function PlanCard({ p }: { p: Plan }) {
-  const done = p.steps.filter((x) => x.status === 'completed').length;
-  const finished = done === p.steps.length;
+/** The session's latest task list: the newest relay_plan loaded, else the one the server sent with the session (older
+ *  than the loaded page). A finished list goes once the user has sent another prompt. */
+function livePlan(events: RelayEvent[], fallback?: Step[] | null): Step[] | null {
+  for (let i = events.length - 1, prompted = false; i >= 0; i--) {
+    const e = events[i];
+    if (e.type === 'relay_prompt') prompted = true;
+    if (e.type !== 'relay_plan') continue;
+    const steps: Step[] = e.data.steps ?? [];
+    return steps.length && !(prompted && steps.every((x) => x.status === 'completed')) ? steps : null;
+  }
+  return fallback?.length ? fallback : null;
+}
+
+/** The task list, pinned above the composer and live: one line (progress + the step under way), tap for every step. */
+function PlanBar({ steps }: { steps: Step[] }) {
   const [open, setOpen] = useState(false);
-  const shown = !finished || open;
+  const done = steps.filter((x) => x.status === 'completed').length;
+  const now = steps.find((x) => x.status === 'in_progress') ?? (done < steps.length ? steps.find((x) => x.status !== 'completed') : undefined);
   return (
-    <div className="rounded-[14px] border border-line bg-surface px-3 py-2">
-      <button onClick={() => setOpen(!open)} disabled={!finished} aria-expanded={shown} className="flex min-h-8 w-full items-center gap-2 text-left text-[13px]">
+    <div className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-1.5">
+      <button onClick={() => { buzz(10); setOpen(!open); }} aria-expanded={open} className="flex min-h-9 w-full items-center gap-2 text-left text-[13px]">
         <span className="font-semibold text-ink">Tasks</span>
-        <span className="text-muted">{done}/{p.steps.length}{finished && ' done'}</span>
-        {finished && <motion.span className="ml-auto text-muted" animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>}
+        <span className="shrink-0 text-muted">{done}/{steps.length}{done === steps.length && ' done'}</span>
+        {now && !open && <span className="min-w-0 flex-1 truncate text-body">{now.content}</span>}
+        <motion.span className="ml-auto shrink-0 text-muted" animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>
       </button>
-      {shown && (
-        <ol className="flex flex-col gap-1 pb-1">
-          {p.steps.map((x, i) => (
+      <div className="h-[3px] overflow-hidden rounded-full bg-line"><motion.div className="h-full bg-ok" animate={{ width: `${(done / steps.length) * 100}%` }} /></div>
+      {open && (
+        <ol className="flex max-h-[40vh] flex-col gap-1 overflow-y-auto pb-1 pt-2">
+          {steps.map((x, i) => (
             <li key={i} className="flex items-start gap-2 text-[13.5px] leading-[1.4]">
               <span className="flex h-[19px] w-4 shrink-0 items-center justify-center">
                 {x.status === 'completed' ? <span className="text-ok"><Icon.Check /></span>
