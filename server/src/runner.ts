@@ -335,7 +335,8 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
     ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
        ...(body ? [{ type: 'text' as const, text: body }] : [])]
     : body;
-  r.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null });
+  // origin human: the desktop app draws a prompt's bubble only for human turns; without it, a prompt sent from the phone is invisible there.
+  r.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, ...(from === 'user' && { origin: { kind: 'human' as const } }) });
 }
 
 /** Deletes a session and its sub-sessions for good: stops them, drops their history, images and Claude Code transcripts. */
