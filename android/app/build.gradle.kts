@@ -14,8 +14,8 @@ android {
         applicationId = "app.relay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.1.44"
+        versionCode = 46
+        versionName = "0.1.45"
         // Seed machine for updaters from <=0.1.3. Set relay.legacyUrl in ~/.gradle/gradle.properties or local.properties (not in git).
         val legacyUrl = (findProperty("relay.legacyUrl") as String?)
             ?: rootProject.file("local.properties").takeIf { it.exists() }
