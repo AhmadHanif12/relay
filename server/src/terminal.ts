@@ -119,31 +119,70 @@ export async function outsideEvents(s: Outside) {
  * Images pasted into a prompt come back in `images` (base64) for the caller to store as uploads.
  */
 export type TranscriptEvent = { type: string; data: any; images?: { media_type: string; data: string }[] };
+const tag = (t: string, name: string) => t.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim() ?? '';
+/** Command output, as the apps draw it (a monospace note): a user line with the CLI's own wrapper. */
+const output = (text: string, err = false): TranscriptEvent =>
+  ({ type: 'user', data: { type: 'user', message: { role: 'user', content: `<local-command-${err ? 'stderr' : 'stdout'}>${text}</local-command-${err ? 'stderr' : 'stdout'}>` }, parent_tool_use_id: null } });
+/** What the person typed or saw that the transcript keeps in a wrapper: slash commands, `!` commands and their output. */
+function wrapped(t: string): TranscriptEvent[] | null {
+  const name = tag(t, 'command-name');
+  if (name) return [{ type: 'relay_prompt', data: { text: `${name.startsWith('/') ? '' : '/'}${name} ${tag(t, 'command-args')}`.trim(), from: 'user' } }];
+  if (t.includes('<bash-input>')) return [{ type: 'relay_prompt', data: { text: `!${tag(t, 'bash-input')}`, from: 'user' } }];
+  if (t.includes('<bash-stdout>') || t.includes('<bash-stderr>')) {
+    const out = tag(t, 'bash-stdout'), err = tag(t, 'bash-stderr');
+    return [...(out ? [output(out)] : []), ...(err ? [output(err, true)] : [])];
+  }
+  if (/^\s*<local-command-(stdout|stderr)>/.test(t)) return [{ type: 'user', data: { type: 'user', message: { role: 'user', content: t }, parent_tool_use_id: null } }];
+  // A background agent or command finished: the task list (tasks.ts) folds this like Relay's own CLI reports it.
+  if (t.includes('<task-notification>')) {
+    const id = tag(t, 'task-id');
+    return id ? [{ type: 'system', data: { type: 'system', subtype: 'task_notification', task_id: id, tool_use_id: tag(t, 'tool-use-id') || undefined, status: tag(t, 'status') || 'completed', summary: tag(t, 'summary') } }] : [];
+  }
+  return null;
+}
+const KEPT = ['"type":"user"', '"type":"assistant"', '"type":"system"', '"queued_command"', '"hook_system_message"', '"type":"custom-title"'];
 export function transcriptEvents(raw: string, id: string, notRelay = false): TranscriptEvent[] {
   const ev: TranscriptEvent[] = [];
   for (const line of raw.split('\n')) {
-    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"'))) continue;
+    if (!line || !KEPT.some((k) => line.includes(k))) continue;
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
     if (o.isSidechain || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
+    // Renamed on the computer (/rename, the desktop app's rename): the caller retitles the session.
+    if (o.type === 'custom-title') { if (o.customTitle) ev.push({ type: 'relay_title', data: { title: o.customTitle } }); continue; }
+    if (o.type === 'system') {
+      if (o.subtype === 'compact_boundary') ev.push({ type: 'relay_compact', data: { state: 'success' } });
+      else if (o.subtype === 'local_command' && typeof o.content === 'string') ev.push(...(wrapped(o.content) ?? []));
+      else if (o.subtype === 'api_error' && o.retryAttempt >= (o.maxRetries ?? 10)) ev.push({ type: 'relay_error', data: { message: o.error?.formatted ?? o.error?.message ?? 'API error' } });
+      continue;
+    }
     // Typed while a turn ran: Claude Code folds it into that turn and records it as a queued_command, never a user line.
     const q = o.type === 'attachment' ? o.attachment : null;
     if (q?.type === 'queued_command') {
       if (q.origin?.kind === 'human' && q.commandMode === 'prompt' && typeof q.prompt === 'string' && q.prompt.trim()) ev.push({ type: 'relay_prompt', data: { text: q.prompt, from: 'user' } });
       continue;
     }
-    if (o.isMeta || !o.message) continue;
-    if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
-    else {
-      const c = o.message.content;
-      const imgs = Array.isArray(c) && !c.some((b) => b?.type === 'tool_result')
-        ? c.filter((b) => b?.type === 'image' && b.source?.type === 'base64' && typeof b.source.data === 'string') : [];
-      // An image sent without words is still a prompt; words that are a wrapper (command output…) never are.
-      const t = promptText(c) ?? (imgs.length && !c.some((b: any) => b?.type === 'text') ? '' : null);
-      if (t !== null) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' },
-        ...(imgs.length && { images: imgs.map((b: any) => ({ media_type: b.source.media_type, data: b.source.data })) }) });
-      else if (Array.isArray(o.message.content) && o.message.content.some((b: any) => b?.type === 'tool_result'))
-        ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
+    if (q?.type === 'hook_system_message' && typeof q.content === 'string') { ev.push({ type: 'relay_error', data: { message: q.content } }); continue; }
+    // A compaction's summary is for the model; the apps draw the compaction itself (compact_boundary above).
+    if (o.isMeta || o.isCompactSummary || !o.message) continue;
+    if (o.type === 'assistant') { ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } }); continue; }
+    const c = o.message.content;
+    const text = typeof c === 'string' ? c : Array.isArray(c) && c.length === 1 && c[0]?.type === 'text' ? String(c[0].text) : null;
+    if (text?.startsWith('[Request interrupted')) { ev.push({ type: 'result', data: { type: 'result', subtype: 'error_during_execution' } }); continue; }
+    const w = text !== null && isWrapper(text) ? wrapped(text) : null;
+    if (w) { ev.push(...w); continue; }
+    const imgs = Array.isArray(c) && !c.some((b) => b?.type === 'tool_result')
+      ? c.filter((b) => b?.type === 'image' && b.source?.type === 'base64' && typeof b.source.data === 'string') : [];
+    // An image sent without words is still a prompt; words that are a wrapper (command output…) never are.
+    const t = promptText(c) ?? (imgs.length && !c.some((b: any) => b?.type === 'text') ? '' : null);
+    if (t !== null) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' },
+      ...(imgs.length && { images: imgs.map((b: any) => ({ media_type: b.source.media_type, data: b.source.data })) }) });
+    else if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) {
+      ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
+      // An agent sent to the background: its card says running (not done) until its task-notification.
+      const r = o.toolUseResult;
+      if (r?.status === 'async_launched' && r.agentId) ev.push({ type: 'system', data: { type: 'system', subtype: 'task_started', task_id: r.agentId,
+        tool_use_id: c.find((b: any) => b?.type === 'tool_result')?.tool_use_id, description: r.description ?? 'Agent', task_type: 'local_agent', is_backgrounded: true } });
     }
   }
   return ev;

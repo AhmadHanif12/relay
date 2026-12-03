@@ -69,7 +69,7 @@ async function load(sdkId: string, mode: string) {
   const rid = randomUUID();
   sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: mode, effort: null, compact_window: null, title: o.title });
   sessions.update(rid, { sdk_session_id: o.id });
-  for (const e of await outsideEvents(o)) events.append(rid, e.type, withImages(e));
+  for (const e of await outsideEvents(o)) if (e.type !== 'relay_title') events.append(rid, e.type, withImages(e)); // the title is o's
   sessions.setSynced(rid, (await stat(o.file)).size); // later additions are picked up from here
   return sessions.get(rid)!;
 }

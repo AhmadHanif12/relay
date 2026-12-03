@@ -11,7 +11,12 @@ const { sessions, events } = await import('./db.ts');
 const { emit } = await import('./runner.ts');
 const { shownPlan, planOf } = await import('./plan.ts');
 
-const call = (name: string, input: unknown) => ({ message: { content: [{ type: 'tool_use', id: randomUUID(), name, input }] } });
+/** A task-list call and its result, as the transcript has them. */
+const call = (id: string, name: string, input: unknown, result = 'ok', is_error = false) => {
+  const use = randomUUID();
+  emit(id, 'assistant', { message: { content: [{ type: 'tool_use', id: use, name, input }] } });
+  emit(id, 'user', { message: { content: [{ type: 'tool_result', tool_use_id: use, content: result, ...(is_error && { is_error }) }] } });
+};
 const session = () => {
   const id = randomUUID();
   sessions.create({ id, cwd: tmpdir(), title: 't', model: 'opus', permission_mode: 'default', effort: null, compact_window: null });
@@ -21,45 +26,56 @@ const statuses = (id: string) => shownPlan(id)?.map((s) => `${s.content}:${s.sta
 
 test('CLI tasks: created, updated by id, deleted; a finished list goes once the user moves on', () => {
   const id = session();
-  emit(id, 'assistant', call('TaskCreate', { subject: 'a' }));
-  emit(id, 'assistant', { message: { content: [{ type: 'text', text: 'x' }, { type: 'tool_use', id: 'u', name: 'TaskCreate', input: { subject: 'b' } }] } });
-  emit(id, 'assistant', call('TaskCreate', { subject: 'c' }));
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '1', status: 'in_progress' }));
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '3', status: 'deleted' }));
+  call(id, 'TaskCreate', { subject: 'a' });
+  call(id, 'TaskCreate', { subject: 'b' }, 'Task #2 created successfully: b');
+  call(id, 'TaskCreate', { subject: 'c' });
+  call(id, 'TaskUpdate', { taskId: '1', status: 'in_progress' });
+  call(id, 'TaskUpdate', { taskId: '3', status: 'deleted' });
   assert.deepEqual(statuses(id), ['a:in_progress', 'b:pending']);
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '1', status: 'completed' }));
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '2', status: 'completed' }));
+  call(id, 'TaskUpdate', { taskId: '1', status: 'completed' });
+  call(id, 'TaskUpdate', { taskId: '2', status: 'completed' });
   assert.deepEqual(statuses(id), ['a:completed', 'b:completed'], 'still shown: the user has not moved on');
   emit(id, 'relay_prompt', { text: 'next', from: 'user' });
   assert.equal(shownPlan(id), null);
-  emit(id, 'assistant', call('TaskCreate', { subject: 'd' }));
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '4', status: 'in_progress' }));
+  call(id, 'TaskCreate', { subject: 'd' });
+  call(id, 'TaskUpdate', { taskId: '4', status: 'in_progress' });
   assert.deepEqual(statuses(id), ['d:in_progress'], 'a new list, ids counted on');
   assert.equal(events.after(id, 0).filter((e) => e.type === 'relay_plan').length, 9, 'one event per change');
 });
 
+test('a call that failed (blocked by a hook, rejected) changes nothing; items may come as a JSON string', () => {
+  const id = session();
+  call(id, 'mcp__ccd_turn__update_plan', { items: JSON.stringify([{ content: 'one', status: 'in_progress' }, { content: 'two', status: 'pending' }]) });
+  call(id, 'mcp__ccd_turn__update_plan', { advance: true }, 'PreToolUse hook error: no open task list', true);
+  call(id, 'mcp__ccd_turn__update_plan', { items: [{ content: 'other', status: 'pending' }] }, 'items also needs scope', true);
+  assert.deepEqual(statuses(id), ['one:in_progress', 'two:pending']);
+});
+
 test('desktop update_plan: whole list, advance, done/start, wrap_up ticks the last one', () => {
   const id = session();
-  emit(id, 'assistant', call('mcp__ccd_turn__update_plan', { items: [{ content: 'one', status: 'in_progress' }, { content: 'two', status: 'pending' }, { content: 'three', status: 'pending' }] }));
-  emit(id, 'assistant', call('mcp__ccd_turn__update_plan', { advance: true }));
+  call(id, 'mcp__ccd_turn__update_plan', { items: [{ content: 'one', status: 'in_progress' }, { content: 'two', status: 'pending' }, { content: 'three', status: 'pending' }] });
+  call(id, 'mcp__ccd_turn__update_plan', { advance: true });
   assert.deepEqual(statuses(id), ['one:completed', 'two:in_progress', 'three:pending']);
-  emit(id, 'assistant', call('mcp__ccd_turn__update_plan', { done: [2], start: 3 }));
-  emit(id, 'assistant', call('mcp__ccd_turn__wrap_up', { recap: 'r' }));
+  call(id, 'mcp__ccd_turn__update_plan', { done: [2], start: 3 });
+  call(id, 'mcp__ccd_turn__wrap_up', { recap: 'r' });
   assert.deepEqual(statuses(id), ['one:completed', 'two:completed', 'three:completed']);
 });
 
 test('TodoWrite replaces the list; a subagent\'s list is not the session\'s', () => {
   const id = session();
-  emit(id, 'assistant', call('TodoWrite', { todos: [{ content: 'x', status: 'pending' }] }));
-  emit(id, 'assistant', { ...call('TodoWrite', { todos: [{ content: 'sub', status: 'pending' }] }), parent_tool_use_id: 't1' });
+  call(id, 'TodoWrite', { todos: [{ content: 'x', status: 'pending' }] });
+  emit(id, 'assistant', { message: { content: [{ type: 'tool_use', id: 'sub1', name: 'TodoWrite', input: { todos: [{ content: 'sub', status: 'pending' }] } }] }, parent_tool_use_id: 't1' });
+  emit(id, 'user', { message: { content: [{ type: 'tool_result', tool_use_id: 'sub1', content: 'ok' }] }, parent_tool_use_id: 't1' });
   assert.deepEqual(statuses(id), ['x:pending']);
 });
 
 test('a session brought in before relay_plan existed rebuilds its list from history', () => {
   const id = session();
-  events.append(id, 'assistant', call('TaskCreate', { subject: 'old' }));
-  events.append(id, 'assistant', call('TaskCreate', { subject: 'older' }));
-  assert.deepEqual(planOf(id).steps.map((s) => s.id), ['1', '2']);
-  emit(id, 'assistant', call('TaskUpdate', { taskId: '2', status: 'in_progress' }));
+  for (const [n, subject] of [[7, 'old'], [8, 'older']] as const) {
+    events.append(id, 'assistant', { message: { content: [{ type: 'tool_use', id: `h${n}`, name: 'TaskCreate', input: { subject } }] } });
+    events.append(id, 'user', { message: { content: [{ type: 'tool_result', tool_use_id: `h${n}`, content: `Task #${n} created successfully` }] } });
+  }
+  assert.deepEqual(planOf(id).steps.map((s) => s.id), ['7', '8'], 'ids from the results');
+  call(id, 'TaskUpdate', { taskId: '8', status: 'in_progress' });
   assert.deepEqual(statuses(id), ['old:pending', 'older:in_progress']);
 });

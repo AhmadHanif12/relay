@@ -46,8 +46,8 @@ test('outside sessions: listed, filtered, searched and converted', async () => {
     assert.equal((await outsideSessions('subagent noise', new Set())).length, 0);
 
     const ev = await outsideEvents((await outsideSession('aaa'))!);
-    assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user']);
-    assert.deepEqual(ev[0].data, { text: 'fix the payroll export', from: 'user' });
+    assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'relay_prompt', 'assistant', 'user', 'relay_title']);
+    assert.deepEqual(ev.slice(0, 2).map((e) => e.data.text), ['/clear', 'fix the payroll export']); // a slash command shows as typed
     assert.equal(modelAlias('claude-sonnet-5-5'), 'sonnet');
     assert.equal(modelAlias(null), 'opus');
   } finally { rmSync(root, { recursive: true }); }
@@ -89,4 +89,38 @@ test('a session open in a terminal or the desktop app is found without --resume 
   assert.equal(open.has('crashed'), false);
   assert.equal(open.has('relays-own'), false);
   rmSync(running, { recursive: true, force: true });
+});
+
+test('what the computer shows beyond prompts and replies: commands, their output, compactions, stops, renames, agents', () => {
+  const u = (content: unknown, extra = {}) => line({ type: 'user', message: { role: 'user', content }, ...extra });
+  const raw = [
+    u('<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>sonnet</command-args>'),
+    u('<local-command-stdout>Set model to sonnet</local-command-stdout>'),
+    line({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>## Context Usage</local-command-stdout>' }),
+    u('<bash-input>echo hi</bash-input>'),
+    u('<bash-stdout>hi</bash-stdout><bash-stderr></bash-stderr>'),
+    line({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' }),
+    u('This session is being continued from a previous conversation…', { isCompactSummary: true }),
+    u([{ type: 'text', text: '[Request interrupted by user]' }]),
+    line({ type: 'custom-title', customTitle: 'Payroll v2' }),
+    line({ type: 'attachment', attachment: { type: 'hook_system_message', content: 'Claude Desktop didn\'t respond.' } }),
+    line({ type: 'system', subtype: 'api_error', error: { formatted: 'Can\'t reach the API server' }, retryAttempt: 1, maxRetries: 10 }),
+    u([{ type: 'tool_result', tool_use_id: 'tu9', content: 'launched' }], { toolUseResult: { status: 'async_launched', agentId: 'ag1', description: 'Look around' } }),
+    u('<task-notification>\n<task-id>ag1</task-id>\n<status>completed</status>\n<summary>Agent "Look around" finished</summary>\n</task-notification>'),
+  ].join('\n');
+  const got = transcriptEvents(raw, 's').map((e) => [e.type, e.data.text ?? e.data.title ?? e.data.message?.content ?? e.data.state ?? e.data.subtype ?? e.data.message]);
+  assert.deepEqual(got.map((g) => g[0] === 'user' && Array.isArray(g[1]) ? ['user', 'tool_result'] : g), [
+    ['relay_prompt', '/model sonnet'],
+    ['user', '<local-command-stdout>Set model to sonnet</local-command-stdout>'],
+    ['user', '<local-command-stdout>## Context Usage</local-command-stdout>'],
+    ['relay_prompt', '!echo hi'],
+    ['user', '<local-command-stdout>hi</local-command-stdout>'],
+    ['relay_compact', 'success'],
+    ['result', 'error_during_execution'],
+    ['relay_title', 'Payroll v2'],
+    ['relay_error', 'Claude Desktop didn\'t respond.'],
+    ['user', 'tool_result'],
+    ['system', 'task_started'],
+    ['system', 'task_notification'],
+  ]);
 });
