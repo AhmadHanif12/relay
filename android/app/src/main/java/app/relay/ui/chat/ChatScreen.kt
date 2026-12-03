@@ -143,6 +143,8 @@ import app.relay.ui.theme.Type
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.text.style.TextDecoration
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlin.math.PI
@@ -372,6 +374,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     val hit by animateColorAsState(if (i == foundRow) Relay.RustTint else Color.Transparent, Motion.soft(), label = "hit")
                     androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
                         ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
+                            { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)))
                     }
                 }
@@ -713,7 +716,7 @@ private fun Modifier.entrance(
 
 @Composable
 private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean,
-                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, modifier: Modifier) {
+                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, modifier: Modifier) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
@@ -733,6 +736,55 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
+        is ChatItem.Plan -> PlanCard(it, modifier.entrance(fresh))
+        is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
+    }
+}
+
+/** The session's task list, updated in place; folds to one line once every step is done. */
+@Composable
+private fun PlanCard(p: ChatItem.Plan, modifier: Modifier) {
+    val done = p.steps.count { it.status == "completed" }
+    val finished = done == p.steps.size
+    var open by remember { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().card(14.dp).animateContentSize(Motion.snappy()).padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).then(if (finished) Modifier.pressable { open = !open } else Modifier), verticalAlignment = Alignment.CenterVertically) {
+            Text("Tasks", fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink)
+            Spacer(Modifier.width(8.dp))
+            Text("$done/${p.steps.size}" + if (finished) " done" else "", style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.weight(1f))
+            if (finished) Glyph(CHEVRON, 14.dp, Relay.Muted, Modifier.rotate(if (open) 90f else 0f))
+        }
+        if (!finished || open) p.steps.forEach { x ->
+            Row(Modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.Top) {
+                Box(Modifier.size(width = 16.dp, height = 19.dp), contentAlignment = Alignment.Center) {
+                    when (x.status) {
+                        "completed" -> Glyph(CHECK, 14.dp, Relay.Ok)
+                        "in_progress" -> Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Rust))
+                        else -> Box(Modifier.size(10.dp).border(1.5.dp, Relay.Faint, CircleShape))
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(x.content, fontFamily = Inter, fontSize = 13.5.sp, lineHeight = 19.sp,
+                    fontWeight = if (x.status == "in_progress") FontWeight.Medium else FontWeight.Normal,
+                    color = when (x.status) { "completed" -> Relay.Muted; "in_progress" -> Relay.Ink; else -> Relay.Body },
+                    textDecoration = if (x.status == "completed") TextDecoration.LineThrough else null)
+            }
+        }
+    }
+}
+
+/** The desktop app's next-step box: what's done, one question, and reply buttons while it's still the latest turn. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NextCard(n: ChatItem.Next, modifier: Modifier, onReply: (String) -> Unit) {
+    var sent by remember { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().card(14.dp).padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (n.recap.isNotBlank()) Text(n.recap, style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp))
+        Text(n.ask, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 14.5.sp, color = Relay.Ink)
+        if (n.open && !sent && n.actions.isNotEmpty())
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                n.actions.forEachIndexed { i, a -> Btn(a, primary = i == 0) { sent = true; onReply(a) } }
+            }
     }
 }
 

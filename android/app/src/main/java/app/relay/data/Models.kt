@@ -185,7 +185,12 @@ sealed interface ChatItem {
     ) : ChatItem
     /** Files one turn changed (relay_changes at [seq]); [done] from relay_changes_done. */
     data class Changes(val seq: Long, val c: TurnChanges, val done: ChangesDone? = null) : ChatItem
+    /** A task list (desktop update_plan, CLI TaskCreate/TaskUpdate, TodoWrite), one card updated in place. */
+    data class Plan(val steps: List<Step>) : ChatItem
+    /** The desktop app's next-step box (wrap_up); [open] = no prompt since, so its buttons still answer. */
+    data class Next(val recap: String, val ask: String, val actions: List<String>, val open: Boolean) : ChatItem
 }
+data class Step(val content: String, val status: String, val id: String? = null)
 /** What find-in-chat matches against: the words a person reads in the row, or null for rows with none. */
 fun ChatItem.findText(): String? = when (this) {
     is ChatItem.User -> text
@@ -195,6 +200,8 @@ fun ChatItem.findText(): String? = when (this) {
     is ChatItem.File -> name
     is ChatItem.Note -> text
     is ChatItem.Tool -> summary
+    is ChatItem.Plan -> steps.joinToString("\n") { it.content }
+    is ChatItem.Next -> "$recap\n$ask"
     else -> null
 }
 

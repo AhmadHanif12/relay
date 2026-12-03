@@ -25,8 +25,38 @@ import * as Icon from '@/icons';
 
 type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
+type Step = { content: string; status: string; id?: string };
+type Plan = { k: 'plan'; steps: Step[] };
+type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
 type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes;
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Plan | Next;
+
+// Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. Drawn as one card, not tool rows.
+const PLAN_TOOLS = /^(mcp__ccd_turn__update_plan|TodoWrite|TaskCreate|TaskUpdate)$/;
+const WRAP_UP = 'mcp__ccd_turn__wrap_up';
+// wrap_up buttons that are desktop-app actions carry no label; these read as a reply. archive/new_session have no chat meaning.
+const APP_ACTIONS: Record<string, string> = { commit: 'Commit', create_pr: 'Create a PR', merge: 'Merge', fix_ci: 'Fix CI', address_comments: 'Address the comments', resolve_conflicts: 'Resolve the conflicts', verify: 'Verify' };
+
+/** A task-list call that replaces the whole list. */
+const wholeList = (name: string, input: any) => name === 'TodoWrite' || Array.isArray(input?.items);
+const listOf = (name: string, input: any): Step[] =>
+  ((name === 'TodoWrite' ? input?.todos : input?.items) ?? []).map((x: any) => ({ content: String(x.content ?? ''), status: String(x.status ?? 'pending') }));
+/** Applies one change (advance, done/start, TaskCreate/TaskUpdate) to the list in place. ids: the CLI numbers tasks per session. */
+function planStep(steps: Step[], name: string, input: any, ids: { n: number }) {
+  const at = (n: number) => steps[n - 1];
+  if (name === 'mcp__ccd_turn__update_plan') {
+    if (input?.advance) { const i = steps.findIndex((x) => x.status === 'in_progress'); if (i >= 0) steps[i].status = 'completed'; const n = steps.find((x) => x.status === 'pending'); if (n) n.status = 'in_progress'; }
+    for (const n of input?.done ?? []) if (at(n)) at(n).status = 'completed';
+    if (input?.start && at(input.start)) at(input.start).status = 'in_progress';
+  }
+  // ponytail: ids counted from TaskCreate calls; read "Task #N created" from the result if the CLI ever skips numbers.
+  if (name === 'TaskCreate') steps.push({ content: input?.subject ?? '', status: 'pending', id: String(++ids.n) });
+  if (name === 'TaskUpdate') {
+    const t = steps.find((x) => x.id === String(input?.taskId));
+    if (t && input.status === 'deleted') steps.splice(steps.indexOf(t), 1);
+    else if (t) Object.assign(t, input.status && { status: input.status }, input.subject && { content: input.subject });
+  }
+}
 
 const blockText = (c: any): string =>
   typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => !(b.type === 'image' && b.file)).map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n') : JSON.stringify(c);
@@ -51,7 +81,12 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const children = new Map<string, Child>();
   const approvals = new Map<string, Approval>();
   const changes = new Map<number, Changes>();
+  let plan: Plan | null = null, planOld = false; // planOld: a prompt came after the card was made
+  const ids = { n: 0 };
+  let next: Next | null = null; // shown at the end of its turn, like the desktop app's box
+  const flush = () => { if (next) items.push(next); next = null; };
   for (const { type, data, seq } of events) {
+    if (type === 'relay_prompt') { if (next) next.open = false; flush(); planOld = true; }
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
@@ -74,6 +109,21 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
         if (report) items.push({ k: 'context', report });
         else if (b.type === 'text' && b.text.trim()) items.push({ k: 'text', text: b.text });
         else if (b.type === 'tool_use' && b.name === 'mcp__relay__send_file') { /* shown by the relay_file card */ }
+        else if (b.type === 'tool_use' && /^Task(List|Get)$/.test(b.name)) { /* reads the list; nothing to draw */ }
+        else if (b.type === 'tool_use' && PLAN_TOOLS.test(b.name)) {
+          // One card per list, updated in place; a whole new list, or a change after a prompt to a finished list, starts a new card.
+          const whole = wholeList(b.name, b.input);
+          if (!plan || whole || (planOld && plan.steps.every((x) => x.status === 'completed'))) {
+            plan = { k: 'plan', steps: whole ? listOf(b.name, b.input) : [] };
+            planOld = false;
+            items.push(plan);
+          }
+          if (!whole) planStep(plan.steps, b.name, b.input, ids);
+        } else if (b.type === 'tool_use' && b.name === WRAP_UP) {
+          for (const x of plan?.steps ?? []) if (x.status === 'in_progress') x.status = 'completed'; // wrap_up checks the list off
+          const actions = (b.input?.actions ?? []).map((a: any) => (a.action ? APP_ACTIONS[a.action] : a.label)).filter(Boolean);
+          if (b.input?.ask) next = { k: 'next', recap: String(b.input.recap ?? ''), ask: String(b.input.ask), actions, open: true };
+        }
         else if (b.type === 'tool_use') { const t: Tool = { k: 'tool', id: b.id, name: b.name, input: b.input }; tools.set(b.id, t); items.push(t); }
       }
     } else if (type === 'user' && typeof data.message?.content === 'string') {
@@ -94,6 +144,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
     else if (type === 'result' && data.is_error) items.push({ k: 'note', text: data.result || 'Error', bad: true });
     else if (type === 'relay_error') items.push({ k: 'note', text: data.message, bad: true });
   }
+  flush();
   // A question or plan lives in its approval card; its tool card would just repeat it.
   const asked = new Set([...approvals.values()].filter((a) => /^(AskUserQuestion|ExitPlanMode)$/.test(a.tool)).map((a) => a.toolUseId));
   return items.filter((it) => it.k !== 'tool' || !asked.has(it.id));
@@ -102,6 +153,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
 /** What find-in-chat matches: the words a person reads in the row. */
 const findText = (it: Item): string | undefined =>
   it.k === 'user' || it.k === 'text' || it.k === 'note' ? it.text : it.k === 'report' ? `${it.title}\n${it.text}`
+    : it.k === 'plan' ? it.steps.map((x) => x.content).join('\n') : it.k === 'next' ? `${it.recap}\n${it.ask}`
     : it.k === 'file' ? it.name : it.k === 'child' ? `${it.title}\n${it.summary ?? ''}` : it.k === 'tool' ? `${it.name} ${typeof it.input === 'object' ? Object.values(it.input ?? {}).filter((x) => typeof x === 'string').join(' ') : ''}` : undefined;
 
 // Items already shown once don't replay their entrance when the virtualizer remounts them.
@@ -406,6 +458,8 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
+  if (it.k === 'plan') return <motion.div {...enter}><PlanCard p={it} /></motion.div>;
+  if (it.k === 'next') return <motion.div {...enter}><NextCard n={it} base={ac.base} sid={ac.sid} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
   if (it.k === 'note') return <motion.div {...enter} className={cn('text-center text-[12.5px]', it.bad ? 'text-bad' : 'text-muted')}>{it.text}</motion.div>;
@@ -785,6 +839,58 @@ function ReportNote({ title, text }: { title: string; text: string }) {
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/** The session's task list, updated in place; folds to one line once every step is done. */
+function PlanCard({ p }: { p: Plan }) {
+  const done = p.steps.filter((x) => x.status === 'completed').length;
+  const finished = done === p.steps.length;
+  const [open, setOpen] = useState(false);
+  const shown = !finished || open;
+  return (
+    <div className="rounded-[14px] border border-line bg-surface px-3 py-2">
+      <button onClick={() => setOpen(!open)} disabled={!finished} aria-expanded={shown} className="flex min-h-8 w-full items-center gap-2 text-left text-[13px]">
+        <span className="font-semibold text-ink">Tasks</span>
+        <span className="text-muted">{done}/{p.steps.length}{finished && ' done'}</span>
+        {finished && <motion.span className="ml-auto text-muted" animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>}
+      </button>
+      {shown && (
+        <ol className="flex flex-col gap-1 pb-1">
+          {p.steps.map((x, i) => (
+            <li key={i} className="flex items-start gap-2 text-[13.5px] leading-[1.4]">
+              <span className="flex h-[19px] w-4 shrink-0 items-center justify-center">
+                {x.status === 'completed' ? <span className="text-ok"><Icon.Check /></span>
+                  : x.status === 'in_progress' ? <span className="size-2 rounded-full bg-rust" />
+                  : <span className="size-2.5 rounded-full border-[1.5px] border-dim" />}
+              </span>
+              <span className={cn(x.status === 'completed' ? 'text-muted line-through' : x.status === 'in_progress' ? 'font-medium text-ink' : 'text-body')}>{x.content}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+/** The desktop app's next-step box: what's done, one question, and reply buttons while it's still the latest turn. */
+function NextCard({ n, base, sid }: { n: Next; base: string; sid: string }) {
+  const [sent, setSent] = useState(false);
+  const reply = async (text: string) => {
+    buzz(10); setSent(true);
+    const undo = addPending(text);
+    try { await relay(base).prompt(sid, text); } catch (e) { undo(); setSent(false); toast.error(`Couldn't send: ${(e as Error).message}`); }
+  };
+  return (
+    <div className="flex flex-col gap-2 rounded-[14px] border border-line bg-surface px-3.5 py-3">
+      {n.recap && <p className="text-[13px] leading-[1.45] text-muted">{n.recap}</p>}
+      <p className="text-[14.5px] font-medium text-ink">{n.ask}</p>
+      {n.open && !sent && n.actions.length > 0 && (
+        <div className="flex flex-wrap gap-2 pt-0.5">
+          {n.actions.map((a, i) => <Button key={a} size="default" variant={i ? 'outline' : 'dark'} className="h-9 rounded-full px-3.5 text-[13px]" onClick={() => reply(a)}>{a}</Button>)}
+        </div>
+      )}
     </div>
   );
 }

@@ -8,7 +8,7 @@ const root = mkdtempSync(join(homedir(), '.relay-projects-test-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
 const running = mkdtempSync(join(homedir(), '.relay-sessions-test-'));
 process.env.RELAY_CLAUDE_SESSIONS = running;
-const { outsideSessions, outsideSession, outsideEvents, modelAlias, openElsewhere } = await import('./terminal.ts');
+const { outsideSessions, outsideSession, outsideEvents, transcriptEvents, modelAlias, openElsewhere } = await import('./terminal.ts');
 
 const line = (o: object) => JSON.stringify(o);
 function session(id: string, entrypoint: string, prompt: string, reply: string) {
@@ -51,6 +51,20 @@ test('outside sessions: listed, filtered, searched and converted', async () => {
     assert.equal(modelAlias('claude-sonnet-5-5'), 'sonnet');
     assert.equal(modelAlias(null), 'opus');
   } finally { rmSync(root, { recursive: true }); }
+});
+
+test('images pasted into a prompt come along; wrapped ones and tool results stay out', () => {
+  const img = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBO' } };
+  const user = (content: unknown) => line({ type: 'user', message: { role: 'user', content } });
+  const ev = transcriptEvents([
+    user([img, { type: 'text', text: 'why is this broken?' }]),
+    user([img]), // an image alone
+    user([img, { type: 'text', text: '<system-reminder>x</system-reminder>' }]),
+    user([{ type: 'tool_result', tool_use_id: 't', content: [img] }]),
+  ].join('\n'), 'x');
+  assert.deepEqual(ev.map((e) => [e.type, e.data.text ?? null, e.images?.length ?? 0]),
+    [['relay_prompt', 'why is this broken?', 1], ['relay_prompt', '', 1], ['user', null, 0]]);
+  assert.deepEqual(ev[0].images![0], { media_type: 'image/png', data: 'iVBO' });
 });
 
 test('a session open in a terminal or the desktop app is found without --resume (the registry)', async () => {

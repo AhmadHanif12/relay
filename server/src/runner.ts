@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
-import { transcriptFile, transcriptEvents } from './terminal.js';
+import { transcriptFile, transcriptEvents, type TranscriptEvent } from './terminal.js';
 import { tasksOf } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -239,11 +239,14 @@ export function syncOutside(sessionId: string): Promise<void> {
     const ev = transcriptEvents(buf.subarray(0, end).toString('utf8'), s.sdk_session_id, true);
     if (!ev.length) return;
     if (sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
-    for (const e of ev) if (!isEcho(sessionId, e)) emit(sessionId, e.type, e.data);
+    for (const e of ev) if (!isEcho(sessionId, e)) emit(sessionId, e.type, withImages(e));
   })().catch(() => {}).finally(() => syncing.delete(sessionId));
   syncing.set(sessionId, p);
   return p;
 }
+
+/** A transcript prompt's pasted images, stored as uploads the chat can show. */
+export const withImages = (e: TranscriptEvent) => (e.images ? { ...e.data, images: saveImages(e.images) } : e.data);
 
 // Prompts the phone sent through the bridge are shown at once; their copy in the transcript is then skipped.
 const echoes = new Map<string, string[]>();

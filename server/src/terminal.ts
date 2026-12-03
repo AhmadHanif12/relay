@@ -113,9 +113,13 @@ export async function outsideEvents(s: Outside) {
   return transcriptEvents(await readFile(s.file, 'utf8'), s.id);
 }
 
-/** Transcript lines (JSONL) as Relay events. notRelay: skip lines Relay's own CLI wrote (entrypoint sdk-*). */
-export function transcriptEvents(raw: string, id: string, notRelay = false): { type: string; data: unknown }[] {
-  const ev: { type: string; data: unknown }[] = [];
+/**
+ * Transcript lines (JSONL) as Relay events. notRelay: skip lines Relay's own CLI wrote (entrypoint sdk-*).
+ * Images pasted into a prompt come back in `images` (base64) for the caller to store as uploads.
+ */
+export type TranscriptEvent = { type: string; data: any; images?: { media_type: string; data: string }[] };
+export function transcriptEvents(raw: string, id: string, notRelay = false): TranscriptEvent[] {
+  const ev: TranscriptEvent[] = [];
   for (const line of raw.split('\n')) {
     if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"'))) continue;
     let o: any;
@@ -123,8 +127,13 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): { t
     if (o.isSidechain || o.isMeta || !o.message || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
     if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
     else {
-      const t = promptText(o.message.content);
-      if (t) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' } });
+      const c = o.message.content;
+      const imgs = Array.isArray(c) && !c.some((b) => b?.type === 'tool_result')
+        ? c.filter((b) => b?.type === 'image' && b.source?.type === 'base64' && typeof b.source.data === 'string') : [];
+      // An image sent without words is still a prompt; words that are a wrapper (command output…) never are.
+      const t = promptText(c) ?? (imgs.length && !c.some((b: any) => b?.type === 'text') ? '' : null);
+      if (t !== null) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' },
+        ...(imgs.length && { images: imgs.map((b: any) => ({ media_type: b.source.media_type, data: b.source.data })) }) });
       else if (Array.isArray(o.message.content) && o.message.content.some((b: any) => b?.type === 'tool_result'))
         ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
     }
