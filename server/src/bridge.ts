@@ -90,14 +90,14 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
 }
 
 /** The phone's prompt, for a session a computer holds: queued for its mod. False = no bridge (Relay runs it). */
-export function sendToBridge(sessionId: string, text: string, images: Image[] = []): boolean {
+export function sendToBridge(sessionId: string, text: string, images: Image[] = [], from: 'user' | 'child' = 'user'): boolean {
   const s = sessions.get(sessionId);
   const b = bridgeOf(s?.sdk_session_id);
   if (!s || !b || isLive(sessionId)) return false;
   // Claude Code takes no images in a mod's prompt: name the files instead, Claude reads them.
   const full = [text, ...images.map((i) => `[Image from my phone: ${uploadPath(i)}]`)].filter(Boolean).join('\n\n');
   expectEcho(sessionId, full.trim());
-  emit(sessionId, 'relay_prompt', { text, from: 'user', ...(images.length ? { images } : {}), bridged: b.surface });
+  emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), bridged: b.surface });
   b.queue.push({ id: randomUUID(), kind: 'prompt', text: full });
   b.fromPhone = true; // the turn it starts; the mod confirms with turn start
   b.wake?.();

@@ -12,6 +12,7 @@ import { modelList, knownSkills } from './commands.js';
 import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
+import * as bridge from './bridge.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -310,6 +311,9 @@ function takeNotes(sessionId: string) {
 }
 
 export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
+  // Open in a terminal or the desktop app with the Relay mod: it runs there. Starting our own CLI on it would make a
+  // second copy of the session that drifts from the one on the computer.
+  if (bridge.sendToBridge(sessionId, text, images, from)) return;
   turnStarting(sessionId);
   const note = takeNotes(sessionId);
   if (sessions.get(sessionId)?.agent === 'codex') {

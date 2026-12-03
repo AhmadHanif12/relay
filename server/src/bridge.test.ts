@@ -8,7 +8,7 @@ const projects = mkdtempSync(join(tmpdir(), 'relay-bridge-projects-'));
 process.env.RELAY_CLAUDE_PROJECTS = projects;
 const { sessions, events } = await import('./db.ts');
 const bridge = await import('./bridge.ts');
-const { answerApproval, waitingOn } = await import('./runner.ts');
+const { answerApproval, waitingOn, sendPrompt, isLive } = await import('./runner.ts');
 
 const SDK = '11111111-2222-3333-4444-555555555555';
 sessions.create({ id: 'r1', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
@@ -84,4 +84,12 @@ test('a new computer session reported by several calls at once comes in once', a
   ]);
   const mine = sessions.list().filter((s: any) => s.sdk_session_id === sdk);
   assert.equal(mine.length, 1);
+});
+
+test('every prompt Relay sends (workflow resume, sub-session report) goes to the computer, not a second copy', async () => {
+  await bridge.poll({ session: SDK, surface: 'terminal' }, never);
+  sendPrompt('r1', 'Resume the workflow');
+  assert.equal(isLive('r1'), false, 'no Claude of our own on a session open on the computer');
+  const { cmds } = await bridge.poll({ session: SDK, surface: 'terminal' }, never);
+  assert.ok(cmds.some((c) => c.kind === 'prompt' && c.text === 'Resume the workflow'));
 });
