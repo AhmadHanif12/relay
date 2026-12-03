@@ -32,9 +32,11 @@ test('history pages walk back over drawable events only, slimmed', () => {
   const live = { seq: 1, type: 'user', data: { tool_use_result: 'x', message: { content: 'hi' } } };
   assert.deepEqual(slim(live).data, { message: { content: 'hi' } });
   assert.equal(live.data.tool_use_result, 'x');
-  const thought = { seq: 2, type: 'assistant', data: { message: { content: [{ type: 'thinking', signature: 'x' }, { type: 'text', text: 'hi' }] } } };
-  assert.deepEqual(slim(thought).data, { message: { content: [{ type: 'text', text: 'hi' }] } });
-  assert.equal(thought.data.message.content.length, 2);
+  const thought = { seq: 2, type: 'assistant', data: { message: { content: [{ type: 'thinking', thinking: 'hmm', signature: 'x' },
+    { type: 'thinking', thinking: ' ', signature: 'x' }, { type: 'redacted_thinking', data: 'x' }, { type: 'text', text: 'hi' }] } } };
+  assert.deepEqual(slim(thought).data, { message: { content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'text', text: 'hi' }] } });
+  assert.equal(thought.data.message.content.length, 4);
+  assert.equal(thought.data.message.content[0].signature, 'x');
 });
 
 test('tool-result images become upload files named by content, reused on replay', () => {

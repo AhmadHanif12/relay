@@ -188,12 +188,13 @@ export function removeSession(id: string): number {
 
 /** Wire copy of an event for chat clients: drops what they never draw. A tool result's `tool_use_result` repeats
  * its content, image blocks carry base64 (tool-result images go to uploads and travel as `file`; others are dropped)
- * and thinking blocks carry signatures; together they are most of a long session's bytes.
+ * and thinking blocks carry signatures (thinking text is kept; redacted and empty ones go); together they are most of a long session's bytes.
  * Never mutates `e` (live events are shared with other listeners). */
 export function slim(e: Event): Event {
   const m = (e.data as any)?.message;
   if (e.type === 'assistant' && Array.isArray(m?.content) && m.content.some((b: any) => /thinking/.test(b?.type)))
-    return { ...e, data: { ...(e.data as object), message: { ...m, content: m.content.filter((b: any) => !/thinking/.test(b?.type)) } } };
+    return { ...e, data: { ...(e.data as object), message: { ...m, content: m.content.flatMap((b: any) =>
+      !/thinking/.test(b?.type) ? [b] : b.type === 'thinking' && b.thinking?.trim() ? [{ type: 'thinking', thinking: b.thinking }] : []) } } };
   if (e.type !== 'user') return e;
   const { tool_use_result: _, ...d } = e.data as any;
   const noData = (b: any) => (b?.type === 'image' || b?.type === 'document' ? { type: b.type } : b);

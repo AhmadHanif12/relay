@@ -169,6 +169,8 @@ sealed interface ChatItem {
     /** [images] = upload paths ("/api/uploads/<id>.<ext>"). */
     data class User(val text: String, val images: List<String> = emptyList()) : ChatItem
     data class Text(val text: String) : ChatItem
+    /** Claude's thinking (signature stripped by the server); drawn collapsed. */
+    data class Thinking(val text: String) : ChatItem
     data class Tool(val id: String, val name: String, val summary: String, val inputJson: String, val result: ToolResult?) : ChatItem {
         val isEdit get() = name in setOf("Edit", "Write", "MultiEdit", "NotebookEdit")
     }
