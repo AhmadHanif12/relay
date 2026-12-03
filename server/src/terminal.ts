@@ -122,10 +122,17 @@ export type TranscriptEvent = { type: string; data: any; images?: { media_type: 
 export function transcriptEvents(raw: string, id: string, notRelay = false): TranscriptEvent[] {
   const ev: TranscriptEvent[] = [];
   for (const line of raw.split('\n')) {
-    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"'))) continue;
+    if (!line || !(line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"'))) continue;
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
-    if (o.isSidechain || o.isMeta || !o.message || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
+    if (o.isSidechain || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
+    // Typed while a turn ran: Claude Code folds it into that turn and records it as a queued_command, never a user line.
+    const q = o.type === 'attachment' ? o.attachment : null;
+    if (q?.type === 'queued_command') {
+      if (q.origin?.kind === 'human' && q.commandMode === 'prompt' && typeof q.prompt === 'string' && q.prompt.trim()) ev.push({ type: 'relay_prompt', data: { text: q.prompt, from: 'user' } });
+      continue;
+    }
+    if (o.isMeta || !o.message) continue;
     if (o.type === 'assistant') ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
     else {
       const c = o.message.content;

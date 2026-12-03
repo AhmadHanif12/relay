@@ -67,6 +67,13 @@ test('images pasted into a prompt come along; wrapped ones and tool results stay
   assert.deepEqual(ev[0].images![0], { media_type: 'image/png', data: 'iVBO' });
 });
 
+test('a prompt typed while a turn ran (queued_command) shows; ones a mod or a task queued stay out', () => {
+  const q = (origin: string, prompt: string, commandMode = 'prompt') =>
+    line({ type: 'attachment', attachment: { type: 'queued_command', prompt, commandMode, origin: { kind: origin } } });
+  const ev = transcriptEvents([q('human', "don't release it yet"), q('plugin', 'from the phone'), q('human', '/compact', 'slash'), q('task-notification', 'done')].join('\n'), 'x');
+  assert.deepEqual(ev.map((e) => e.data), [{ text: "don't release it yet", from: 'user' }]);
+});
+
 test('a session open in a terminal or the desktop app is found without --resume (the registry)', async () => {
   const reg = (pid: number, sessionId: string, entrypoint: string) =>
     writeFileSync(join(running, `${pid}.json`), JSON.stringify({ pid, sessionId, entrypoint, kind: 'interactive' }));
