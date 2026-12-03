@@ -42,13 +42,16 @@ export function setAuto(on: boolean) {
   writeFileSync(SETTINGS, JSON.stringify({ ...read(SETTINGS), autoUpdate: on }, null, 2));
   if (on) void tick();
 }
+/** Keep the computer from sleeping while Claude works (awake.ts); lives here beside autoUpdate. */
+export const keepAwake = () => read(SETTINGS).keepAwake !== false;
+export const setKeepAwake = (on: boolean) => writeFileSync(SETTINGS, JSON.stringify({ ...read(SETTINGS), keepAwake: on }, null, 2));
 
 /** What the app shows: staged = downloaded and waiting for nothing to be running. */
 export function status() {
   const cur = read(CURRENT);
   const staged = managed && cur.version && cur.version !== VERSION ? cur.version : null;
   const available = !!state.latest && newer(state.latest, staged ?? VERSION) && !(cur.bad ?? []).includes(state.latest);
-  return { version: VERSION, managed, auto: auto(), latest: state.latest, available, staged, checkedAt: state.checkedAt, error: state.error, installing: state.installing };
+  return { version: VERSION, managed, auto: auto(), keepAwake: keepAwake(), latest: state.latest, available, staged, checkedAt: state.checkedAt, error: state.error, installing: state.installing };
 }
 
 async function get(url: string) {

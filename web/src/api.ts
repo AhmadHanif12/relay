@@ -66,7 +66,7 @@ export type Bridge = { surface: string; running: boolean; away: boolean; offline
 export const bridgeWhere = (b: Bridge) => (b.surface === 'desktop' ? 'the desktop app' : b.surface === 'vscode' ? 'VS Code' : 'a terminal');
 
 /** staged: downloaded, switches over once nothing is running. */
-export type ServerUpdate = { version: string; managed: boolean; auto: boolean; latest: string | null; available: boolean; staged: string | null; checkedAt: number | null; error: string | null; installing: boolean };
+export type ServerUpdate = { version: string; managed: boolean; auto: boolean; keepAwake?: boolean; latest: string | null; available: boolean; staged: string | null; checkedAt: number | null; error: string | null; installing: boolean };
 
 /** API client for one machine; base is its origin ("" or location.origin = same origin). */
 export const relay = (base: string) => {
@@ -104,6 +104,7 @@ export const relay = (base: string) => {
     checkUpdate: () => r<ServerUpdate>('/api/update/check', {}),
     applyUpdate: () => r<ServerUpdate>('/api/update/apply', {}),
     setAutoUpdate: (auto: boolean) => r<ServerUpdate>('/api/update', { auto }, 'PUT'),
+    setKeepAwake: (keepAwake: boolean) => r<ServerUpdate>('/api/update', { keepAwake }, 'PUT'),
     approve: (id: string, aid: string, a: Answer) => r(`/api/sessions/${id}/approvals/${aid}`, a),
     /** Uncommitted changes of the repo holding dir, plus its worktrees. */
     git: (dir: string) => r<Git>(`/api/git?${q({ dir })}`),

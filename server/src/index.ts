@@ -17,6 +17,7 @@ import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
+import { startAwake } from './awake.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, openElsewhere, titleTranscript } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -129,9 +130,11 @@ app.post('/api/update/apply', async (_req, reply) => {
   if (!update.managed) return reply.code(409).send({ error: 'This Relay runs from a source checkout; update it with git.' });
   return update.apply();
 });
-app.put<{ Body: { auto?: unknown } }>('/api/update', async (req, reply) => {
-  if (typeof req.body?.auto !== 'boolean') return reply.code(400).send({ error: 'auto must be true or false' });
-  update.setAuto(req.body.auto);
+app.put<{ Body: { auto?: unknown; keepAwake?: unknown } }>('/api/update', async (req, reply) => {
+  const { auto, keepAwake } = req.body ?? {};
+  if (typeof keepAwake === 'boolean') { update.setKeepAwake(keepAwake); return update.status(); }
+  if (typeof auto !== 'boolean') return reply.code(400).send({ error: 'auto must be true or false' });
+  update.setAuto(auto);
   return update.status();
 });
 // The owner's other computers that are online on the tailnet; the app probes each for Relay to offer one-tap add.
@@ -584,6 +587,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
+startAwake((m) => app.log.warn(m));
 
 // Previews never stop Relay from starting: a failed listener is logged and the API offers the setup fix.
 const listen = (arg: object) => new Promise<void>((ok, fail) => { previews.once('error', fail).listen(arg, () => { previews.off('error', fail); ok(); }); });

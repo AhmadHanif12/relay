@@ -181,6 +181,15 @@ function ServerUpdates({ url }: { url: string }) {
             <input type="checkbox" role="switch" checked={u.auto} disabled={act.isPending} onChange={(e) => act.mutate(() => api.setAutoUpdate(e.target.checked))} className="size-5 accent-[var(--color-clay)]" />
           </label>
         )}
+        {u.keepAwake !== undefined && ( // older servers don't have it
+          <label className="flex min-h-14 cursor-pointer items-center gap-3 px-3.5 py-2.5">
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="text-[14.5px] font-semibold text-ink">Keep awake while working</span>
+              <span className="text-[12.5px] text-muted">Stops this computer sleeping while Claude runs; locking is fine</span>
+            </span>
+            <input type="checkbox" role="switch" checked={u.keepAwake} disabled={act.isPending} onChange={(e) => act.mutate(() => api.setKeepAwake(e.target.checked))} className="size-5 accent-[var(--color-clay)]" />
+          </label>
+        )}
       </div>
     </section>
   );

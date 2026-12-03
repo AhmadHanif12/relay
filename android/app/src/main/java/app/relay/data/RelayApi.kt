@@ -131,6 +131,7 @@ class RelayApi private constructor(val base: String) {
     suspend fun checkUpdate(): ServerUpdate = json.decodeFromString(call("/api/update/check", empty))
     suspend fun applyUpdate(): ServerUpdate = json.decodeFromString(call("/api/update/apply", empty))
     suspend fun setAutoUpdate(on: Boolean): ServerUpdate = json.decodeFromString(call("/api/update", buildJsonObject { put("auto", on) }, "PUT"))
+    suspend fun setKeepAwake(on: Boolean): ServerUpdate = json.decodeFromString(call("/api/update", buildJsonObject { put("keepAwake", on) }, "PUT"))
     // ---- Changes, second opinion, previews ----
     private fun q(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     suspend fun git(dir: String): GitStatus = get("/api/git?dir=" + q(dir))

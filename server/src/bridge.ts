@@ -34,6 +34,8 @@ export function advertise(at: { socket?: string; port?: number }) {
 const alive = (b?: Bridge) => (b && Date.now() - b.seen < ALIVE_MS ? b : null);
 /** The computer session holding this Claude session, if its mod is connected. */
 export const bridgeOf = (sdkId: string | null | undefined) => (sdkId ? alive(bridges.get(sdkId)) : null);
+/** A turn is running in a terminal or the desktop app (keeps the computer awake, see awake.ts). */
+export const bridgeRunning = () => [...bridges.values()].some((b) => b.running && alive(b));
 /**
  * Also one whose mod has gone quiet (a short gap, an older mod in a hidden session) while its process still runs:
  * prompts wait for it rather than start a second copy of the conversation here.
