@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const BAND = {
   plugin: 'relay-bridge',
@@ -78,4 +78,30 @@ test("stays off in Relay's own sessions", async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
   expect(registered).toEqual([])
+})
+
+test('keeps reporting after the app stops showing the session (switched away, screen locked)', async ($, on) => {
+  let shown: string[] = ['desktop']
+  const polls: string[] = []
+  on('session.surfaces', () => ({ value: shown }))
+  on('session.id', () => ({ value: 's1' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('fs.read', () => ({ value: CONF }))
+  on('state.get', () => ({ value: { value: null, version: 1 } }))
+  on('state.set', () => ({ value: { isSet: true as const, version: 2 } }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('http.fetch', (_, e) => {
+    if (String(e.url).endsWith('/api/bridge/poll')) polls.push(JSON.parse(String(e.init?.body)).surface)
+    return { value: { status: 503, ok: false, headers: {}, text: '' } } // busy: the mod asks again in 10 s
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  shown = [] // the app shows another session now
+  await clock.advance(10_000)
+  await clock.advance(10_000)
+  expect(polls.length).toBe(3)
+  expect(polls.every((p) => p === 'desktop')).toBe(true)
 })

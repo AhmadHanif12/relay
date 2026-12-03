@@ -49,7 +49,8 @@ data class MachineInfo(val name: String, val host: String? = null, val home: Str
 
 /** A computer session with Relay's mod connected. surface: terminal | desktop | vscode; away: its approvals come to the phone. */
 @Serializable
-data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false) {
+/** [offline]: open on the computer, its mod not answering right now; prompts wait and run there. */
+data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false) {
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
 

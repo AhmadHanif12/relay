@@ -260,8 +260,9 @@ function isEcho(sessionId: string, e: { type: string; data: unknown }) {
 }
 
 /** Closes Relay's own idle CLI for the session (a computer took it over); a running turn or background task keeps it. */
-export function release(sessionId: string) {
-  if (!runners.has(sessionId) || sessions.get(sessionId)?.status === 'running' || bgTasks(sessionId)) return false;
+// busyElsewhere: the running turn is the computer's (bridge), not this CLI's, so "running" doesn't hold it.
+export function release(sessionId: string, busyElsewhere = false) {
+  if (!runners.has(sessionId) || (!busyElsewhere && sessions.get(sessionId)?.status === 'running') || bgTasks(sessionId)) return false;
   stop(sessionId);
   return true;
 }
@@ -313,21 +314,22 @@ function takeNotes(sessionId: string) {
   return n ? `[Relay: ${n.join(' ')}]\n\n` : '';
 }
 
-export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = []) {
+// shown: the chat already has this prompt (it waited for a computer that went away).
+export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = [], shown = false) {
   // Open in a terminal or the desktop app with the Relay mod: it runs there. Starting our own CLI on it would make a
   // second copy of the session that drifts from the one on the computer.
-  if (bridge.sendToBridge(sessionId, text, images, from)) return;
+  if (!shown && bridge.sendToBridge(sessionId, text, images, from)) return;
   turnStarting(sessionId);
   const note = takeNotes(sessionId);
   if (sessions.get(sessionId)?.agent === 'codex') {
-    emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+    if (!shown) emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
     setStatus(sessionId, 'running');
     void codex.send(sessionId, note + (from === 'user' ? withMentions(text, sessionId) : text), images);
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
-  emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+  if (!shown) emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
   setStatus(sessionId, 'running');
   // Only text the user typed may pull other sessions' transcripts in; reports from sub-sessions stay as written.
   const body = note + (from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text);

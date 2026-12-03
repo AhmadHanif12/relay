@@ -62,7 +62,7 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&');
 
 /** surface: where Claude Code draws it (terminal | desktop | vscode); away: its approvals come to the phone. */
-export type Bridge = { surface: string; running: boolean; away: boolean };
+export type Bridge = { surface: string; running: boolean; away: boolean; offline?: boolean }; // offline: open there, its mod not answering right now
 export const bridgeWhere = (b: Bridge) => (b.surface === 'desktop' ? 'the desktop app' : b.surface === 'vscode' ? 'VS Code' : 'a terminal');
 
 /** staged: downloaded, switches over once nothing is running. */

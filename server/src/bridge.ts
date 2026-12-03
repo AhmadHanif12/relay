@@ -4,8 +4,8 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
-import { outsideSession, outsideEvents, modelAlias } from './terminal.js';
-import { ask, cancelAsk, emit, expectEcho, isLive, partial, release, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
+import { outsideSession, outsideEvents, modelAlias, heldOnComputer } from './terminal.js';
+import { ask, cancelAsk, emit, expectEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
 // A prompt sent from the phone for a session open on the computer then runs in that session itself: one process, one
@@ -34,10 +34,18 @@ export function advertise(at: { socket?: string; port?: number }) {
 const alive = (b?: Bridge) => (b && Date.now() - b.seen < ALIVE_MS ? b : null);
 /** The computer session holding this Claude session, if its mod is connected. */
 export const bridgeOf = (sdkId: string | null | undefined) => (sdkId ? alive(bridges.get(sdkId)) : null);
-/** For the app: where the session is open and what it's doing. */
+/**
+ * Also one whose mod has gone quiet (a short gap, an older mod in a hidden session) while its process still runs:
+ * prompts wait for it rather than start a second copy of the conversation here.
+ */
+const holder = (sdkId: string | null | undefined) => {
+  const b = sdkId ? bridges.get(sdkId) : undefined;
+  return alive(b) ?? (b && heldOnComputer(b.sdkId) ? b : null);
+};
+/** For the app: where the session is open and what it's doing; offline = its mod isn't answering right now. */
 export const bridgeInfo = (sdkId: string | null | undefined) => {
-  const b = bridgeOf(sdkId);
-  return b && { surface: b.surface, running: b.running, away: b.away };
+  const b = holder(sdkId);
+  return b && { surface: b.surface, running: b.running, away: b.away, ...(!alive(b) && { offline: true }) };
 };
 
 /**
@@ -76,7 +84,7 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   Object.assign(b, { seen: Date.now(), surface: p.surface ?? b.surface, cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1 });
   if (p.running !== undefined && p.running !== b.running) await turn({ session: p.session, phase: p.running ? 'start' : 'end' });
   const s = await relaySession(p.session).catch(() => null);
-  if (s && isLive(s.id)) release(s.id); // Relay's own copy of the session steps aside while idle
+  if (s && isLive(s.id)) release(s.id, b.running); // Relay's own copy of the session steps aside while idle
   if (!b.queue.length && !now) {
     await new Promise<void>((done) => {
       const t = setTimeout(done, HOLD_MS);
@@ -93,8 +101,9 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
 /** The phone's prompt, for a session a computer holds: queued for its mod. False = no bridge (Relay runs it). */
 export function sendToBridge(sessionId: string, text: string, images: Image[] = [], from: 'user' | 'child' = 'user'): boolean {
   const s = sessions.get(sessionId);
-  const b = bridgeOf(s?.sdk_session_id);
-  if (!s || !b || isLive(sessionId)) return false;
+  const b = holder(s?.sdk_session_id);
+  // One conversation, one writer: Relay's own idle copy steps aside; only one mid-turn keeps the prompt here.
+  if (!s || !b || (isLive(sessionId) && !release(sessionId, b.running))) return false;
   // Claude Code takes no images in a mod's prompt: name the files instead, Claude reads them.
   const full = [text, ...images.map((i) => `[Image from my phone: ${uploadPath(i)}]`)].filter(Boolean).join('\n\n');
   expectEcho(sessionId, full.trim());
@@ -104,6 +113,19 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
   b.wake?.();
   return true;
 }
+
+// Prompts waiting for a computer whose Claude Code has since quit (app closed, crashed) run here instead: Relay then
+// holds the only copy, so nothing forks, and nothing sent from the phone is lost.
+export function runOrphaned() {
+  for (const b of bridges.values()) {
+    if (alive(b) || !b.queue.some((c) => c.kind === 'prompt') || heldOnComputer(b.sdkId)) continue;
+    const s = sessions.bySdk(b.sdkId);
+    const prompts = b.queue.filter((c) => c.kind === 'prompt');
+    b.queue = [];
+    if (s) for (const c of prompts) sendPrompt(s.id, c.text, 'user', [], true);
+  }
+}
+setInterval(runOrphaned, 10_000).unref();
 
 /** Renamed on the phone: the computer's session runs /rename, so its own title (and the resume lists) match.
  *  False = no mod that can (Relay writes the title into the transcript instead). */

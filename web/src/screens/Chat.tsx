@@ -376,7 +376,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       </AnimatePresence>
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.bridge && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-muted">
-        Live in {bridgeWhere(session.bridge)} on your computer: what you send runs there, and its work shows here as it happens.
+        {session.bridge.offline
+          ? <>Open in {bridgeWhere(session.bridge)} on your computer, which isn't answering right now (asleep, or reconnecting). What you send waits and runs there when it's back.</>
+          : <>Live in {bridgeWhere(session.bridge)} on your computer: what you send runs there, and its work shows here as it happens.</>}
         {session.bridge.away ? ' You\'re away from the computer, so its approvals come here.' : ''}</p>}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}

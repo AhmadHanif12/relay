@@ -27,7 +27,9 @@ const SELF = 'relay-bridge'
 // Module state; a reload starts it over (the poll restarts with session.start's hook only once per load).
 // asks: permission prompts out on the phone, id -> the tool they're about.
 // ponytail: matched by tool name; two prompts for the same tool at once both go when either call finishes.
-const my: { conf: Conf | null; turnId?: string; fromPhone: boolean; started: boolean; asks: Map<string, string> } =
+// where: the surface last seen. The desktop app keeps a session's process running after you switch to another session
+// (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
+const my: { conf: Conf | null; turnId?: string; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string } =
   { conf: null, fromPhone: false, started: false, asks: new Map() }
 
 /** Takes the phone's cards back: the call was answered here, ran, or its turn ended. */
@@ -70,8 +72,11 @@ async function call<T>($: EngineInterface, path: string, body: unknown): Promise
   }
 }
 
+/** Where the session draws, or last drew. Null only if it never drew anywhere: a -p run. */
 async function surface($: EngineInterface) {
-  return (await $.session.surfaces())[0] ?? null
+  const now = (await $.session.surfaces())[0]
+  if (now) my.where = now
+  return my.where ?? null
 }
 
 /** Tells Relay where this session is and what it's doing; Relay holds the answer until it has a command (or 25 s). */
@@ -94,7 +99,7 @@ async function poll($: EngineInterface) {
   let wait = 0
   try {
     const where = await surface($)
-    if (!where) wait = 5000 // a -p run, or the desktop app hasn't attached yet
+    if (!where) wait = 5000 // a -p run, or the desktop app hasn't attached yet (never drawn anywhere)
     else if (!(await report($, where))) wait = 10_000
   } catch {
     wait = 10_000

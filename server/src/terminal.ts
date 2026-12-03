@@ -1,6 +1,7 @@
 // Claude Code sessions started outside Relay (terminal, desktop app, IDE): list, search and bring one into Relay.
 // Claude Code keeps every conversation as ~/.claude/projects/<folder>/<session id>.jsonl; Relay resumes by that id.
 import { appendFile, readdir, readFile, stat } from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { insideRoot } from './fsguard.js';
@@ -173,6 +174,18 @@ export async function openElsewhere(): Promise<Map<string, string>> {
   }
   psCache = { at: Date.now(), map };
   return map;
+}
+
+/** A Claude Code outside Relay (terminal, desktop app) still runs this session, shown on screen or not. Sync: the registry. */
+export function heldOnComputer(sdkId: string): boolean {
+  let names: string[] = [];
+  try { names = readdirSync(RUNNING); } catch { return false; }
+  return names.some((f) => {
+    try {
+      const r = JSON.parse(readFileSync(join(RUNNING, f), 'utf8'));
+      return r.sessionId === sdkId && !String(r.entrypoint ?? '').startsWith('sdk') && alive(r.pid);
+    } catch { return false; }
+  });
 }
 
 /** A file left by a Claude Code that crashed names a process that's gone. */

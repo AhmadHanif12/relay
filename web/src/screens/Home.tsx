@@ -344,7 +344,7 @@ function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder },
             : s.status === 'running' ? <span className="text-[12.5px] text-amber">Working…</span>
             : run && <span className="text-[12.5px] text-amber">{s.bg === 1 ? 'Background task running…' : `${s.bg} background tasks running…`}</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
-          {s.bridge && <span className="text-[12px] text-muted">Live in {bridgeWhere(s.bridge)}</span>}
+          {s.bridge && <span className="text-[12px] text-muted">{s.bridge.offline ? 'Waiting for' : 'Live in'} {bridgeWhere(s.bridge)}</span>}
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
           <span className="rounded-full bg-paper px-2 py-0.5 text-[11.5px] font-medium text-body">{s.agent === 'codex' ? `Codex · ${s.model}` : modelLabel(models, s.model)}</span>

@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-bridge-'));
 const projects = mkdtempSync(join(tmpdir(), 'relay-bridge-projects-'));
 process.env.RELAY_CLAUDE_PROJECTS = projects;
+const registry = mkdtempSync(join(tmpdir(), 'relay-bridge-running-'));
+process.env.RELAY_CLAUDE_SESSIONS = registry;
+process.env.CLAUDE_BIN = '/bin/false'; // a prompt Relay runs itself fails fast instead of starting Claude
 const { sessions, events } = await import('./db.ts');
 const bridge = await import('./bridge.ts');
 const { answerApproval, waitingOn, sendPrompt, isLive } = await import('./runner.ts');
@@ -101,4 +104,30 @@ test('a rename goes to the computer only when its mod can run it', async () => {
   assert.equal(bridge.renameOnComputer('r1', 'New name'), true);
   const { cmds } = await bridge.poll({ session: SDK, surface: 'terminal', v: 2 }, never);
   assert.ok(cmds.some((c) => c.kind === 'rename' && c.title === 'New name'));
+});
+
+test('a computer gone quiet keeps its session: prompts wait for it; once it quits, Relay runs them', async (t) => {
+  const SDK2 = '22222222-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r2', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't2' });
+  sessions.update('r2', { sdk_session_id: SDK2 });
+  const holder = join(registry, '1.json'); // the desktop app's Claude Code for this session, still running
+  writeFileSync(holder, JSON.stringify({ pid: process.pid, sessionId: SDK2, entrypoint: 'claude-desktop' }));
+  await bridge.poll({ session: SDK2, surface: 'desktop' }, never);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 }); // its mod hasn't polled for a minute
+  assert.equal(bridge.sendToBridge('r2', 'still there?'), true, 'waits for the computer, no second copy');
+  assert.equal(isLive('r2'), false);
+  assert.deepEqual(bridge.bridgeInfo(SDK2), { surface: 'desktop', running: false, away: false, offline: true });
+  bridge.runOrphaned();
+  const back = await bridge.poll({ session: SDK2 }, never); // it's back: answered at once, with the prompt
+  assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['still there?']);
+
+  t.mock.timers.tick(60_000); // quiet again
+  assert.equal(bridge.sendToBridge('r2', 'after it quit'), true);
+  rmSync(holder); // the app closed before its mod picked the prompt up
+  bridge.runOrphaned();
+  assert.equal(sessions.get('r2')!.status, 'running', 'Relay runs it now, the only copy left');
+  assert.equal(bridge.sendToBridge('r2', 'next'), false, 'and runs what comes after');
+  const shown = events.page('r2', Number.MAX_SAFE_INTEGER, 50).events.filter((e: any) => e.type === 'relay_prompt');
+  assert.deepEqual(shown.map((e: any) => e.data.text), ['still there?', 'after it quit'], 'each prompt shown once');
+  t.mock.timers.reset();
 });
