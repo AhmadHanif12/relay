@@ -18,8 +18,15 @@ const TOOL_LABEL: Record<string, string> = {
 };
 /** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
 export const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.match(/^mcp__(.+?)__(.+)$/)?.slice(1).join(' · ') ?? name;
-export const summary = (input: any): string => input?.title ??
-  input?.command ?? input?.file_path ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description ?? input?.prompt ?? input?.text ?? JSON.stringify(input ?? {});
+// Input fields that say what a call is about, most telling first.
+const KEYS = ['title', 'skill', 'summary', 'command', 'file_path', 'pattern', 'url', 'query', 'description', 'to', 'task_id', 'session_id', 'path', 'action', 'prompt', 'text'];
+/** One line for a tool call: the question, the plan's heading, a telling field, else the first short string. Never the whole input. */
+export const summary = (input: any, tool?: string): string => {
+  const first = tool === 'AskUserQuestion' ? input?.questions?.[0]?.question : tool === 'ExitPlanMode' ? input?.plan?.replace(/^\s*#+/, '') : undefined;
+  const v = [first, ...KEYS.map((k) => input?.[k]), ...Object.values(input ?? {}).filter((x) => typeof x === 'string' && x.length <= 200)]
+    .find((x) => (typeof x === 'string' && x.trim()) || typeof x === 'number');
+  return String(v ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 200) ?? '';
+};
 
 const pre = 'm-0 max-h-60 overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body';
 
@@ -53,7 +60,7 @@ function Body({ a, home }: { a: Approval; home?: string }) {
 /** One line once settled: "Allowed · Bash ls …", "Denied: reason", "Answered: Blue", "Plan approved". */
 function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
   const r = a.result;
-  const what = `${toolLabel(a.tool)} ${summary(a.input)}`;
+  const what = `${toolLabel(a.tool)} ${summary(a.input, a.tool)}`;
   if (!r) return [`Expired · ${what}`, 'muted'];
   if (r.decision === 'cancelled') return [`Cancelled · ${what}`, 'muted'];
   if (r.decision === 'elsewhere') return [`Answered on the computer · ${what}`, 'muted'];

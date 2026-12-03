@@ -736,6 +736,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Context -> ContextCard(it.report, modifier.entrance(fresh))
         is ChatItem.Child -> ChildCard(it, modifier.entrance(fresh)) { onOpen(it.id) }
         is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
+        is ChatItem.Thinking -> Thinking(it.text, modifier.entrance(fresh))
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
@@ -838,6 +839,21 @@ private fun ReportNote(r: ChatItem.Report, modifier: Modifier) {
         Text((if (open) "▾ " else "▸ ") + "Report from sub-session ${r.title}", Modifier.clip(CircleShape).pressable { open = !open }.padding(horizontal = 10.dp, vertical = 4.dp),
             style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (open) Text(r.text, Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 12.dp, vertical = 9.dp),
+            style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp, color = Relay.Body))
+    }
+}
+
+/** Claude's thinking, one muted line until tapped, as in the desktop app. */
+@Composable
+private fun Thinking(text: String, modifier: Modifier) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().animateContentSize(Motion.snappy())) {
+        Row(Modifier.clip(CircleShape).pressable { open = !open }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Thinking", style = Type.small)
+            Spacer(Modifier.width(4.dp))
+            Glyph(CHEVRON, 14.dp, Relay.Muted, Modifier.rotate(if (open) 90f else 0f))
+        }
+        if (open) Text(text, Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 12.dp, vertical = 9.dp),
             style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp, color = Relay.Body))
     }
 }

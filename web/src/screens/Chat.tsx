@@ -27,7 +27,7 @@ type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: 
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
-type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
+type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
   | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
 
 // Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
@@ -85,6 +85,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
         const report = b.type === 'text' && data.message.model === '<synthetic>' ? parseContextReport(b.text) : null;
         if (report) items.push({ k: 'context', report });
         else if (b.type === 'text' && b.text.trim()) items.push({ k: 'text', text: b.text });
+        else if (b.type === 'thinking' && b.thinking?.trim()) items.push({ k: 'thinking', text: b.thinking });
         else if (b.type === 'tool_use' && b.name === 'mcp__relay__send_file') { /* shown by the relay_file card */ }
         else if (b.type === 'tool_use' && /^Task(List|Get)$/.test(b.name)) { /* reads the list; nothing to draw */ }
         else if (b.type === 'tool_use' && PLAN_TOOLS.test(b.name)) { /* pinned PlanBar */ }
@@ -427,6 +428,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
+  if (it.k === 'thinking') return <motion.div {...enter}><Thinking text={it.text} /></motion.div>;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
@@ -451,7 +453,7 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-2.5">
             <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input)}</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{summary(t.input, t.name)}</span>
           </span>
           {linked && (
             <AnimatePresence mode="popLayout" initial={false}>
@@ -806,6 +808,26 @@ function ReportNote({ title, text }: { title: string; text: string }) {
         {open && (
           <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
             className="w-full overflow-hidden">
+            <div className="rounded-[14px] bg-paper px-3.5 py-2.5"><Markdown text={text} /></div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+/** Claude's thinking, one muted line until tapped, as in the desktop app. */
+function Thinking({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex flex-col gap-2">
+      <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-h-8 items-center gap-1 self-start text-[12.5px] text-muted">
+        Thinking <motion.span animate={{ rotate: open ? 90 : 0 }}><Icon.Chevron /></motion.span>
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
+            className="overflow-hidden">
             <div className="rounded-[14px] bg-paper px-3.5 py-2.5"><Markdown text={text} /></div>
           </motion.div>
         )}

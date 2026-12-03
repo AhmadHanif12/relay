@@ -280,7 +280,9 @@ private fun JsonObject?.str(k: String) = (this?.get(k) as? JsonPrimitive)?.conte
 @OptIn(ExperimentalSerializationApi::class)
 private val pretty = Json { prettyPrint = true; prettyPrintIndent = "  " }
 
-private val SUMMARY_KEYS = listOf("command", "file_path", "pattern", "url", "query", "description", "prompt")
+// Input fields that say what a call is about, most telling first. Same list as web's summary().
+private val SUMMARY_KEYS = listOf("title", "skill", "summary", "command", "file_path", "pattern", "url", "query", "description", "to",
+    "task_id", "session_id", "path", "action", "prompt", "text")
 
 private fun blockText(c: JsonElement?): String = when (c) {
     is JsonPrimitive -> c.contentOrNull.orEmpty()
@@ -369,14 +371,19 @@ internal fun parseContext(md: String): ContextReport? {
 
 private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message session",
     "mcp__relay__read_session" to "Read session")
-internal fun toolLabel(name: String) = FRIENDLY[name] ?: name
-private fun toolSummary(name: String, input: JsonElement?): String {
-    when (name) {
-        "AskUserQuestion" -> ((input.obj?.get("questions") as? JsonArray)?.firstOrNull().obj.str("question"))?.let { return it }
-        "ExitPlanMode" -> input.obj.str("plan")?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim('#', ' ')?.let { return it }
-    }
-    val keys = if (name in FRIENDLY) listOf("title", "text", "prompt", "id") else SUMMARY_KEYS
-    return keys.firstNotNullOfOrNull { input.obj.str(it) } ?: input.toString()
+private val MCP_NAME = Regex("^mcp__(.+?)__(.+)$")
+/** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
+internal fun toolLabel(name: String) = FRIENDLY[name] ?: MCP_NAME.matchEntire(name)?.destructured?.let { (s, t) -> "$s · $t" } ?: name
+/** One line for a tool call: the question, the plan's heading, a telling field, else the first short string. Never the whole input. */
+internal fun toolSummary(name: String, input: JsonElement?): String {
+    val o = input.obj
+    val v = when (name) {
+        "AskUserQuestion" -> (o?.get("questions") as? JsonArray)?.firstOrNull().obj.str("question")
+        "ExitPlanMode" -> o.str("plan")?.trimStart()?.trimStart('#')
+        else -> null
+    } ?: SUMMARY_KEYS.firstNotNullOfOrNull { k -> o.str(k)?.takeIf { it.isNotBlank() } }
+        ?: o?.values?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString && p.content.isNotBlank() && p.content.length <= 200 }?.content }
+    return v?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()?.take(200).orEmpty()
 }
 
 /** The one line a decided approval collapses to. */
@@ -487,6 +494,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                         "text" -> o.str("text")?.takeIf { it.isNotBlank() }?.let { t ->
                             items += parseContext(t)?.let { ChatItem.Context(it) } ?: ChatItem.Text(t)
                         }
+                        "thinking" -> o.str("thinking")?.takeIf { it.isNotBlank() }?.let { items += ChatItem.Thinking(it) }
                         "tool_use" -> {
                             val id = o.str("id").orEmpty()
                             val input = o["input"] ?: JsonObject(emptyMap())
