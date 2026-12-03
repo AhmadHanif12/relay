@@ -98,7 +98,8 @@ warn_busy() {
 # computer, in a terminal or the desktop app, runs in that session. Optional; once added, a re-run updates it.
 add_mod() {
   local want=${RELAY_MOD:-}
-  c() { (cd "$HOME" && "$CLAUDE" plugin "$@"); }
+  c() { (cd "$HOME" && "$CLAUDE" plugin "$@" </dev/null); }
+  [ "$want" = no ] && { info "Skipped the Relay mod (RELAY_MOD=no)."; return 0; }
   if c list 2>/dev/null | grep -q 'relay-bridge@relay'; then want=yes
   elif [ -z "$want" ]; then
     want=no
@@ -232,11 +233,13 @@ main() {
     CLAUDE=$HOME/.local/bin/claude
     [ -x "$CLAUDE" ] || die "Claude Code installed but $CLAUDE is missing." "Open a new terminal and run the install command again."
   fi
-  has_auth_cmd() { grep -qE '^ +auth ' <<<"$("$CLAUDE" --help 2>/dev/null)"; }
+  # Claude Code's own commands get no keyboard (</dev/null): on macOS it crashes reading the /dev/tty this script
+  # switched to above (EINVAL from kqueue), so a logged-in Claude looked logged out and every plugin step failed.
+  has_auth_cmd() { grep -qE '^ +auth ' <<<"$("$CLAUDE" --help 2>/dev/null </dev/null)"; }
   claude_logged_in() {
     # `claude auth status` is the source of truth (catches expired/revoked logins and macOS Keychain logins).
     if has_auth_cmd; then
-      grep -q '"loggedIn": *true' <<<"$("$CLAUDE" auth status 2>/dev/null)"
+      grep -q '"loggedIn": *true' <<<"$("$CLAUDE" auth status 2>/dev/null </dev/null)"
     else # older Claude Code without `auth`: try a tiny prompt
       perl -e 'alarm 90; exec @ARGV' "$CLAUDE" -p "say ok" --max-turns 1 </dev/null >/dev/null 2>&1
     fi
@@ -249,7 +252,9 @@ main() {
     if has_auth_cmd; then
       info "Claude Code is not logged in. A browser will open (or a link will show): log in with your Claude account."
       pause "Press Enter to start the login... "
-      (cd "$HOME" && "$CLAUDE" auth login) || true
+      # Logs in through the browser. Linux over SSH may need a code pasted here; macOS can't read this keyboard (above).
+      if [ "$OS" = Darwin ]; then (cd "$HOME" && "$CLAUDE" auth login </dev/null) || true
+      else (cd "$HOME" && "$CLAUDE" auth login) || true; fi
     else
       info "Claude Code needs you to log in once. It will open now: follow its steps to log in,"
       info "then type /exit (or press Ctrl+C twice) to come back here."
