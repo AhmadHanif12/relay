@@ -285,6 +285,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           <motion.span layoutId={`title-${m.id}-${id}`} className="w-full truncate text-[15px] font-semibold">{session?.title ?? ' '}</motion.span>
           <span className="flex w-full items-center gap-1.5 text-xs text-muted">
             <ConnDot connected={connected} connects={connects} />
+            {session?.bridge && <BridgeTag b={session.bridge} />}
             <span className="truncate">{session ? `${tilde(session.cwd, home)} · ${modelLabel(models, session.model)}${session.effort ? ` ${session.effort}` : ''} · ${modeLabel(session.permission_mode)}` : ''}</span>
             {session && <span className="shrink-0 rotate-90 scale-75"><Icon.Chevron /></span>}
           </span>
@@ -325,7 +326,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {!pinned && firstPending < 0 && !finding && (
           <motion.button key="jump" {...press} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
-            className="absolute bottom-24 left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]">
+            className={cn('absolute left-1/2 z-10 -ml-[70px]', plan ? 'bottom-[184px]' : 'bottom-24', ' flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]')}>
             <span className="rotate-180"><Icon.Up /></span>Jump to latest
           </motion.button>
         )}
@@ -346,11 +347,6 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       </AnimatePresence>
       {plan && <PlanBar steps={plan} />}
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
-      {session?.bridge && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-muted">
-        {session.bridge.offline
-          ? <>Open in {bridgeWhere(session.bridge)} on your computer, which isn't answering right now (asleep, or reconnecting). What you send waits and runs there when it's back.</>
-          : <>Live in {bridgeWhere(session.bridge)} on your computer: what you send runs there, and its work shows here as it happens.</>}
-        {session.bridge.away ? ' You\'re away from the computer, so its approvals come here.' : ''}</p>}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>
@@ -361,6 +357,18 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {session && <ChangesSheet base={base} session={session} open={tool === 'changes'} onOpenChange={(o) => !o && setTool(null)} />}
       <PreviewSheet base={base} open={tool === 'preview'} onOpenChange={(o) => !o && setTool(null)} />
     </div>
+  );
+}
+
+/** Open on the computer: what you send runs there. Amber while its Claude Code isn't answering (asleep): it waits. */
+function BridgeTag({ b }: { b: NonNullable<Session['bridge']> }) {
+  const where = b.surface === 'desktop' ? 'Desktop' : b.surface === 'vscode' ? 'VS Code' : 'Terminal';
+  return (
+    <span title={b.offline ? `Open in ${bridgeWhere(b)}, which isn't answering right now. What you send waits and runs there when it's back.`
+      : `Live in ${bridgeWhere(b)} on your computer: what you send runs there.${b.away ? ' Away: its approvals come here.' : ''}`}
+      className={cn('shrink-0 rounded-full px-1.5 py-px text-[10.5px] font-semibold', b.offline ? 'bg-amber-tint text-amber' : 'bg-ok-tint text-ok')}>
+      {b.offline ? 'Waiting' : 'Live'} · {where}
+    </span>
   );
 }
 

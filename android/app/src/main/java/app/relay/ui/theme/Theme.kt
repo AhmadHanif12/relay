@@ -46,6 +46,7 @@ object Relay {
     val Body get() = c(0xFF3D3D3A, 0xFFD3D0C6)
     val Amber get() = c(0xFF8A4B12, 0xFFE3A35C)
     val Ok get() = c(0xFF2F6B45, 0xFF7DBA90)
+    val AmberTint get() = c(0xFFFDF0DC, 0xFF3A2D1C)
     val OkTint get() = c(0xFFE3EFE6, 0xFF22322A)
     val Bad get() = c(0xFFA3361F, 0xFFE5806A)
     val BadTint get() = c(0xFFF8E1DA, 0xFF3D2420)

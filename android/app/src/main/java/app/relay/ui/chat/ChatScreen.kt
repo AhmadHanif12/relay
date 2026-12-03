@@ -455,13 +455,6 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
         }
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
-        session?.bridge?.let { b ->
-            Text((if (b.offline) "Open in ${b.where} on your computer, which isn't answering right now (asleep, or reconnecting). What you send waits and runs there when it's back."
-                else "Live in ${b.where} on your computer: what you send runs there, and its work shows here as it happens.") +
-                if (b.away) " You're away from the computer, so its approvals come here." else "",
-                style = Type.small.copy(fontSize = 13.sp, color = Relay.Muted, lineHeight = 18.sp),
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp))
-        }
         session?.openIn?.let { where ->
             Text("This chat is also open in the $where on your computer. It won't see messages sent from here, so close it there first" +
                 if (where == "desktop app") " (quit the app, then reopen it to continue there)." else ".",
@@ -660,6 +653,13 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ConnDot(connected, connects)
                 Spacer(Modifier.width(6.dp))
+                // Open on the computer: what you send runs there. Amber while its Claude Code isn't answering: it waits.
+                session?.bridge?.let { b ->
+                    Text((if (b.offline) "Waiting · " else "Live · ") + when (b.surface) { "desktop" -> "Desktop"; "vscode" -> "VS Code"; else -> "Terminal" },
+                        Modifier.clip(CircleShape).background(if (b.offline) Relay.AmberTint else Relay.OkTint).padding(horizontal = 6.dp, vertical = 1.dp),
+                        style = Type.small.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = if (b.offline) Relay.Amber else Relay.Ok), maxLines = 1)
+                    Spacer(Modifier.width(6.dp))
+                }
                 Text(
                     session?.let { s ->
                         listOfNotNull(tilde(s.cwd, home), modelName ?: modelLabel(s.model), s.effort, modeLabel(s.permissionMode)).joinToString(" · ")
