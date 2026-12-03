@@ -93,3 +93,12 @@ test('every prompt Relay sends (workflow resume, sub-session report) goes to the
   const { cmds } = await bridge.poll({ session: SDK, surface: 'terminal' }, never);
   assert.ok(cmds.some((c) => c.kind === 'prompt' && c.text === 'Resume the workflow'));
 });
+
+test('a rename goes to the computer only when its mod can run it', async () => {
+  await bridge.poll({ session: SDK, surface: 'terminal' }, never); // an older mod (no v)
+  assert.equal(bridge.renameOnComputer('r1', 'New name'), false, 'older mod: Relay writes the transcript instead');
+  await bridge.poll({ session: SDK, surface: 'terminal', v: 2 }, never);
+  assert.equal(bridge.renameOnComputer('r1', 'New name'), true);
+  const { cmds } = await bridge.poll({ session: SDK, surface: 'terminal', v: 2 }, never);
+  assert.ok(cmds.some((c) => c.kind === 'rename' && c.title === 'New name'));
+});

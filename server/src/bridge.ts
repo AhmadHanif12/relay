@@ -12,11 +12,12 @@ import { ask, cancelAsk, emit, expectEcho, isLive, partial, release, setStatus, 
 // conversation, shown live on both. The mod long-polls for commands, reports when turns start and end, and puts
 // permission prompts to the phone when asked to (see the mod for when). Relay follows the transcript file for the rest.
 
-type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' };
+type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string };
 type Bridge = {
   sdkId: string; surface: string; cwd: string; seen: number;
   running: boolean; away: boolean; fromPhone: boolean; // fromPhone: the running turn was started from the phone
   queue: Cmd[]; wake?: () => void;
+  v: number; // the mod's protocol: 2 = runs "rename"
 };
 const bridges = new Map<string, Bridge>();
 const ALIVE_MS = 45_000; // polls come every <= 25 s
@@ -64,15 +65,15 @@ async function load(sdkId: string, mode: string) {
 }
 export { relaySession as bringIn };
 
-export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean };
+export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean; v?: number };
 
 /** Heartbeat + long poll: answers queued commands at once, else waits up to HOLD_MS for one. */
 export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null }> {
   let b = bridges.get(p.session);
   // Answered at once when new (so the computer knows it's connected) or when "away" changed (the mod reports that itself).
   const now = !b || !alive(b) || b.away !== !!p.away;
-  if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [] }));
-  Object.assign(b, { seen: Date.now(), surface: p.surface ?? b.surface, cwd: p.cwd ?? b.cwd, away: !!p.away });
+  if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], v: 1 }));
+  Object.assign(b, { seen: Date.now(), surface: p.surface ?? b.surface, cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1 });
   if (p.running !== undefined && p.running !== b.running) await turn({ session: p.session, phase: p.running ? 'start' : 'end' });
   const s = await relaySession(p.session).catch(() => null);
   if (s && isLive(s.id)) release(s.id); // Relay's own copy of the session steps aside while idle
@@ -100,6 +101,16 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
   emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), bridged: b.surface });
   b.queue.push({ id: randomUUID(), kind: 'prompt', text: full });
   b.fromPhone = true; // the turn it starts; the mod confirms with turn start
+  b.wake?.();
+  return true;
+}
+
+/** Renamed on the phone: the computer's session runs /rename, so its own title (and the resume lists) match.
+ *  False = no mod that can (Relay writes the title into the transcript instead). */
+export function renameOnComputer(sessionId: string, title: string): boolean {
+  const b = bridgeOf(sessions.get(sessionId)?.sdk_session_id);
+  if (!b || b.v < 2) return false;
+  b.queue.push({ id: randomUUID(), kind: 'rename', title });
   b.wake?.();
   return true;
 }

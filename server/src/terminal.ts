@@ -1,6 +1,6 @@
 // Claude Code sessions started outside Relay (terminal, desktop app, IDE): list, search and bring one into Relay.
 // Claude Code keeps every conversation as ~/.claude/projects/<folder>/<session id>.jsonl; Relay resumes by that id.
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { appendFile, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { insideRoot } from './fsguard.js';
@@ -179,4 +179,10 @@ export async function transcriptFile(id: string): Promise<string | null> {
     if (await stat(f).then(() => true, () => false)) return f;
   }
   return null;
+}
+
+/** What `/rename` writes: Claude Code (terminal and desktop app) shows the session by this title in its lists. */
+export async function titleTranscript(sdkId: string | null | undefined, title: string) {
+  const f = sdkId && (await transcriptFile(sdkId));
+  if (f) await appendFile(f, JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: sdkId }) + '\n').catch(() => {});
 }

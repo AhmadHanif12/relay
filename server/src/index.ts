@@ -18,7 +18,7 @@ import { watchForUpdate, updatePending } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
-import { outsideSessions, openElsewhere } from './terminal.js';
+import { outsideSessions, openElsewhere, titleTranscript } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -173,7 +173,7 @@ const sdkId = (v: unknown) => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v)
 app.post('/api/bridge/poll', async (req, reply) => {
   const b = (req.body ?? {}) as bridge.PollIn;
   if (!sdkId(b.session)) return reply.code(400).send({ error: 'session' });
-  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away }, gone(reply));
+  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away, v: Number(b.v) || 1 }, gone(reply));
 });
 app.post('/api/bridge/turn', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; phase?: string; fromPhone?: boolean; text?: string; failed?: boolean };
@@ -227,6 +227,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     const title = typeof b.title === 'string' ? b.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
     if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
     sessions.update(id, { title });
+    if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
   }
   const p: Parameters<typeof applySettings>[1] = {};
   const { agent, model: curModel } = sessions.get(id)!;

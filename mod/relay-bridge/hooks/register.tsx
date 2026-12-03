@@ -19,7 +19,7 @@ const asking = atom({ plugin: 'relay-bridge', key: 'asking' } as const, null as 
 const connected = atom({ plugin: 'relay-bridge', key: 'connected' } as const, false)
 
 type Conf = { socket?: string; port?: number; token: string }
-type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' }
+type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
 type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string }
 
 const SELF = 'relay-bridge'
@@ -82,6 +82,7 @@ async function report($: EngineInterface, where: string) {
     surface: where,
     running: my.turnId !== undefined,
     away: await read($, away),
+    v: 2, // runs "rename"
   })
   if ((await read($, connected)) !== !!r) await update($, connected, () => !!r)
   for (const cmd of r?.cmds ?? []) await run($, cmd)
@@ -109,6 +110,11 @@ async function setAway($: EngineInterface, on: boolean) {
 }
 
 async function run($: EngineInterface, cmd: Cmd) {
+  if (cmd.kind === 'rename') {
+    // Renamed on the phone: the same title here, in this session's lists and the resume picker.
+    await $.command.run({ command: 'rename', args: cmd.title })
+    return
+  }
   if (cmd.kind === 'interrupt') {
     if (my.turnId !== undefined) await $.turn.abort({ turnId: my.turnId })
     return
