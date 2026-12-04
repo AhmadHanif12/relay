@@ -6,12 +6,12 @@ import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, createReadStream, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { resumeCutOff, keptNow, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
+import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
@@ -660,20 +660,16 @@ if (existsSync(webDist)) {
 }
 
 // Across a restart (bridge.ts waitingNow, runner.ts keptNow): what the phone sent that no computer has taken yet, prompts
-// shown before their transcript copy, and the repo as running turns found it. Written as Relay stops (a signal, or the
-// update drain's exit); a crash writes nothing, and queued prompts nobody kept are then marked dropped (dropLost).
+// shown before their transcript copy, and the repo as running turns found it. Written each second it changed and as
+// Relay stops (a signal, or the update drain's exit), so a crash keeps them too; queued prompts nobody kept are then
+// marked dropped (dropLost).
 const KEPT = join(dataDir, 'restart.json');
 const kept = (() => { try { return JSON.parse(readFileSync(KEPT, 'utf8')) as { waiting?: bridge.Waiting[]; runner?: Parameters<typeof restoreKept>[0] }; } catch { return null; } })();
 rmSync(KEPT, { force: true });
 if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
 stopLostTasks();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
-let keptOnce = false;
-const keep = () => {
-  if (keptOnce) return;
-  keptOnce = true;
-  try { writeFileSync(KEPT, JSON.stringify({ waiting: bridge.waitingNow(), runner: keptNow() }), { mode: 0o600 }); } catch { /* best effort */ }
-};
+const keep = keepSaving(KEPT);
 process.on('exit', keep);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => { keep(); process.kill(process.pid, sig); });
 

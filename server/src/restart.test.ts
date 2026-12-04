@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // A private home: repos for the files card must sit under it (fsguard), and nothing touches the real one.
@@ -102,6 +102,23 @@ test('a prompt waiting for the computer survives a Relay restart and reaches it 
     const told = events.after('w', 0).filter((e) => e.type === 'relay_unqueued' || e.type === 'relay_error').map((e) => e.type);
     console.log(JSON.stringify({ during: during.cmds.map((c) => c.text), end: end.cmds.map((c) => c.text), told })); process.exit(0);`, { KEPT: before }));
   assert.deepEqual(after, { during: [], end: ['after this turn'], told: [] });
+});
+
+test('a prompt waiting for the computer survives a Relay crash too (#40): saved while Relay runs, not only as it stops', () => {
+  const data = mkdtempSync(join(tmpdir(), 'relay-restart-crash-'));
+  const SDK = 'acacacac-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const file = join(data, 'restart.json');
+  // Killed outright: no signal handler or exit hook runs.
+  const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `const { sessions } = await import('./db.ts'); const bridge = await import('./bridge.ts'); const { keepSaving } = await import('./runner.ts');
+    keepSaving(${JSON.stringify(file)}, 50);
+    sessions.create({ id: 'c', cwd: '/w', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
+    sessions.update('c', { sdk_session_id: '${SDK}' });
+    await bridge.poll({ session: '${SDK}', surface: 'desktop', running: true, v: 5 }, new AbortController().signal);
+    bridge.sendToBridge('c', 'sent just before the crash');
+    setTimeout(() => process.kill(process.pid, 'SIGKILL'), 300);`], { env: { ...process.env, RELAY_DATA: data }, cwd: import.meta.dirname, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  const kept = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(kept.waiting.map((w: any) => w.later.map((l: any) => l.text)), [['sent just before the crash']]);
 });
 
 test('queued prompts a crash lost stop showing as queued, and the chat says to send them again', () => {

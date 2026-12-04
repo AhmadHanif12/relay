@@ -3,7 +3,7 @@ import { nextPlan, planOf, touchesPlan, track as trackPlan } from './plan.js';
 import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
 import { transcriptExists, transcriptFile, transcriptEvents, heldOnComputer, type TranscriptEvent } from './terminal.js';
 import { tasksOf } from './tasks.js';
@@ -477,6 +477,20 @@ export async function resumeCutOff(ids: string[], send = sendPrompt) {
  *  and the repo as each running turn found it. index.ts writes it as Relay stops and gives it back as it starts. */
 export function keptNow() {
   return { echoes: Object.fromEntries(echoes), bases: Object.fromEntries([...settledBase].filter(([id]) => sessions.get(id)?.status === 'running')) };
+}
+/** Writes what a restart keeps (bridge.waitingNow, keptNow) to `file` now and each `ms` it changed, not only as Relay
+ *  stops: a crash gets no chance to write, and would lose them. Returns the write, for the clean stop. */
+// ponytail: a crash right after a computer took a prompt can hand it over again; save on each change if that bites.
+export function keepSaving(file: string, ms = 1000) {
+  let last = '';
+  const save = () => {
+    const now = JSON.stringify({ waiting: bridge.waitingNow(), runner: keptNow() });
+    if (now === last) return;
+    try { writeFileSync(`${file}.tmp`, now, { mode: 0o600 }); renameSync(`${file}.tmp`, file); last = now; } catch { /* best effort */ }
+  };
+  save();
+  setInterval(save, ms).unref();
+  return save;
 }
 export function restoreKept(k: { echoes?: Record<string, Echo[]>; bases?: Record<string, Snap> }) {
   for (const [id, l] of Object.entries(k.echoes ?? {})) if (Array.isArray(l) && sessions.get(id)) echoes.set(id, l);
