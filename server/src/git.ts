@@ -1,7 +1,7 @@
 // Git for the Changes view and per-turn review. Every call is execFile (no shell) with a timeout.
 // Snapshots use a throwaway copy of the index, so the user's staged state is never touched.
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, rmSync, rmdirSync, realpathSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, rmSync, rmdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -48,7 +48,10 @@ async function withTempIndex<T>(root: string, copy: boolean, fn: (env: Record<st
   try {
     if (copy) {
       const real = resolve(root, (await git(root, ['rev-parse', '--git-path', 'index'])).trim());
-      if (existsSync(real)) copyFileSync(real, tmp); // the copy keeps stat info, so `add -A` only rehashes what changed
+      // The copy keeps stat info, so `add -A` only rehashes what changed. It keeps the index's mtime too: git trusts an
+      // entry's stat only if older than the index file (to the second), so a fresh mtime would hide a same-size edit
+      // made in the same second as the entry ("racy git").
+      if (existsSync(real)) cpSync(real, tmp, { preserveTimestamps: true });
     }
     return await fn({ GIT_INDEX_FILE: tmp });
   } finally { rmSync(tmp, { force: true }); rmSync(`${tmp}.lock`, { force: true }); }

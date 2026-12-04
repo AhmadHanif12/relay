@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync, realpathSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -226,4 +226,16 @@ test('commit all leaves out untracked files over 10 MB, like the list', async ()
   writeFileSync(join(dir, 'video.bin'), Buffer.alloc(11 * 1024 * 1024));
   await g.commitAll(dir, 'all');
   assert.equal(sh(dir, 'status', '--porcelain'), '?? video.bin\n');
+});
+
+test('a snapshot sees a same-size edit made in the same second as the index entry (racy git)', async () => {
+  const dir = repo({ 'a.txt': 'one\n' });
+  sh(dir, 'config', 'core.trustctime', 'false'); // ctime can't be set back; this stands in for "same second"
+  const past = new Date(1e12), a = join(dir, 'a.txt');
+  utimesSync(a, past, past);
+  sh(dir, 'update-index', '--refresh');
+  utimesSync(join(dir, '.git', 'index'), past, past); // index written in that same second
+  writeFileSync(a, 'two\n');
+  utimesSync(a, past, past);
+  assert.notEqual(await g.snapshot(dir), sh(dir, 'rev-parse', 'HEAD^{tree}').trim());
 });

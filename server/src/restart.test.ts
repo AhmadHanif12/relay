@@ -109,13 +109,15 @@ test('a prompt waiting for the computer survives a Relay crash too (#40): saved 
   const SDK = 'acacacac-bbbb-cccc-dddd-eeeeeeeeeeee';
   const file = join(data, 'restart.json');
   // Killed outright: no signal handler or exit hook runs.
-  const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `const { sessions } = await import('./db.ts'); const bridge = await import('./bridge.ts'); const { keepSaving } = await import('./runner.ts');
+  const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `const { readFileSync } = await import('node:fs'); const { sessions } = await import('./db.ts'); const bridge = await import('./bridge.ts'); const { keepSaving } = await import('./runner.ts');
     keepSaving(${JSON.stringify(file)}, 50);
     sessions.create({ id: 'c', cwd: '/w', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
     sessions.update('c', { sdk_session_id: '${SDK}' });
     await bridge.poll({ session: '${SDK}', surface: 'desktop', running: true, v: 5 }, new AbortController().signal);
     bridge.sendToBridge('c', 'sent just before the crash');
-    setTimeout(() => process.kill(process.pid, 'SIGKILL'), 300);`], { env: { ...process.env, RELAY_DATA: data }, cwd: import.meta.dirname, encoding: 'utf8', timeout: 60_000 });
+    // Killed once keepSaving's timer has written it (not on a fixed clock, which a loaded machine outruns).
+    setInterval(() => { try { if (readFileSync(${JSON.stringify(file)}, 'utf8').includes('just before')) process.kill(process.pid, 'SIGKILL'); } catch {} }, 20);
+    setTimeout(() => process.exit(3), 30_000);`], { env: { ...process.env, RELAY_DATA: data }, cwd: import.meta.dirname, encoding: 'utf8', timeout: 60_000 });
   assert.equal(r.signal, 'SIGKILL', r.stderr);
   const kept = JSON.parse(readFileSync(file, 'utf8'));
   assert.deepEqual(kept.waiting.map((w: any) => w.later.map((l: any) => l.text)), [['sent just before the crash']]);
@@ -159,7 +161,7 @@ test("a turn a restart cut into keeps its starting point: edits from before the 
   restoreKept({ bases: { tb: base } });
   turnStarting('tb'); // the turn picked up after the restart
   turnChanges('tb');
-  for (let i = 0; i < 50 && !events.after('tb', 0).some((e: any) => e.type === 'relay_changes'); i++) await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < 300 && !events.after('tb', 0).some((e: any) => e.type === 'relay_changes'); i++) await new Promise((r) => setTimeout(r, 100));
   const card = events.after('tb', 0).find((e: any) => e.type === 'relay_changes') as any;
   assert.ok(card, 'the edit made before the restart is on the card');
   assert.deepEqual(card.data.files.map((f: any) => f.path), ['a.txt']);

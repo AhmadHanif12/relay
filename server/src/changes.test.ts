@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 
 const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'relay-home-')));
 Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false', GIT_CONFIG_NOSYSTEM: '1' });
-delete process.env.RELAY_SOCKET;
+delete process.env.RELAY_SOCKET; delete process.env.RELAY_PREVIEW_SOCKET; // a shell inside Relay has the live server's sockets: never touch them
 delete process.env.XDG_CONFIG_HOME;
 writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
 const { app } = await import('./index.ts');

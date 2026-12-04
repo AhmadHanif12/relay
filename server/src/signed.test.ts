@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'relay-home-')));
 Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false' });
-delete process.env.RELAY_SOCKET;
+delete process.env.RELAY_SOCKET; delete process.env.RELAY_PREVIEW_SOCKET; // a shell inside Relay has the live server's sockets: never touch them
 const { signedFileUrl, goodSignature, DAY } = await import('./signed.ts');
 const { app } = await import('./index.ts');
 after(() => app.close());
