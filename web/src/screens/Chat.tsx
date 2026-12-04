@@ -27,7 +27,7 @@ type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: 
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
-type Item = { k: 'user'; text: string; images?: string[] } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
+type Item = { k: 'user'; text: string; images?: string[]; seq?: number; queued?: boolean; cancelled?: boolean; sent?: boolean } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
   | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
 
 // Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
@@ -62,12 +62,36 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const changes = new Map<number, Changes>();
   let next: Next | null = null; // shown at the end of its turn, like the desktop app's box
   const flush = () => { if (next) items.push(next); next = null; };
-  for (const { type, data, seq } of events) {
-    if (type === 'relay_prompt') { if (next) next.open = false; flush(); }
+  // A prompt waiting on the computer (sent mid-turn, or held by a Stop there: relay_queued) is drawn last, marked, until it
+  // runs (relay_unqueued), then where it ran. One the computer turned down, or long since overtaken by another prompt,
+  // stays where it was sent; one taken back is marked so.
+  const unqueued = new Map(events.filter((e) => e.type === 'relay_unqueued')
+    .map((e) => [e.data.seq as number, e.data.cancelled ? 'cancelled' : e.data.dropped ? 'dropped' : 'ran']));
+  const requeued = new Set(events.filter((e) => e.type === 'relay_queued').map((e) => e.data.seq as number));
+  const delivered = new Set(events.filter((e) => e.type === 'relay_delivered').map((e) => e.data.seq as number)); // out of reach
+  const isQueued = (e: RelayEvent) => e.type === 'relay_prompt' && (!!e.data.queued || requeued.has(e.seq));
+  const prompts = new Map(events.filter((e) => e.type === 'relay_prompt').map((e) => [e.seq, e]));
+  const waiting: Item[] = [];
+  const user = (e: RelayEvent, mark?: { queued?: boolean; cancelled?: boolean; sent?: boolean }): Item => ({ k: 'user', seq: e.seq, text: e.data.text, images: e.data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)), ...mark });
+  for (const [n, e] of events.entries()) {
+    const { type, data, seq } = e;
+    const ran = type === 'relay_unqueued' && unqueued.get(data.seq) === 'ran' ? prompts.get(data.seq) : undefined;
+    const how = unqueued.get(seq);
+    if (isQueued(e) && how !== 'dropped' && how !== 'cancelled') {
+      if (how === 'ran') continue; // drawn where it ran
+      // Overtaken: the computer has it and something said since ran ahead. One still waiting here stays marked (and
+      // cancellable) whatever is typed on the computer meanwhile.
+      if (!delivered.has(seq) || !events.slice(n + 1).some((x) => x.type === 'relay_prompt' && !isQueued(x))) { waiting.push(user(e, { queued: true, sent: delivered.has(seq) })); continue; }
+    }
+    if (type === 'relay_prompt' || ran) { if (next) next.open = false; flush(); }
+    if (ran) items.push(user(ran));
     if (type === 'relay_prompt' && data.from === 'child') {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
-    } else if (type === 'relay_prompt') items.push({ k: 'user', text: data.text, images: data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)) });
+    } else if (type === 'relay_prompt') items.push(user(e, how === 'cancelled' ? { cancelled: true } : undefined));
+    else if (type === 'relay_held') items.push({ k: 'note', text: `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
+    else if (type === 'relay_takeover') items.push({ k: 'note', text: 'Taken over from your computer: Claude runs it here now' });
+    else if (type === 'relay_rewind') items.push({ k: 'note', text: `Rewound${data.on === 'computer' ? ' on your computer' : ''}${data.files ? ` · ${data.files.length} file${data.files.length === 1 ? '' : 's'} restored` : ''}` });
     else if (type === 'relay_child') {
       // One card per child, kept where it first appeared; later events update it in place.
       const c = children.get(data.id);
@@ -114,6 +138,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
     else if (type === 'relay_error') items.push({ k: 'note', text: data.message, bad: true });
   }
   flush();
+  items.push(...waiting);
   // A question or plan lives in its approval card; its tool card would just repeat it.
   const asked = new Set([...approvals.values()].filter((a) => /^(AskUserQuestion|ExitPlanMode)$/.test(a.tool)).map((a) => a.toolUseId));
   return items.filter((it) => it.k !== 'tool' || !asked.has(it.id));
@@ -151,6 +176,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
   const [settings, setSettings] = useState(false);
   const [tool, setTool] = useState<'changes' | 'preview' | null>(null);
+  const [rewinding, setRewinding] = useState<{ seq: number; text: string } | null>(null);
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
   const plan = useMemo(() => (mine ? livePlan(events, session?.plan) : null), [events, mine, session?.plan]);
@@ -179,7 +205,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const waiting = Array.isArray(session?.waiting) ? session.waiting : [];
   const isPending = (aid: string) => !session || waiting.includes(aid) || (arrived.get(aid) ?? 0) > dataUpdatedAt;
   const nApprovals = items.filter((it) => it.k === 'approval').length;
-  useEffect(() => { if (mine) qc.invalidateQueries({ queryKey: [base, 'session', id] }); }, [nApprovals, connects]);
+  // The session itself (the Stop-hold banner, running or not) changed: fetched again, not at the next 10 s look.
+  const nSessionEvents = events.filter((e) => e.type === 'relay_held' || e.type === 'relay_takeover' || e.type === 'relay_status').length;
+  useEffect(() => { if (mine) qc.invalidateQueries({ queryKey: [base, 'session', id] }); }, [nApprovals, connects, nSessionEvents]);
   const firstPending = items.findIndex((it) => it.k === 'approval' && !it.result && isPending(it.id));
   useEffect(() => { if (caughtUp && pinnedRef.current) toBottom(true); }, [items.length, streaming.length, pending.length, running, firstPending]);
 
@@ -305,7 +333,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title }} tasks={byToolUse} openTask={openTask} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: session?.agent === 'codex' ? undefined : (seq, text) => setRewinding({ seq, text }) }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -349,9 +377,11 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
+      {session?.bridge?.held && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
+      <RewindSheet base={base} id={id} at={rewinding} running={running} onClose={() => setRewinding(null)} />
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} onTool={(t) => { setSettings(false); setTool(t); }} />}
       {session && <ChangesSheet base={base} session={session} open={tool === 'changes'} onOpenChange={(o) => !o && setTool(null)} />}
@@ -425,13 +455,14 @@ const BubbleBody = ({ text, images, mid }: { text: string; images?: string[]; mi
   <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}{text && <div>{withChips(text, mid)}</div>}</>
 );
 
-type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string };
+type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string; rewind?: (seq: number, text: string) => void };
 
 function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
-    return <motion.div {...enter} className={BUBBLE}><BubbleBody text={it.text} images={it.images} mid={mid} /></motion.div>;
+    return <motion.div {...enter} className={cn(BUBBLE, ac.rewind && it.seq && !it.queued && !it.cancelled && 'cursor-pointer')} onClick={() => it.seq && !it.queued && !it.cancelled && !window.getSelection()?.toString() && ac.rewind?.(it.seq, it.text)}><BubbleBody text={it.text} images={it.images} mid={mid} />{(it.queued || it.cancelled) && <div className="mt-1 text-right text-[12px] text-muted">
+      {it.cancelled ? 'Cancelled' : it.sent ? 'Queued' : <>Queued · <button className="font-medium text-ink" onClick={(e) => { e.stopPropagation(); relay(ac.base).cancelQueued(ac.sid, it.seq!).catch((x) => alert(x.message)); }}>Cancel</button></>}</div>}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
@@ -521,6 +552,53 @@ function useDictation(onText: (s: string) => void) {
   return { ok: !!SR, on, toggle, stop };
 }
 
+/** Tapped a prompt: take the conversation (and optionally the files Claude edited) back to just before it, as /rewind
+ *  does on the computer. The prompt's text comes back in the composer to edit and resend. */
+function RewindSheet({ base, id, at, running, onClose }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; onClose: () => void }) {
+  const go = useMutation({
+    mutationFn: (code: boolean) => relay(base).rewind(id, at!.seq, code),
+    onSuccess: (r) => {
+      onClose(); buzz(15);
+      window.dispatchEvent(new CustomEvent('relay-prefill', { detail: r.text }));
+      toast.success(r.files ? `Rewound · ${r.files.length} file${r.files.length === 1 ? '' : 's'} restored` : 'Rewound');
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+  const opts = [[false, 'Rewind conversation', 'Claude forgets this prompt and everything after it. Files stay as they are.'],
+    [true, 'Rewind conversation and code', 'Also puts back the files Claude edited since (not changes made by commands).']] as const;
+  return (
+    <Sheet open={!!at} onOpenChange={(o) => { if (!o) onClose(); }} title="Rewind to here">
+      {at && <p className="mx-5 mb-3 line-clamp-3 text-[13.5px] whitespace-pre-wrap text-muted">{at.text}</p>}
+      {running ? <p className="mx-5 mb-6 text-[14px] text-body">Claude is working. Stop it first, then rewind.</p> : (
+        <div className="mx-5 mb-6 overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
+          {opts.map(([code, t, d]) => (
+            <button key={t} disabled={go.isPending} onClick={() => go.mutate(code)} className="flex w-full flex-col gap-0.5 p-3.5 text-left active:bg-paper disabled:opacity-50">
+              <span className="text-[15px] font-medium text-ink">{t}</span><span className="text-[13px] text-muted">{d}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+/** A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over. */
+function HeldBanner({ base, id, where }: { base: string; id: string; where: string }) {
+  const [busy, setBusy] = useState(false);
+  const qc = useQueryClient();
+  const take = () => {
+    if (!confirm(`Take over from your computer? This closes Claude Code for this session in ${where} and runs your waiting prompts here. Opening it there again picks up the conversation, these turns included.`)) return;
+    setBusy(true);
+    relay(base).takeOver(id).then(() => qc.invalidateQueries({ queryKey: [base, 'session', id] })).catch((e) => alert(`Couldn't take over: ${e.message}`)).finally(() => setBusy(false));
+  };
+  return (
+    <div className="mx-4 mb-2 flex flex-col gap-2 rounded-[14px] border border-line bg-surface px-3.5 py-2.5 text-[13px] leading-[18px] text-amber">
+      Stopped in {where} on your computer. It takes no prompts from your phone until someone types there; yours wait.
+      <button disabled={busy} onClick={take} className="self-start rounded-full bg-amber-tint px-3 py-1.5 font-semibold text-ink">{busy ? 'Taking over…' : 'Take over here'}</button>
+    </div>
+  );
+}
+
 function Composer({ base, id, cwd, home, running, suggestion, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; children?: React.ReactNode }) {
   const api = relay(base);
   // Unsent text survives leaving the chat (and reloads); one entry per session, cleared when sent or emptied.
@@ -544,6 +622,11 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
     at.place(pre + ins + text.slice(at.caret), at.caret + ins.length);
   };
   const att = useAttachments();
+  useEffect(() => {
+    const fill = (e: Event) => { setText((e as CustomEvent<string>).detail); field.current?.focus(); };
+    window.addEventListener('relay-prefill', fill);
+    return () => window.removeEventListener('relay-prefill', fill);
+  }, []);
   const voice = useDictation((said) => setText((t) => (t && !/\s$/.test(t) ? t + ' ' : t) + said));
   const [sending, setSending] = useState(false);
   const canSend = (!!text.trim() || att.items.length > 0) && !sending;
@@ -709,8 +792,9 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
               </div>
               {session.sdk_session_id && <section className="flex flex-col gap-2">
                 <h2 className="section-label">Continue on your computer</h2>
-                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Use one place at a time so the two don't drift apart.</p>
-                <CodeBox cmd={`cd "${session.cwd}"; ${session.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${session.sdk_session_id}`} />
+                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.</p>
+                <CodeBox cmd={`cd "${session.cwd}"; ${session.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${session.sdk_session_id}`}
+                  alsoComputer={() => relay(base).copyResume(session.id)} />
               </section>}
               <UsageCard base={base} open={open} agent={session.agent ?? 'claude'} />
             </div>

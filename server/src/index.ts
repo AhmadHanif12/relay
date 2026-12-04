@@ -6,12 +6,13 @@ import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, createReadStream, existsSync, rmSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { sessions, events, slim, search } from './db.js';
+import { sessions, events, slim, search, cutOff, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
-import { sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows } from './runner.js';
+import { resumeCutOff, keptNow, restoreKept, dropLost, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
+import { rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -19,8 +20,9 @@ import { watchForUpdate, updatePending } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { startAwake } from './awake.js';
+import { copyHere } from './clipboard.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
-import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer } from './terminal.js';
+import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer, heldWhere, desktopFamily } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import type { Agent } from './db.js';
@@ -174,21 +176,34 @@ const gone = (reply: { raw: { once(ev: 'close', fn: () => void): unknown; writab
   return c.signal;
 };
 const sdkId = (v: unknown) => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v);
+// Which Claude Code process is reporting, and its count of turn events (newer mods).
+const proc = (b: { inst?: unknown; turns?: unknown }) => ({ inst: typeof b.inst === 'string' ? b.inst.slice(0, 40) : undefined, turns: Number.isSafeInteger(b.turns) ? (b.turns as number) : undefined });
 app.post('/api/bridge/poll', async (req, reply) => {
   const b = (req.body ?? {}) as bridge.PollIn;
   if (!sdkId(b.session)) return reply.code(400).send({ error: 'session' });
-  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away, v: Number(b.v) || 1 }, gone(reply));
+  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away, v: Number(b.v) || 1, build: Number(b.build) || 0, mode: MODES.has(String(b.mode)) || b.mode === 'dontAsk' ? String(b.mode) : undefined, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, now: b.now === true, ...proc(b) }, gone(reply));
 });
 app.post('/api/bridge/turn', async (req, reply) => {
-  const b = (req.body ?? {}) as { session?: string; phase?: string; fromPhone?: boolean; text?: string; failed?: boolean };
+  const b = (req.body ?? {}) as { session?: string; phase?: string; fromPhone?: boolean; text?: string; failed?: boolean; inst?: unknown; turns?: unknown };
   if (!sdkId(b.session) || (b.phase !== 'start' && b.phase !== 'end')) return reply.code(400).send({ error: 'session, phase' });
-  await bridge.turn({ session: b.session!, phase: b.phase, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, text: typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined, failed: !!b.failed });
+  await bridge.turn({ session: b.session!, phase: b.phase, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, text: typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined, failed: !!b.failed, ...proc(b) });
+  return { ok: true };
+});
+app.post('/api/bridge/mode-refused', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; mode?: unknown; why?: unknown };
+  if (!sdkId(b.session) || !MODES.has(String(b.mode))) return reply.code(400).send({ error: 'session, mode' });
+  bridge.modeRefused(b.session!, String(b.mode), String(b.why ?? '').slice(0, 200));
   return { ok: true };
 });
 app.post('/api/bridge/dropped', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; text?: unknown; why?: unknown };
   if (!sdkId(b.session) || typeof b.text !== 'string') return reply.code(400).send({ error: 'session, text' });
   bridge.dropped(b.session!, b.text, String(b.why ?? '').slice(0, 300));
+  return { ok: true };
+});
+app.post('/api/bridge/rewound', async (req) => {
+  const b = (req.body ?? {}) as { id?: unknown; ok?: unknown; why?: unknown };
+  bridge.rewound(String(b.id), { ok: b.ok === true, why: b.why ? String(b.why).slice(0, 300) : undefined });
   return { ok: true };
 });
 app.post('/api/bridge/stream', async (req, reply) => {
@@ -236,6 +251,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   if (b.title !== undefined) {
     const title = typeof b.title === 'string' ? b.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
     if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
+    renamedOnPhone(id, sessions.get(id)!.title);
     sessions.update(id, { title });
     if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
   }
@@ -254,6 +270,11 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id) }; // no-op: no note in the chat
   sessions.update(id, p);
   await applySettings(id, p);
+  // A computer holds it but can't take the mode: the phone goes back to showing the one it really runs in.
+  if (p.permission_mode && bridge.modeOnComputer(id, p.permission_mode) === 'refused') {
+    sessions.update(id, { permission_mode: String(cur.permission_mode) });
+    emit(id, 'relay_settings', { permission_mode: cur.permission_mode });
+  }
   return { ...sessions.get(id), live: isLive(id) };
 });
 
@@ -338,8 +359,15 @@ app.get('/api/search', async (req) => {
   const text = String((req.query as { q?: unknown }).q ?? '').slice(0, 200);
   return search(text).map((s) => ({ ...s, live: isLive(s.id), waiting: waitingOn(s.id).length }));
 });
+const familyRead = new Set<string>();
 app.get('/api/sessions', async () => {
   const held = await openElsewhere();
+  // Sessions the desktop app started from another: their starter is in the transcript, open on the computer or not (once per run).
+  for (const s of sessions.list()) if (s.sdk_session_id && s.agent === 'claude' && !familyRead.has(s.id)) {
+    familyRead.add(s.id);
+    void desktopFamily(s.sdk_session_id).then((f) => f?.parentHost && sessions.setFamily(s.id, null, f.parentHost)).catch(() => {});
+  }
+  const up = sessions.hostParents();
   return Promise.all(sessions.list().map(async (s) => {
     const live = isLive(s.id);
     // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
@@ -349,7 +377,7 @@ app.get('/api/sessions', async () => {
       if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
     const bg = out ? out.length : bgTasks(s.id);
     const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
-    return { ...s, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) };
+    return { ...s, parent_id: s.parent_id ?? up.get(s.id) ?? null, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) };
   }));
 });
 
@@ -363,6 +391,16 @@ app.get('/api/sessions/:id', async (req, reply) => {
   const b = bridge.bridgeInfo(s.sdk_session_id);
   const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
   return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id) };
+});
+
+// "Continue on your computer": the resume command onto this computer's clipboard. Built here from the session, so the
+// phone can't put arbitrary text on the clipboard of the computer you'd paste it into a terminal on.
+app.post('/api/sessions/:id/copy-resume', async (req, reply) => {
+  const s = sessions.get((req.params as { id: string }).id);
+  if (!s?.sdk_session_id) return reply.code(404).send({ error: 'not found' });
+  try { await copyHere(`cd "${s.cwd}"; ${s.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${s.sdk_session_id}`); }
+  catch (e) { return reply.code(409).send({ error: (e as Error).message }); }
+  return { ok: true };
 });
 
 app.post('/api/sessions', async (req, reply) => {
@@ -416,11 +454,37 @@ app.post('/api/sessions/:id/btw', async (req, reply) => {
   catch (e) { req.log.warn({ err: e }, 'btw failed'); return reply.code(502).send({ error: (e as Error).message }); }
 });
 
+// Held by a Stop on the computer, nobody there: close that Claude Code and run the phone's prompts here.
+app.post('/api/sessions/:id/takeover', async (req, reply) => {
+  const r = await bridge.takeOver((req.params as { id: string }).id);
+  return 'error' in r ? reply.code(r.code).send({ error: r.error }) : r;
+});
+// A prompt still waiting for the computer, taken back.
+app.delete('/api/sessions/:id/queued/:seq', async (req, reply) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  if (bridge.cancelQueued(id, Number(seq))) return { ok: true };
+  const delivered = events.after(id, Number(seq)).some((e) => e.type === 'relay_delivered' && (e.data as { seq?: number }).seq === Number(seq));
+  return reply.code(409).send({ error: delivered
+    ? "Claude Code on your computer already has it: it runs when this turn ends and can't be taken back from there"
+    : "It isn't waiting anymore: it ran, or was dropped" });
+});
 app.post('/api/sessions/:id/interrupt', async (req) => {
   const { id } = req.params as { id: string };
   if (!isLive(id) && bridge.interruptBridge(id)) return { ok: true };
   await interrupt(id);
   return { ok: true };
+});
+
+app.post('/api/sessions/:id/rewind', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const b = (req.body ?? {}) as { seq?: unknown; code?: unknown };
+  if (!Number.isInteger(b.seq)) return reply.code(400).send({ error: 'seq' });
+  return rewind(id, b.seq as number, b.code === true, {
+    running: (x) => sessions.get(x)?.status === 'running' || !!bridge.bridgeInfo(sessions.get(x)?.sdk_session_id)?.running,
+    onComputer: async (sdk, at) => bridge.rewindOnComputer(sdk, at),
+    closeOwn,
+    emit,
+  });
 });
 
 app.post('/api/sessions/:id/archive', async (req, reply) => {
@@ -437,6 +501,14 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
 app.delete('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  // Open on the computer: deleting its transcript there leaves that Claude Code going on from memory, writing a new
+  // transcript with only what comes next (and Relay brings that back in as a new session without the history).
+  const tree = [id];
+  for (let i = 0; i < tree.length; i++) tree.push(...sessions.children(tree[i]).map((c) => c.id));
+  for (const sid of tree) {
+    const s = sessions.get(sid)!, where = s.sdk_session_id ? heldWhere(s.sdk_session_id) : null;
+    if (where) return reply.code(409).send({ error: `"${s.title}" is open in ${where === 'desktop' ? 'the desktop app' : 'a terminal'} on your computer. Close or delete it there first, or archive it here.` });
+  }
   return { ok: true, ...(await removeTree(id)) };
 });
 
@@ -583,6 +655,23 @@ if (existsSync(webDist)) {
     req.url.startsWith('/api') || req.url.startsWith('/ws') ? reply.code(404).send({ error: 'not found' }) : reply.sendFile('index.html'));
 }
 
+// Across a restart (bridge.ts waitingNow, runner.ts keptNow): what the phone sent that no computer has taken yet, prompts
+// shown before their transcript copy, and the repo as running turns found it. Written as Relay stops (a signal, or the
+// update drain's exit); a crash writes nothing, and queued prompts nobody kept are then marked dropped (dropLost).
+const KEPT = join(dataDir, 'restart.json');
+const kept = (() => { try { return JSON.parse(readFileSync(KEPT, 'utf8')) as { waiting?: bridge.Waiting[]; runner?: Parameters<typeof restoreKept>[0] }; } catch { return null; } })();
+rmSync(KEPT, { force: true });
+if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
+dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
+let keptOnce = false;
+const keep = () => {
+  if (keptOnce) return;
+  keptOnce = true;
+  try { writeFileSync(KEPT, JSON.stringify({ waiting: bridge.waitingNow(), runner: keptNow() }), { mode: 0o600 }); } catch { /* best effort */ }
+};
+process.on('exit', keep);
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => { keep(); process.kill(process.pid, sig); });
+
 // RELAY_SOCKET: listen on a Unix socket only this user (and root's tailscaled) can open, so other local accounts can't
 // connect and fake the owner header. Otherwise loopback TCP (Windows, dev).
 const SOCKET = process.env.RELAY_SOCKET;
@@ -620,6 +709,8 @@ try {
   }
   app.log.info({ preview: previewAt }, 'previews listening');
 } catch (err) { app.log.warn({ err }, 'previews unavailable'); }
+// Turns a restart cut off: told in their chats, and carried on (runner.ts).
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 app.log.info({ owner: OWNER }, 'relay up');

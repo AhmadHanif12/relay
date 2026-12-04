@@ -1,16 +1,17 @@
+import { pendingRewind, seeComputerRewind } from './rewind.js';
 import { nextPlan, planOf, touchesPlan, track as trackPlan } from './plan.js';
 import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
-import { transcriptFile, transcriptEvents, type TranscriptEvent } from './terminal.js';
+import { open, readFile, stat } from 'node:fs/promises';
+import { transcriptExists, transcriptFile, transcriptEvents, heldOnComputer, type TranscriptEvent } from './terminal.js';
 import { tasksOf } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot, fileAt } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
-import { sessions, events, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
+import { sessions, events, unsettledQueued, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
 import * as bridge from './bridge.js';
@@ -40,6 +41,7 @@ export function emit(sessionId: string, type: string, data: unknown) {
   const e = events.append(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
   if (plan) emit(sessionId, 'relay_plan', { steps: plan.steps, n: plan.n });
+  return e;
 }
 
 /** A live-only streaming event (token deltas), never stored. */
@@ -99,10 +101,21 @@ function makeRoom() {
   stop(idle[0]);
 }
 
+/** Its transcript was deleted on the computer (Claude Code's cleanup, a delete there): resuming would fail every time,
+ *  so the next turn starts a new conversation, and the chat says so. */
+export function forgetDeleted(sessionId: string) {
+  const s = sessions.get(sessionId);
+  if (s?.agent !== 'claude' || !s.sdk_session_id || transcriptExists(s.sdk_session_id)) return;
+  sessions.update(sessionId, { sdk_session_id: null });
+  emit(sessionId, 'relay_error', { message: "This conversation was deleted on your computer, so Claude starts fresh from here: it won't remember the messages above." });
+}
+
 function start(sessionId: string): Runner {
   makeRoom();
+  forgetDeleted(sessionId);
   const s = sessions.get(sessionId)!;
   const input = inbox();
+  const at = pendingRewind(sessionId);
   const q = query({
     prompt: input,
     options: {
@@ -129,7 +142,9 @@ function start(sessionId: string): Runner {
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
-      ...(s.sdk_session_id ? { resume: s.sdk_session_id } : {}),
+      // Rewound from the phone and not run since: the conversation goes on from the kept point (rewind.ts).
+      ...(s.sdk_session_id ? { resume: s.sdk_session_id, ...(at && { resumeSessionAt: at }) } : {}),
+      enableFileCheckpointing: true, // backups of edited files, so a rewind can put them back
     },
   });
   const r: Runner = { q, input };
@@ -193,7 +208,15 @@ const turnBase = new Map<string, Promise<Snap>>();
 
 export function turnStarting(sessionId: string) {
   const s = sessions.get(sessionId);
-  if (s && s.status !== 'running') turnBase.set(sessionId, snapshotOf(s.cwd));
+  // A turn a restart cut into keeps the base it had before (keptNow): edits made before the restart stay on its card.
+  if (s && s.status !== 'running' && !keptBase.delete(sessionId)) baseIs(sessionId, snapshotOf(s.cwd));
+}
+// The resolved bases, for keeping over a restart.
+const settledBase = new Map<string, Snap>();
+const keptBase = new Set<string>();
+function baseIs(sessionId: string, p: Promise<Snap>) {
+  turnBase.set(sessionId, p);
+  void p.then((v) => { if (turnBase.get(sessionId) === p) settledBase.set(sessionId, v); }, () => {});
 }
 
 /** Snapshot again and, if the turn changed files, add a relay_changes card. The new tree is the next queued turn's base. */
@@ -201,7 +224,7 @@ export function turnChanges(sessionId: string) {
   const base = turnBase.get(sessionId);
   if (!base) return;
   const next: Promise<Snap> = base.then((b) => b && snapshot(b.root).then((tree) => ({ root: b.root, tree }))).catch(() => null);
-  turnBase.set(sessionId, next);
+  baseIs(sessionId, next);
   void Promise.all([base, next]).then(async ([a, b]) => {
     if (!a || !b || a.tree === b.tree) return;
     const c = await treeDiff(a.root, a.tree, b.tree);
@@ -222,6 +245,18 @@ export function turnEnded(sessionId: string, lastText: string | undefined, faile
  * they're added to the chat, and Relay's idle CLI, which holds the older chat in memory, is closed so the next
  * prompt resumes from the file. Relay's own lines (entrypoint sdk-*) are skipped.
  */
+// Renamed on the phone: the title it had. A Claude Code that still holds that one in memory writes it back after its
+// next turn; that's not a rename there. ponytail: in memory, and renaming it back on the computer to that very title
+// is ignored until it's renamed to something else.
+const phoneRenamed = new Map<string, string>();
+export const renamedOnPhone = (sessionId: string, old: string) => phoneRenamed.set(sessionId, old);
+/** A title read from the transcript: renamed on the computer, unless it's Relay's own CLI's or the old one written back. */
+function takeTitle(sessionId: string, title: string) {
+  const now = sessions.get(sessionId)?.title;
+  if (title === now || isLive(sessionId) || title === phoneRenamed.get(sessionId)) return;
+  phoneRenamed.delete(sessionId);
+  sessions.update(sessionId, { title: title.slice(0, 120) });
+}
 const syncing = new Map<string, Promise<void>>();
 export function syncOutside(sessionId: string): Promise<void> {
   const busy = syncing.get(sessionId);
@@ -241,15 +276,19 @@ export function syncOutside(sessionId: string): Promise<void> {
     const end = buf.lastIndexOf(10) + 1; // whole lines only; a line still being written waits for next time
     if (!end) return;
     sessions.setSynced(sessionId, from + end);
-    const ev = transcriptEvents(buf.subarray(0, end).toString('utf8'), s.sdk_session_id, true);
-    if (!ev.length) return;
-    if (sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
+    const chunk = buf.subarray(0, end).toString('utf8');
+    await seeComputerRewind(sessionId, file, from, chunk, emit).catch(() => {});
+    const ev = transcriptEvents(chunk, s.sdk_session_id, true);
+    // A title line is metadata, not something said there: Claude Code re-appends it after its turns (Relay's own CLI
+    // too, with no entrypoint to tell it by), so only what was said there closes Relay's idle copy.
+    if (ev.some((e) => e.type !== 'relay_title') && sessions.get(sessionId)?.status !== 'running' && !bgTasks(sessionId)) stop(sessionId);
     for (const e of ev) {
-      // The model the computer runs it on (a session brought in before its first reply guessed one): Relay continues on it.
+      // The model the computer runs it on (a session brought in before its first reply guessed one): Relay continues on
+      // it. Same family, same model: "opus[1m]" stays.
       const m = e.type === 'assistant' ? String(e.data.message?.model ?? '') : '';
       const alias = ['opus', 'sonnet', 'haiku', 'fable'].find((a) => m.includes(a));
-      if (alias && alias !== sessions.get(sessionId)?.model) sessions.update(sessionId, { model: alias });
-      if (e.type === 'relay_title') { if (e.data.title !== sessions.get(sessionId)?.title) sessions.update(sessionId, { title: String(e.data.title).slice(0, 120) }); }
+      if (alias && !String(sessions.get(sessionId)?.model ?? '').startsWith(alias)) sessions.update(sessionId, { model: alias });
+      if (e.type === 'relay_title') takeTitle(sessionId, String(e.data.title));
       else if (!isEcho(sessionId, e)) emit(sessionId, e.type, withImages(e));
     }
   })().catch(() => {}).finally(() => syncing.delete(sessionId));
@@ -261,15 +300,47 @@ export function syncOutside(sessionId: string): Promise<void> {
 export const withImages = (e: TranscriptEvent) => (e.images ? { ...e.data, images: saveImages(e.images) } : e.data);
 
 // Prompts the phone sent through the bridge are shown at once; their copy in the transcript is then skipped.
-const echoes = new Map<string, string[]>();
-export const expectEcho = (sessionId: string, text: string) => echoes.set(sessionId, [...(echoes.get(sessionId) ?? []), text].slice(-20));
-export const forgetEcho = (sessionId: string, text: string) => { const l = echoes.get(sessionId), i = l?.indexOf(text) ?? -1; if (i >= 0) l!.splice(i, 1); };
-function isEcho(sessionId: string, e: { type: string; data: unknown }) {
-  const list = echoes.get(sessionId);
-  const i = e.type === 'relay_prompt' && list ? list.indexOf((e.data as { text: string }).text.trim()) : -1;
-  if (i < 0) return false;
-  list!.splice(i, 1);
-  return true;
+// One that waits on the computer (sent mid-turn, or held by a Stop there) is marked queued in the apps until its copy lands
+// (relay_unqueued {seq}): they then draw it where it ran.
+type Echo = { text: string; seq?: number; queued?: boolean };
+const echoes = new Map<string, Echo[]>();
+export const expectEcho = (sessionId: string, text: string, seq?: number, queued?: boolean) =>
+  echoes.set(sessionId, [...(echoes.get(sessionId) ?? []), { text, seq, queued }].slice(-20));
+// By seq when the caller knows it: two prompts with the same words ("yes", "yes") are still two.
+function takeEcho(sessionId: string, text: string, seq?: number) {
+  const l = echoes.get(sessionId), i = l?.findIndex((x) => (seq == null ? x.text === text : x.seq === seq)) ?? -1;
+  return i < 0 ? null : l!.splice(i, 1)[0];
+}
+/** The computer turned the prompt down: a queued one stops waiting where it is. */
+export const forgetEcho = (sessionId: string, text: string) => {
+  const x = takeEcho(sessionId, text);
+  if (x?.queued) emit(sessionId, 'relay_unqueued', { seq: x.seq, dropped: true });
+};
+/** Kept waiting on the computer (a Stop there holds it): marked queued, if it wasn't already. Its seq, if known. */
+export function holdEcho(sessionId: string, text: string) {
+  const x = echoes.get(sessionId)?.find((e) => e.text === text);
+  if (x && !x.queued && x.seq) { x.queued = true; emit(sessionId, 'relay_queued', { seq: x.seq }); }
+  return x?.seq;
+}
+/** It won't land in the transcript as a copy: run by Relay itself (seq set) or cancelled. */
+export function settleEcho(sessionId: string, text: string, how: 'ran' | 'cancelled', seq?: number) {
+  const x = takeEcho(sessionId, text, seq);
+  if (x?.queued) emit(sessionId, 'relay_unqueued', { seq: x.seq, ...(how === 'cancelled' && { cancelled: true }) });
+}
+/** Several in a row the engine merged into one line ("A\nB": the desktop app's engine, given them mid-turn). */
+function takeMerged(sessionId: string, text: string) {
+  const l = echoes.get(sessionId) ?? [];
+  for (let i = 0; i < l.length; i++)
+    for (let j = i + 1, all = l[i].text; j < l.length && text.startsWith(all); j++)
+      if ((all += `\n${l[j].text}`) === text) return l.splice(i, j - i + 1);
+  return [];
+}
+function isEcho(sessionId: string, e: TranscriptEvent) {
+  if (e.type !== 'relay_prompt' || e.typedThere) return false; // the same words typed on the computer are its own prompt
+  const text = (e.data as { text: string }).text.trim(), x = takeEcho(sessionId, text);
+  const all = x ? [x] : takeMerged(sessionId, text);
+  for (const y of all) if (y.queued) emit(sessionId, 'relay_unqueued', { seq: y.seq });
+  return all.length > 0;
 }
 
 /** Closes Relay's own idle CLI for the session (a computer took it over); a running turn or background task keeps it. */
@@ -352,6 +423,75 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
     : body;
   // origin human: the desktop app draws a prompt's bubble only for human turns; without it, a prompt sent from the phone is invisible there.
   r.input.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, ...(from === 'user' && { origin: { kind: 'human' as const } }) });
+}
+
+// ---------------------------------------------------------------- after a restart
+// Relay's Claude Code processes talk to it over pipes, so they end with it (a restart, a crash, a deploy): the turn they
+// were in stops where it was, and prompts queued behind it never run. Relay tells the chat and carries on.
+
+/** Prompts a transcript queued that never ran: enqueued after the last turn began (its dequeue) and not folded into it
+ *  (remove). Text only (an image prompt can't be sent again from here), not a background task's report (that task
+ *  died with the process), and from the last day. ponytail: two prompts queued behind one turn and the restart during
+ *  the first one's turn: the second isn't seen (it was queued before that dequeue); a stale queue from an old exit
+ *  would otherwise throw the order off. */
+export function unsent(jsonl: string, now = Date.now()): string[] {
+  let q: { content: unknown; at: number }[] = [];
+  for (const line of jsonl.split('\n')) {
+    if (!line.includes('"queue-operation"')) continue;
+    let o: { operation?: string; content?: unknown; timestamp?: string };
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.operation === 'enqueue') q.push({ content: o.content, at: Date.parse(o.timestamp ?? '') || now });
+    else if (o.operation === 'dequeue' || o.operation === 'popAll') q = [];
+    else if (o.operation === 'remove') { const i = q.findIndex((x) => x.content === o.content); if (i >= 0) q.splice(i, 1); }
+  }
+  return q.filter((x) => typeof x.content === 'string' && x.content.trim() && !x.content.startsWith('<task-notification>') && now - x.at < 86_400_000)
+    .map((x) => x.content as string);
+}
+
+const RESUME = "[Relay restarted on the user's computer while you were working, which stopped you mid-turn: a command running then was killed. Carry on from where you left off.]";
+
+/** Sessions whose turn a restart cut off (db.cutOff): the chat says so, and a Claude one goes on, with what was queued. */
+export async function resumeCutOff(ids: string[], send = sendPrompt) {
+  for (const id of ids) {
+    const s = sessions.get(id);
+    if (!s) continue;
+    // The computer's own turn (bridged): it never stopped. Its mod reports it running again at its next poll.
+    if (s.agent === 'claude' && s.sdk_session_id && heldOnComputer(s.sdk_session_id)) continue;
+    if (s.agent !== 'claude') {
+      emit(id, 'relay_error', { message: 'Relay restarted while Codex was working, which stopped it. Send a message to carry on.', restart: true });
+      setStatus(id, 'idle');
+      continue;
+    }
+    const file = s.sdk_session_id ? await transcriptFile(s.sdk_session_id) : null;
+    const queued = file ? unsent(await readFile(file, 'utf8').catch(() => '')) : [];
+    emit(id, 'relay_error', { restart: true, message: `Relay restarted while Claude was working, which stopped it mid-turn. It carries on from there${queued.length ? `, then answers the ${queued.length === 1 ? 'message' : `${queued.length} messages`} you sent meanwhile` : ''}.` });
+    try { send(id, [RESUME, ...queued].join('\n\n'), 'child', [], true); }
+    catch (e) {
+      emit(id, 'relay_error', { message: `Couldn't carry on: ${(e as Error).message}. Send a message to try again${queued.length ? ' (the ones you sent meanwhile did not run)' : ''}.` });
+      setStatus(id, 'idle');
+    }
+  }
+}
+
+/** What a restart would otherwise forget here: prompts shown before their transcript copy lands (else they show twice),
+ *  and the repo as each running turn found it. index.ts writes it as Relay stops and gives it back as it starts. */
+export function keptNow() {
+  return { echoes: Object.fromEntries(echoes), bases: Object.fromEntries([...settledBase].filter(([id]) => sessions.get(id)?.status === 'running')) };
+}
+export function restoreKept(k: { echoes?: Record<string, Echo[]>; bases?: Record<string, Snap> }) {
+  for (const [id, l] of Object.entries(k.echoes ?? {})) if (Array.isArray(l) && sessions.get(id)) echoes.set(id, l);
+  for (const [id, b] of Object.entries(k.bases ?? {})) if (sessions.get(id)) { turnBase.set(id, Promise.resolve(b)); keptBase.add(id); }
+}
+
+/** Prompts the apps show as queued for a computer that nothing settled, and that the restart didn't keep (a crash, or
+ *  a Relay older than this): nobody has them, so they stop showing as queued and the chat says to send them again. */
+export function dropLost(kept: Set<number>) {
+  const lost = new Map<string, number[]>();
+  for (const r of unsettledQueued()) if (!kept.has(r.seq)) lost.set(r.session_id, [...(lost.get(r.session_id) ?? []), r.seq]);
+  for (const [id, seqs] of lost) {
+    for (const seq of seqs) emit(id, 'relay_unqueued', { seq, dropped: true });
+    emit(id, 'relay_error', { message: `Relay restarted before your computer took ${seqs.length === 1 ? 'a message' : `${seqs.length} messages`} you sent. Send ${seqs.length === 1 ? 'it' : 'them'} again.` });
+  }
 }
 
 /** Deletes a session and its sub-sessions for good: stops them, drops their history, images and Claude Code transcripts. */
@@ -709,7 +849,9 @@ export async function contextUsage(sessionId: string) {
   let r = runners.get(sessionId);
   if (!r) {
     // Wake the CLI on the saved transcript just to measure it (no API call); it idles out like any runner.
-    if (!sessions.get(sessionId)?.sdk_session_id) return null;
+    // Not while Claude Code on the computer holds it: a second CLI there writes into its transcript and ends its turn.
+    const sdk = sessions.get(sessionId)?.sdk_session_id;
+    if (!sdk || heldOnComputer(sdk)) return null;
     r = start(sessionId);
     r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
   }
@@ -723,6 +865,13 @@ export async function stopTask(sessionId: string, taskId: string) {
   const q = runners.get(sessionId)?.q;
   if (!q) return false;
   await q.stopTask(taskId);
+  return true;
+}
+
+/** For a rewind: Relay's own CLI for the session closes (the next one resumes at the rewind); false while it can't. */
+export function closeOwn(sessionId: string) {
+  if (bgTasks(sessionId)) return false;
+  if (runners.has(sessionId)) stop(sessionId);
   return true;
 }
 

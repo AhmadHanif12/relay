@@ -430,18 +430,26 @@ private fun Step(n: Int, text: String, extra: (@Composable () -> Unit)? = null) 
 }
 
 @Composable
-fun CommandBox(cmd: String, share: String? = null) {
+fun CommandBox(cmd: String, share: String? = null, alsoComputer: (suspend () -> Unit)? = null) {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val haptic = rememberHaptics()
     val scope = rememberCoroutineScope()
-    var copied by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf<String?>(null) }
+    var why by remember { mutableStateOf<String?>(null) } // the computer's clipboard couldn't be set
     Column(Modifier.fillMaxWidth().codeBox(10.dp)) {
         Text(cmd, Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp), style = Type.code.copy(color = Relay.CodeText))
+        why?.let { Text(it, Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp), style = Type.small.copy(fontSize = 12.sp, color = Relay.CodeText)) }
         Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.End) {
-            CodeAction(if (copied) G.CHECK else G.COPY, if (copied) "Copied" else "Copy", if (copied) Relay.Live else Relay.CodeText) {
+            CodeAction(if (copied != null) G.CHECK else G.COPY, copied ?: "Copy", if (copied != null) Relay.Live else Relay.CodeText) {
                 clipboard.setText(AnnotatedString(cmd)); haptic(HapticFeedbackType.TextHandleMove)
-                copied = true; scope.launch { delay(1500); copied = false }
+                copied = "Copied"; why = null
+                scope.launch {
+                    if (alsoComputer != null) runCatching { alsoComputer() }
+                        .onSuccess { copied = "Copied here and on the computer" }
+                        .onFailure { copied = "Copied here only"; why = it.message }
+                    delay(2000); copied = null
+                }
             }
             if (share != null) CodeAction(G.SHARE, "Send to computer", Relay.CodeText) {
                 ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, share), "Send the install command"))

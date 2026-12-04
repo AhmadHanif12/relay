@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS events (
   json TEXT NOT NULL,
   PRIMARY KEY (session_id, seq)
 );
+-- The few rare event types looked up per request (relay_rewind, relay_plan) without scanning the session's log.
+CREATE INDEX IF NOT EXISTS events_by_type ON events (session_id, type, seq);
 `);
 
 if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'archived'))
@@ -46,8 +48,14 @@ if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).som
 // Bytes of the Claude Code transcript already checked for messages added outside Relay (desktop app, terminal).
 if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'synced_size'))
   db.exec(`ALTER TABLE sessions ADD COLUMN synced_size INTEGER`);
+// The desktop app's id for the session (local_…) and the one of the desktop session that started it: list nesting only.
+for (const col of ['host_id', 'parent_host'])
+  if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === col))
+    db.exec(`ALTER TABLE sessions ADD COLUMN ${col} TEXT`);
 
-// Server just started: nothing can still be running.
+// Server just started: nothing it ran can still be running. Those that were (a restart or crash cut their turn off)
+// are told and picked up again by runner.resumeCutOff once the server listens.
+export const cutOff = (db.prepare(`SELECT id FROM sessions WHERE status = 'running'`).all() as { id: string }[]).map((r) => r.id);
 db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run();
 
 export type Session = {
@@ -61,7 +69,7 @@ export type Agent = 'claude' | 'codex';
 // Event types a chat client draws (plus relay_status for the running dot). Everything else (system
 // init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
 const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_file', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
-  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact', 'relay_changes', 'relay_changes_done', 'relay_plan') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
+  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact', 'relay_changes', 'relay_changes_done', 'relay_plan', 'relay_rewind', 'relay_unqueued', 'relay_queued', 'relay_held', 'relay_takeover', 'relay_delivered') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, status, created_at, updated_at)
@@ -72,6 +80,8 @@ const q = {
   list: db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY updated_at DESC LIMIT 100`),
   archive: db.prepare(`UPDATE sessions SET archived = 1 WHERE id = ?`),
   children: db.prepare(`SELECT * FROM sessions WHERE parent_id = ? ORDER BY created_at`),
+  hostParents: db.prepare(`SELECT c.id, (SELECT p.id FROM sessions p WHERE p.host_id = c.parent_host AND p.id != c.id AND p.archived = 0 ORDER BY p.updated_at DESC LIMIT 1) AS pid
+    FROM sessions c WHERE c.parent_host IS NOT NULL`),
   recentCwds: db.prepare(`SELECT cwd FROM sessions GROUP BY cwd ORDER BY MAX(updated_at) DESC LIMIT 6`),
   maxSeq: db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events WHERE session_id = ?`),
   addEvent: db.prepare(`INSERT INTO events (session_id, seq, type, json) VALUES (?, ?, ?, ?)`),
@@ -86,6 +96,7 @@ const q = {
   searchHits: db.prepare(`SELECT e.session_id AS id, e.type, e.json FROM events e WHERE e.type IN ('relay_prompt', 'assistant')
     AND json_extract(e.json, '$.parent_tool_use_id') IS NULL AND instr(lower(e.json), ?) > 0 ORDER BY e.seq DESC`),
   searchTitles: db.prepare(`SELECT * FROM sessions WHERE instr(lower(title), ?) > 0 ORDER BY updated_at DESC LIMIT 50`),
+  rewinds: db.prepare(`SELECT seq, json_extract(json, '$.from') AS f FROM events WHERE session_id = ? AND type = 'relay_rewind'`),
   shownBefore: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND seq < ? AND ${SHOWN} ORDER BY seq DESC LIMIT ?`),
 };
 
@@ -103,6 +114,9 @@ export const sessions = {
   children: (id: string) => q.children.all(id) as Session[],
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
   /** Not a user-visible change, so updated_at stays. */
+  setFamily: (id: string, host: string | null, parentHost: string | null) => db.prepare(`UPDATE sessions SET host_id = COALESCE(?, host_id), parent_host = COALESCE(?, parent_host) WHERE id = ?`).run(host, parentHost, id),
+  /** Desktop sub-sessions -> the Relay session of the desktop session that started them. Not parent_id: that one is Relay's own (reports, cascades). */
+  hostParents: () => new Map((q.hostParents.all() as { id: string; pid: string | null }[]).filter((r) => r.pid).map((r) => [r.id, r.pid!])),
   setSynced: (id: string, size: number) => db.prepare(`UPDATE sessions SET synced_size = ? WHERE id = ?`).run(size, id),
   update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
     const keys = Object.keys(patch);
@@ -206,6 +220,18 @@ export function slim(e: Event): Event {
   return { ...e, data: d };
 }
 
+/** Events minus the ranges a rewind took back ([from, the rewind)): hidden from the chat, kept in the log. */
+export function unrewound<E extends { seq: number }>(sessionId: string, list: E[]): E[] {
+  const r = q.rewinds.all(sessionId) as { seq: number; f: number }[];
+  return r.length ? list.filter((e) => !r.some((x) => e.seq >= x.f && e.seq < x.seq)) : list;
+}
+
+/** relay_prompt {queued} rows (waiting for a computer) with nothing after them that says what became of them. */
+const unsettled = db.prepare(`SELECT p.session_id, p.seq FROM events p WHERE p.type = 'relay_prompt' AND json_extract(p.json, '$.queued') = 1
+  AND NOT EXISTS (SELECT 1 FROM events u WHERE u.session_id = p.session_id AND u.seq > p.seq
+    AND u.type IN ('relay_unqueued', 'relay_delivered') AND json_extract(u.json, '$.seq') = p.seq)`);
+export const unsettledQueued = () => unsettled.all() as { session_id: string; seq: number }[];
+
 export const events = {
   // ponytail: MAX(seq) per append is fine at chat volume; cache per session if it shows up in profiles.
   append(sessionId: string, type: string, data: unknown): Event {
@@ -219,12 +245,12 @@ export const events = {
   /** system task_* and background_tasks_changed events (see tasks.ts), without parsing the whole log. */
   tasks: (sessionId: string): Event[] => (q.tasks.all(sessionId) as Row[]).map(row),
   /** Drawable events after `seq`, oldest first. */
-  shownAfter: (sessionId: string, seq: number): Event[] => (q.shownAfter.all(sessionId, seq) as Row[]).map((r) => slim(row(r))),
+  shownAfter: (sessionId: string, seq: number): Event[] => unrewound(sessionId, q.shownAfter.all(sessionId, seq) as Row[]).map((r) => slim(row(r))),
   /** The `limit` newest drawable events before `seq`, oldest first; `before` is the cursor for the next older page, 0 = none left. */
   page(sessionId: string, seq: number, limit: number): { events: Event[]; before: number } {
     const rows = q.shownBefore.all(sessionId, seq, limit + 1) as Row[];
     const more = rows.length > limit;
-    const page = rows.slice(0, limit).reverse().map((r) => slim(row(r)));
-    return { events: page, before: more ? page[0].seq : 0 };
+    const page = rows.slice(0, limit).reverse();
+    return { events: unrewound(sessionId, page).map((r) => slim(row(r))), before: more ? page[0].seq : 0 };
   },
 };

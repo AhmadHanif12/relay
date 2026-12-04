@@ -21,7 +21,7 @@ function session(id: string, entrypoint: string, prompt: string, reply: string) 
     line({ ...base, type: 'user', isSidechain: true, message: { role: 'user', content: 'subagent noise' } }),
     line({ type: 'ai-title', aiTitle: `Title ${id}`, sessionId: id }),
     ...(id === 'aaa' ? [line({ type: 'custom-title', customTitle: 'Payroll fixes', sessionId: id })] : []),
-  ].join('\n');
+  ].join('\n') + '\n'; // Claude Code ends every line: an unended one is still being written
 }
 
 test('outside sessions: listed, filtered, searched and converted', async () => {
@@ -70,8 +70,12 @@ test('images pasted into a prompt come along; wrapped ones and tool results stay
 test('a prompt typed while a turn ran (queued_command) shows; ones a mod or a task queued stay out', () => {
   const q = (origin: string, prompt: string, commandMode = 'prompt') =>
     line({ type: 'attachment', attachment: { type: 'queued_command', prompt, commandMode, origin: { kind: origin } } });
-  const ev = transcriptEvents([q('human', "don't release it yet"), q('plugin', 'from the phone'), q('human', '/compact', 'slash'), q('task-notification', 'done')].join('\n'), 'x');
-  assert.deepEqual(ev.map((e) => e.data), [{ text: "don't release it yet", from: 'user' }]);
+  const done = '<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>';
+  const ev = transcriptEvents([q('human', "don't release it yet"), q('plugin', 'from the phone'), q('human', '/compact', 'slash'), q('task-notification', 'done'),
+    q('task-notification', done, 'task-notification')].join('\n'), 'x');
+  // A background agent that ended mid-turn: its notice comes as a queued_command too, and ends the task.
+  assert.deepEqual(ev.map((e) => e.data), [{ text: "don't release it yet", from: 'user' },
+    { type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'toolu_1', status: 'completed', summary: 'Agent finished' }]);
 });
 
 test('a session open in a terminal or the desktop app is found without --resume (the registry)', async () => {
@@ -102,7 +106,10 @@ test('what the computer shows beyond prompts and replies: commands, their output
     line({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' }),
     u('This session is being continued from a previous conversation…', { isCompactSummary: true }),
     u([{ type: 'text', text: '[Request interrupted by user]' }]),
+    u('<command-name>/rename</command-name>\n<command-message>rename</command-message>\n<command-args>Payroll v2</command-args>'),
     line({ type: 'custom-title', customTitle: 'Payroll v2' }),
+    line({ type: 'system', subtype: 'local_command', content: '<local-command-stdout>Session renamed to: Payroll v2</local-command-stdout>' }),
+    u('<local-command-stdout>Session renamed to: Payroll v2</local-command-stdout>'),
     line({ type: 'attachment', attachment: { type: 'hook_system_message', content: 'Claude Desktop didn\'t respond.' } }),
     line({ type: 'system', subtype: 'api_error', error: { formatted: 'Can\'t reach the API server' }, retryAttempt: 1, maxRetries: 10 }),
     u([{ type: 'tool_result', tool_use_id: 'tu9', content: 'launched' }], { toolUseResult: { status: 'async_launched', agentId: 'ag1', description: 'Look around' } }),
@@ -130,4 +137,11 @@ test('what the computer shows beyond prompts and replies: commands, their output
   ]);
   const shell = transcriptEvents(raw, 's').filter((e) => e.data.subtype === 'task_started').map((e) => [e.data.task_id, e.data.task_type, e.data.description]);
   assert.deepEqual(shell, [['ag1', 'local_agent', 'Look around'], ['b1', 'local_bash', 'Start dev server']]);
+});
+
+test("a reply typed in the desktop app after one of its notes (a session it started finished) is the person's prompt", () => {
+  const note = '<system-reminder>\nThe session "t" you started finished a turn.\n</system-reminder>\n\n';
+  const u = (content: unknown) => JSON.stringify({ type: 'user', message: { role: 'user', content } });
+  const ev = transcriptEvents([u([{ type: 'text', text: note }, { type: 'text', text: 'Yes, fix them' }]), u(note + 'Leave it'), u(note)].join('\n'), 'x');
+  assert.deepEqual(ev.map((e) => e.data), [{ text: 'Yes, fix them', from: 'user' }, { text: 'Leave it', from: 'user' }]);
 });

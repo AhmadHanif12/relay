@@ -25,6 +25,8 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Switch
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
@@ -179,6 +181,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val models = rememberModels(api, session?.agent ?: "claude")
     var settingsOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
+    var rewinding by remember { mutableStateOf<ChatItem.User?>(null) }
+    val prefill = remember { mutableStateOf<String?>(null) } // a rewound prompt's text, for the composer
     var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
     var modelsOpen by remember { mutableStateOf(false) }
@@ -376,7 +380,10 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
                         ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
                             { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
-                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)))
+                            if (codex) null else { u -> rewinding = u },
+                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp))) { seq ->
+                            scope.launch { runCatching { store.cancelQueued(seq) }.onFailure { e -> flash(if ((e as? RelayException)?.code == 409) "Already on your computer" else "Couldn't cancel: ${e.message}") } }
+                        }
                     }
                 }
                 items(state.pending, key = { "p${it.id}" }) {
@@ -455,6 +462,29 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
         }
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
+        // A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
+        session?.bridge?.takeIf { it.held != null }?.let { b ->
+            var confirm by remember { mutableStateOf(false) }
+            var taking by remember { mutableStateOf(false) }
+            val where = b.where
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait.",
+                    style = Type.small.copy(fontSize = 13.sp, color = Relay.Amber, lineHeight = 18.sp))
+                Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)
+                    .pressable(enabled = !taking) { confirm = true }.padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Take over here" },
+                    style = Type.small.copy(fontSize = 13.sp, color = Relay.Ink, fontWeight = FontWeight.SemiBold))
+            }
+            if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = Relay.Ivory,
+                title = { Text("Take over from your computer?", style = Type.sheetTitle, color = Relay.Ink) },
+                text = { Text("Closes Claude Code for this session in $where and runs your waiting prompts here. Opening it there again picks up the conversation, these turns included.",
+                    style = Type.small, color = Relay.Body) },
+                confirmButton = { TextButton(onClick = {
+                    confirm = false; taking = true
+                    scope.launch { runCatching { store.takeOver() }.onFailure { e -> flash("Couldn't take over: ${e.message}") }; taking = false }
+                }) { Text("Take over", color = Relay.Ink, fontWeight = FontWeight.SemiBold) } },
+                dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel", color = Relay.Ink) } })
+        }
         session?.openIn?.let { where ->
             Text("This chat is also open in the $where on your computer. It won't see messages sent from here, so close it there first" +
                 if (where == "desktop app") " (quit the app, then reopen it to continue there)." else ".",
@@ -477,6 +507,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
             },
             onStop = { store.interrupt() },
+            prefill = prefill,
         )
     }
     }
@@ -491,6 +522,16 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) }, onMessage = { t, text -> store.send(agentMessage(t, text)) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
+    rewinding?.let { u ->
+        RewindSheet(u.text, running = state.running, onDismiss = { rewinding = null }) { code ->
+            try {
+                val (text, files) = api.rewind(sessionId, u.seq!!, code)
+                prefill.value = text
+                flash(if (files == null) "Rewound" else "Rewound · $files file${if (files == 1) "" else "s"} restored", ok = true)
+                true
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { flash(e.message ?: "Couldn't rewind"); false }
+        }
+    }
     if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
         change({ it.copy(title = t) }) { put("title", t) }
     }
@@ -576,9 +617,10 @@ private fun SettingsSheet(
             s.sdkSessionId?.let { sid ->
                 SectionLabel("Continue on your computer", Modifier.padding(top = 10.dp))
                 Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Run this in a terminal on the computer to pick up this conversation there. Use one place at a time so the two don't drift apart.",
+                    Text("Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.",
                         style = Type.small.copy(lineHeight = 18.sp))
-                    app.relay.ui.machines.CommandBox("cd \"${s.cwd}\"; " + if (s.agent == "codex") "codex resume $sid" else "claude --resume $sid")
+                    app.relay.ui.machines.CommandBox("cd \"${s.cwd}\"; " + if (s.agent == "codex") "codex resume $sid" else "claude --resume $sid",
+                        alsoComputer = { api.copyResume(s.id) })
                 }
             }
             SectionLabel("Plan usage", Modifier.padding(top = 10.dp))
@@ -719,10 +761,11 @@ private fun Modifier.entrance(
 
 @Composable
 private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean,
-                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, modifier: Modifier) {
+                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onCancel: (Long) -> Unit = {}) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
-        is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier)
+        is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
+            it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } })
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
         is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
@@ -861,7 +904,8 @@ private fun Thinking(text: String, modifier: Modifier) {
 private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)
 
 @Composable
-private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier, onRewind: (() -> Unit)? = null,
+                       queued: Boolean = false, cancelled: Boolean = false, onCancel: (() -> Unit)? = null) {
     val open by rememberUpdatedState(onOpen)
     val mark = app.relay.ui.chat.LocalFindMark.current
     val shown = remember(text, mark) { mentionText(text) { open(it) }.marked(mark) }
@@ -870,7 +914,15 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
             if (images.isNotEmpty()) BubbleImages(api, images, onImage)
             if (text.isNotEmpty()) {
                 SelectionContainer { Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble) }
-                CopyButton(shown.text, Modifier.offset(x = 8.dp, y = (-4).dp))
+                Row(Modifier.offset(x = 8.dp, y = (-4).dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (queued) Text("Queued", Modifier.padding(end = 4.dp), style = Type.small)
+                    if (onCancel != null) Text("Cancel", Modifier.clip(CircleShape).pressable(onClick = onCancel).padding(horizontal = 8.dp, vertical = 6.dp),
+                        style = Type.small.copy(color = Relay.Ink, fontWeight = FontWeight.Medium))
+                    if (cancelled) Text("Cancelled", Modifier.padding(end = 4.dp), style = Type.small)
+                    if (onRewind != null) Box(Modifier.size(32.dp).clip(CircleShape).pressable(onClick = onRewind).semantics { contentDescription = "Rewind to here" },
+                        contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.UNDO, Relay.Muted, 15.dp) }
+                    CopyButton(shown.text)
+                }
             }
         }
     }
@@ -1041,6 +1093,7 @@ private fun Composer(
     running: Boolean, suggestion: String?, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     model: String?, onModels: () -> Unit,
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
+    prefill: MutableState<String?> = mutableStateOf(null),
 ) {
     val att = rememberAttachments()
     val ctx = LocalContext.current
@@ -1065,6 +1118,7 @@ private fun Composer(
     val mq = if (tf.selection.collapsed && !picking) mentionQuery(text, tf.selection.start) else null
     val mentioning = mq != null && !hidden
     val focus = remember { FocusRequester() }
+    LaunchedEffect(prefill.value) { prefill.value?.let { tf.setAll(it); prefill.value = null; focus.requestFocus() } }
     BackHandler(picking || mentioning) { hidden = true }
     var err by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
@@ -1361,6 +1415,37 @@ private fun Glyph(lines: List<FloatArray>, size: Dp, color: Color, modifier: Mod
                 for (i in 2 until l.size step 2) lineTo(l[i] * k, l[i + 1] * k)
             }
             drawPath(path, color, style = st)
+        }
+    }
+}
+
+/** Back to just before a prompt, as /rewind does on the computer: the conversation, or the conversation and the files
+ *  Claude edited since. The prompt's text comes back in the composer. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RewindSheet(text: String, running: Boolean, onDismiss: () -> Unit, onRewind: suspend (Boolean) -> Boolean) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Rewind to here", style = Type.sheetTitle, color = Relay.Ink)
+            Text(text, style = Type.small, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (running) Text("Claude is working. Stop it first, then rewind.", style = Type.body)
+            else Column(Modifier.fillMaxWidth().card()) {
+                listOf(false to ("Rewind conversation" to "Claude forgets this prompt and everything after it. Files stay as they are."),
+                    true to ("Rewind conversation and code" to "Also puts back the files Claude edited since (not changes made by commands).")).forEachIndexed { i, (code, t) ->
+                    if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                    Column(Modifier.fillMaxWidth().heightIn(min = 56.dp).pressable(enabled = !busy) {
+                        busy = true
+                        scope.launch { if (onRewind(code)) scope.hideThen(sheet, onDismiss) else busy = false }
+                    }.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(t.first, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold), color = if (busy) Relay.Muted else Relay.Ink)
+                        Text(t.second, style = Type.small)
+                    }
+                }
+            }
         }
     }
 }

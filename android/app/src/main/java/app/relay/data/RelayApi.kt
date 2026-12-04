@@ -106,6 +106,11 @@ class RelayApi private constructor(val base: String) {
             r.body!!.bytes()
         }
     }
+    /** Back to just before the prompt at [seq]; [code]: the files Claude edited too. The prompt's text, and the files put back. */
+    suspend fun rewind(id: String, seq: Long, code: Boolean): Pair<String, Int?> =
+        json.parseToJsonElement(call("/api/sessions/$id/rewind", buildJsonObject { put("seq", seq); put("code", code) }, client = slowHttp)).jsonObject.let {
+            it["text"]?.jsonPrimitive?.contentOrNull.orEmpty() to (it["files"] as? kotlinx.serialization.json.JsonArray)?.size
+        }
     suspend fun answer(id: String, approvalId: String, body: JsonObject) { call("/api/sessions/$id/approvals/$approvalId", body) }
     /** Side question answered from a fork of the transcript; [history] = earlier (question, answer) pairs. */
     suspend fun btw(id: String, text: String, history: List<Pair<String, String>>): String =
@@ -114,6 +119,12 @@ class RelayApi private constructor(val base: String) {
             put("history", buildJsonArray { history.forEach { (q, a) -> addJsonObject { put("q", q); put("a", a) } } })
         }, client = slowHttp)).jsonObject["answer"]?.jsonPrimitive?.contentOrNull.orEmpty()
     suspend fun interrupt(id: String) { call("/api/sessions/$id/interrupt", empty) }
+    /** Held by a Stop on the computer: close Claude Code there and run the waiting prompts here. */
+    suspend fun takeOver(id: String) { call("/api/sessions/$id/takeover", empty, client = slowHttp) }
+    /** A prompt still waiting for the computer, taken back (409 once it's there). */
+    suspend fun cancelQueued(id: String, seq: Long) { call("/api/sessions/$id/queued/$seq", null, "DELETE") }
+    /** Puts the session's resume command on the computer's clipboard too. */
+    suspend fun copyResume(id: String) { call("/api/sessions/$id/copy-resume", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }
     /** Deletes the session and its sub-sessions for good, with their images. */
     suspend fun delete(id: String) { call("/api/sessions/$id", null, "DELETE") }

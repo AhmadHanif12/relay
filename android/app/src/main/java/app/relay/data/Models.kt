@@ -50,8 +50,9 @@ data class MachineInfo(val name: String, val host: String? = null, val home: Str
 
 /** A computer session with Relay's mod connected. surface: terminal | desktop | vscode; away: its approvals come to the phone. */
 @Serializable
-/** [offline]: open on the computer, its mod not answering right now; prompts wait and run there. */
-data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false) {
+/** [offline]: open on the computer, its mod not answering right now; prompts wait and run there.
+ *  [held]: since when a Stop there holds the phone's prompts (Claude Code takes none until someone types there). */
+data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false, val held: Long? = null) {
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
 
@@ -167,7 +168,8 @@ fun tilde(path: String, home: String?) = if (home != null && path.startsWith(hom
 /** Rendered chat rows, derived from events (see ChatStore). */
 sealed interface ChatItem {
     /** [images] = upload paths ("/api/uploads/<id>.<ext>"). */
-    data class User(val text: String, val images: List<String> = emptyList()) : ChatItem
+    /** [queued]: sent mid-turn, waiting on the computer until that turn ends (or it joins it). */
+    data class User(val text: String, val images: List<String> = emptyList(), val seq: Long? = null, val queued: Boolean = false, val cancelled: Boolean = false, val sent: Boolean = false) : ChatItem
     data class Text(val text: String) : ChatItem
     /** Claude's thinking (signature stripped by the server); drawn collapsed. */
     data class Thinking(val text: String) : ChatItem

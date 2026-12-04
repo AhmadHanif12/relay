@@ -29,7 +29,7 @@ function apply(p: Plan, name: string, input: any, result: string): Plan {
     for (const n of input?.done ?? []) if (at(n)) at(n).status = 'completed';
     if (input?.start && at(input.start)) at(input.start).status = 'in_progress';
   } else if (name === 'mcp__ccd_turn__wrap_up') {
-    for (const x of steps) if (x.status === 'in_progress') x.status = 'completed'; // wrap_up checks the list off
+    for (const x of steps) x.status = 'completed'; // wrap_up closes the list, steps left pending included, as the desktop app shows it
   } else if (name === 'TaskCreate') {
     // A new task after a finished list starts the next list. Its id is the CLI's ("Task #3 created"), else the next one.
     const fresh = steps.length > 0 && steps.every((x) => x.status === 'completed');

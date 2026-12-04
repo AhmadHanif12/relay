@@ -59,6 +59,10 @@ test('desktop update_plan: whole list, advance, done/start, wrap_up ticks the la
   call(id, 'mcp__ccd_turn__update_plan', { done: [2], start: 3 });
   call(id, 'mcp__ccd_turn__wrap_up', { recap: 'r' });
   assert.deepEqual(statuses(id), ['one:completed', 'two:completed', 'three:completed']);
+  // A turn that wraps up with steps never started: the list closes, it doesn't stay pinned at "1/2".
+  call(id, 'mcp__ccd_turn__update_plan', { items: [{ content: 'find', status: 'in_progress' }, { content: 'link', status: 'pending' }] });
+  call(id, 'mcp__ccd_turn__wrap_up', { recap: 'r' });
+  assert.deepEqual(statuses(id), ['find:completed', 'link:completed']);
 });
 
 test('TodoWrite replaces the list; a subagent\'s list is not the session\'s', () => {

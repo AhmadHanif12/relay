@@ -9,7 +9,8 @@ Environment=NODE_ENV=production
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=3
-# Long-running Claude children belong to the service; stop them with it.
+# Claude children belong to the service and stop with it: they talk to Relay over pipes, so they couldn't go on
+# without it anyway. Relay tells the chats whose turn a restart cut off and carries those on when it starts again.
 KillMode=control-group
 
 [Install]

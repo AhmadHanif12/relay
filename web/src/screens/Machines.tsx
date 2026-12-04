@@ -195,13 +195,22 @@ function ServerUpdates({ url }: { url: string }) {
   );
 }
 
-/** A shell command with a copy button. */
-export function CodeBox({ cmd }: { cmd: string }) {
+/** A shell command with a copy button. `alsoComputer` puts it on the computer's clipboard too. */
+export function CodeBox({ cmd, alsoComputer }: { cmd: string; alsoComputer?: () => Promise<unknown> }) {
+  const copy = async () => {
+    const [here, there] = await Promise.allSettled([navigator.clipboard.writeText(cmd), alsoComputer?.()]);
+    const pc = alsoComputer ? (there.status === 'fulfilled' ? null : (there.reason as Error).message) : undefined;
+    if (here.status === 'rejected' && (pc !== null)) return toast.error(pc ? `Copy failed. ${pc}` : 'Copy failed');
+    buzz(10);
+    if (pc === undefined) toast.success('Copied', { duration: 1500 });
+    else if (pc === null) toast.success(here.status === 'fulfilled' ? 'Copied here and on the computer' : 'Copied on the computer', { duration: 2000 });
+    else toast.warning(`Copied here only. ${pc}`);
+  };
   return (
     <div className="flex items-start gap-2 rounded-2xl bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] p-3.5">
       <code className="min-w-0 flex-1 font-mono text-[12px] leading-relaxed break-all text-code-ink">{cmd}</code>
       <motion.button {...press} aria-label="Copy command" className="-m-1.5 flex size-10 shrink-0 items-center justify-center text-code-ink"
-        onClick={() => navigator.clipboard.writeText(cmd).then(() => { buzz(10); toast.success('Copied', { duration: 1500 }); }, () => toast.error('Copy failed'))}>
+        onClick={copy}>
         <Icon.Copy />
       </motion.button>
     </div>

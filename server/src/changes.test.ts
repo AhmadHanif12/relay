@@ -2,7 +2,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +13,7 @@ delete process.env.RELAY_SOCKET;
 delete process.env.XDG_CONFIG_HOME;
 writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
 const { app } = await import('./index.ts');
-const { sendPrompt, turnEnded, setStatus, transcriptOf } = await import('./runner.ts');
+const { sendPrompt, turnEnded, setStatus, transcriptOf, forgetDeleted } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 after(() => app.close());
 
@@ -156,4 +156,26 @@ test('owner header required; previews and second opinion validate input', async 
   assert.equal((await fetch(`http://127.0.0.1:${at}/`)).status, 403);
   assert.equal((await fetch(`http://127.0.0.1:${at}/`, { headers: OWNER })).status, 200);
   assert.equal((await api('POST', `/api/sessions/${randomUUID()}/second-opinion`, {})).statusCode, 404);
+});
+
+test('delete from the phone waits while the computer has the session open; a transcript deleted there starts fresh', async () => {
+  const id = randomUUID(), sdk = randomUUID();
+  sessions.create({ id, cwd: repo, title: 'open on desktop', model: 'opus', permission_mode: 'default', effort: null, compact_window: null });
+  sessions.update(id, { sdk_session_id: sdk });
+  mkdirSync(join(HOME, '.claude', 'sessions'), { recursive: true });
+  const reg = join(HOME, '.claude', 'sessions', '1.json');
+  writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: sdk, entrypoint: 'claude-desktop' }));
+  const refused = await api('DELETE', `/api/sessions/${id}`);
+  assert.equal(refused.statusCode, 409);
+  assert.match(refused.json().error, /open in the desktop app/);
+  assert.ok(sessions.get(id), 'kept');
+
+  // Closed there and its transcript deleted (the desktop app's Delete, Claude Code's cleanup): no resume of a ghost.
+  rmSync(reg);
+  forgetDeleted(id);
+  assert.equal(sessions.get(id)!.sdk_session_id, null);
+  assert.match(String((events.after(id, 0).at(-1)!.data as any).message), /deleted on your computer/);
+  forgetDeleted(id); // nothing to forget twice
+  assert.equal(events.after(id, 0).filter((e) => e.type === 'relay_error').length, 1);
+  assert.equal((await api('DELETE', `/api/sessions/${id}`)).statusCode, 200);
 });

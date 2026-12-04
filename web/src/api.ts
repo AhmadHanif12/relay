@@ -63,7 +63,7 @@ async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T>
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&');
 
 /** surface: where Claude Code draws it (terminal | desktop | vscode); away: its approvals come to the phone. */
-export type Bridge = { surface: string; running: boolean; away: boolean; offline?: boolean }; // offline: open there, its mod not answering right now
+export type Bridge = { surface: string; running: boolean; away: boolean; offline?: boolean; held?: number }; // held: since when a Stop there holds the phone's prompts // offline: open there, its mod not answering right now
 export const bridgeWhere = (b: Bridge) => (b.surface === 'desktop' ? 'the desktop app' : b.surface === 'vscode' ? 'VS Code' : 'a terminal');
 
 /** staged: downloaded, switches over once nothing is running. */
@@ -90,6 +90,12 @@ export const relay = (base: string) => {
     usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
     prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
+    /** Held by a Stop on the computer: close Claude Code there and run the waiting prompts here. */
+    takeOver: (id: string) => r(`/api/sessions/${id}/takeover`, {}),
+    /** A prompt still waiting for the computer, taken back (409 once it's there). */
+    cancelQueued: (id: string, seq: number) => r(`/api/sessions/${id}/queued/${seq}`, undefined, 'DELETE'),
+    copyResume: (id: string) => r(`/api/sessions/${id}/copy-resume`, {}),
+    rewind: (id: string, seq: number, code: boolean) => r<{ text: string; files?: string[] }>(`/api/sessions/${id}/rewind`, { seq, code }),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
     /** Deletes the session and its sub-sessions for good, with their images. */
     remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),

@@ -12,33 +12,50 @@ import type { RelayAsk } from '../types'
 // - Tells Relay when turns start and end, so the phone shows "working" and notifies when a turn it started is done.
 // - Puts permission prompts on the phone too (whichever side answers first wins). While the phone started the turn,
 //   or after `/relay away`, the band above the prompt says so and offers "Answer here" to take one back.
+// - Keeps the permission mode the same on both: a change here shows on the phone, and one made there applies here
+//   (see `want` for how).
 // Off in Relay's own sessions (RELAY_SESSION) and in `claude -p` runs (nothing drawn, nobody to hand over to).
 
 const away = atom({ plugin: 'relay-bridge', key: 'away' } as const, false)
 const asking = atom({ plugin: 'relay-bridge', key: 'asking' } as const, null as RelayAsk | null)
 const connected = atom({ plugin: 'relay-bridge', key: 'connected' } as const, false)
+// Kept through a reload, which would otherwise forget a turn under way (the phone would show idle and its Stop do
+// nothing). Relay drops a poll whose n is older than a turn event it has heard (the two can cross on the way).
+const turn = atom({ plugin: 'relay-bridge', key: 'turn' } as const, { id: Math.random().toString(36).slice(2), n: 0, turnId: null as string | null })
+const turnNow = async ($: EngineInterface) => (await read($, turn)) ?? turn.initial
+/** A turn started (its id) or ended (null): counted, for Relay. */
+const turnSet = ($: EngineInterface, turnId: string | null) => update($, turn, s => ({ ...(s ?? turn.initial), n: (s?.n ?? 0) + 1, turnId }))
 
 type Conf = { socket?: string; port?: number; token: string }
 type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
+  | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string }
+  | { id: string; kind: 'reload' }
 type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string }
 
 const SELF = 'relay-bridge'
+// Bumped with each local release: a session running an older load of this file is told to reload it.
+const BUILD = 2
+const MODE = { plugin: 'engine', key: 'mode' } as const
+// Looser to the right, as Relay ranks them.
+const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
+const EDITS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const READS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'TodoWrite', 'ToolSearch', 'TaskGet', 'TaskList', 'TaskOutput'])
+// Calls only a person answers, whatever the mode: a question, a plan to approve.
+const PERSON = new Set(['AskUserQuestion', 'ExitPlanMode'])
 
 // Module state; a reload starts it over (the poll restarts with session.start's hook only once per load).
-// asks: permission prompts out on the phone, id -> the tool they're about.
-// ponytail: matched by tool name; two prompts for the same tool at once both go when either call finishes.
+// asks: permission prompts out on the phone, id -> the tool they're about. Each goes when its own call is answered (here
+// or there) or aborted, never because another call of the same tool finished (a subagent's, a parallel one).
+// mode: the permission mode last told to Relay. want: one picked on the phone that this session isn't in yet. A mod
+// can't set the mode outright; an answer to a permission prompt can. So until a prompt comes, the phone's mode decides
+// what asks: looser, calls it allows go ahead (and switch the mode here); stricter, calls this mode lets through ask.
+// A change made here, either way, ends it. modeOf: the session `mode` was told for (/clear and /resume change it). pick:
+// the phone's last pick; planQueued: a /plan this mod queued that hasn't landed yet (a later pick still stands then).
 // where: the surface last seen. The desktop app keeps a session's process running after you switch to another session
 // (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
-const my: { conf: Conf | null; turnId?: string; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean } =
-  { conf: null, fromPhone: false, started: false, asks: new Map() }
-
-/** Takes the phone's cards back: the call was answered here, ran, or its turn ended. */
-async function withdraw($: EngineInterface, tool?: string) {
-  for (const [id, t] of [...my.asks]) if (tool === undefined || t === tool) {
-    my.asks.delete(id)
-    await call($, `/api/bridge/ask/${id}/cancel`, {})
-  }
-}
+// stops: the phone's Stops so far (a prompt still being retried gives up when it changes).
+const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number } =
+  { conf: null, fromPhone: false, started: false, asks: new Map(), stops: 0 }
 
 
 async function config($: EngineInterface): Promise<Conf | null> {
@@ -72,38 +89,80 @@ async function call<T>($: EngineInterface, path: string, body: unknown): Promise
   }
 }
 
-/** Where the session draws, or last drew. Null only if it never drew anywhere: a -p run. */
+/** Where the session draws, or last drew. A desktop app session started in the background (by another session, never
+ *  opened on screen) has drawn nowhere yet, but the app names it in the environment. Null: a -p run, the SDK. */
 async function surface($: EngineInterface) {
   const now = (await $.session.surfaces())[0]
   if (now) my.where = now
+  if (!my.where && (await desktopRegistered($))) my.where = 'desktop'
   return my.where ?? null
 }
 
-/** Tells Relay where this session is and what it's doing; Relay holds the answer until it has a command (or 25 s). */
-async function report($: EngineInterface, where: string) {
-  const r = await call<{ cmds: Cmd[] }>($, '/api/bridge/poll', {
-    session: await $.session.id(),
+/** This process is the desktop app's for a session: its registry entry (~/.claude/sessions/<pid>.json) names the app's
+ *  session id from the environment and this session's id. A `claude -p` run from that session's shell inherits the
+ *  variable but registers under its own session id. ponytail: re-read each poll until one draws; -p runs are short. */
+async function desktopRegistered($: EngineInterface): Promise<boolean> {
+  const host = await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')
+  const home = await $.env.get('HOME')
+  if (!host?.startsWith('local_') || !home) return false
+  const id = await $.session.id()
+  const dir = `${home}/.claude/sessions`
+  let files: Awaited<ReturnType<typeof $.fs.list>> = []
+  try { files = await $.fs.list(dir) } catch { return false }
+  for (const f of files) {
+    if (f.kind !== 'file' || !f.name.endsWith('.json')) continue
+    try {
+      const r = JSON.parse(String(await $.fs.read(`${dir}/${f.name}`))) as { hostSessionId?: string; sessionId?: string }
+      if (r.hostSessionId === host && r.sessionId === id) return true
+    } catch { /* half-written */ }
+  }
+  return false
+}
+
+/** Tells Relay where this session is and what it's doing; Relay holds the answer until it has a command (or 25 s).
+ *  side: told beside the poll loop (away, a mode change): answered at once, its commands left for the loop. */
+async function report($: EngineInterface, where: string, side = false) {
+  const session = await $.session.id()
+  const mode = await read($, MODE)
+  // Marked told as it's sent, so a change while this poll is out goes with the next one (in order); told again if Relay
+  // didn't take it (unreachable, or no session there yet: a transcript not written yet).
+  const tell = mode !== my.mode || session !== my.modeOf
+  if (tell) { my.mode = mode; my.modeOf = session }
+  const t = await turnNow($)
+  const r = await call<{ cmds: Cmd[]; relay?: string | null }>($, '/api/bridge/poll', {
+    session,
     cwd: await $.session.cwd(),
     surface: where,
-    running: my.turnId !== undefined,
+    running: t.turnId !== null,
+    inst: t.id,
+    turns: t.n,
     away: await read($, away),
-    v: 2, // runs "rename"
+    ...(tell && { mode }),
+    fromPhone: my.fromPhone, // a Relay restarted mid-turn learns who started it from here
+    v: 5, // runs "rename", "rewind", "mode", "reload" and slash commands
+    build: BUILD,
+    ...(side && { now: true }),
   })
+  if (tell && !r?.relay) my.mode = undefined
   if ((await read($, connected)) !== !!r) await update($, connected, () => !!r)
-  for (const cmd of r?.cmds ?? []) await run($, cmd)
+  // Relay already took them off its queue: one refused (a rename past a Stop here, a Stop as the turn ends anyway)
+  // mustn't lose the rest. A phone prompt's own refusal reaches Relay from deliver.
+  for (const cmd of r?.cmds ?? []) await run($, cmd).catch(() => {})
   return !!r
 }
 
-// One long poll at a time, for as long as the session runs.
+// One long poll at a time, for as long as the session runs. A step that never settles (an engine call that hangs) is
+// given up on after a minute, so the loop never stops for good: Relay would think the session closed.
 async function poll($: EngineInterface) {
-  let wait = 0
-  try {
+  const step = async () => {
     const where = await surface($)
-    if (!where) wait = 5000 // a -p run, or the desktop app hasn't attached yet (never drawn anywhere)
-    else if (!(await report($, where))) wait = 10_000
-  } catch {
-    wait = 10_000
+    if (!where) return 5000 // a -p run, or the desktop app hasn't attached yet (never drawn anywhere)
+    return (await report($, where)) ? 0 : 10_000
   }
+  let wait = 10_000
+  try {
+    wait = await Promise.race([step(), new Promise<number>(ok => $.clock.after(60_000, () => ok(10_000)))])
+  } catch { /* wait 10 s */ }
   $.clock.after(wait, () => void poll($))
 }
 
@@ -111,18 +170,54 @@ async function poll($: EngineInterface) {
 async function setAway($: EngineInterface, on: boolean) {
   await update($, away, () => on)
   const where = await surface($)
-  if (where) await report($, where)
+  if (where) await report($, where, true)
 }
 
 async function run($: EngineInterface, cmd: Cmd) {
   if (cmd.kind === 'rename') {
     // Renamed on the phone: the same title here, in this session's lists and the resume picker.
-    await $.command.run({ command: 'rename', args: cmd.title })
+    void $.command.run({ command: 'rename', args: cmd.title }).catch(() => {}) // runs once idle: no wait (a Stop after it mustn't)
+    return
+  }
+  if (cmd.kind === 'rewind') {
+    const r = await rewind($, cmd).catch((e: unknown) => ({ ok: false, why: String((e as Error)?.message ?? e) }))
+    await call($, '/api/bridge/rewound', { id: cmd.id, ...r })
+    return
+  }
+  if (cmd.kind === 'mode') {
+    const now = await read($, MODE)
+    my.pick = cmd.mode
+    if (cmd.mode === now) { my.want = undefined; return }
+    // Turned down here: Relay hears why, and this session's own mode again (the phone shows it).
+    const refuse = async (why: string) => {
+      my.pick = undefined
+      await call($, '/api/bridge/mode-refused', { session: await $.session.id(), mode: cmd.mode, why })
+      my.mode = undefined
+      const where = await surface($)
+      if (where) void report($, where, true)
+    }
+    if (cmd.mode === 'bypassPermissions' && (await bypassOff($))) return refuse("your organization's settings turn Bypass off on this computer")
+    if (cmd.mode === 'plan') {
+      // Plan mode has a command of its own in a terminal; the desktop app's engine has none, and asking before each call
+      // isn't plan mode.
+      if (!(await $.command.list().catch(() => [])).some((c) => c.name === 'plan')) return refuse('the desktop app takes Plan mode only from its own mode menu')
+      my.planQueued = true
+      void $.command.run({ command: 'plan', args: '' }).catch(() => {}) // runs once idle: no wait
+      return
+    }
+    my.want = cmd.mode
+    return
+  }
+  if (cmd.kind === 'reload') {
+    // A newer copy of this mod is installed: load it (runs once the session is idle, as if typed here).
+    void $.command.run({ command: 'reload-plugins', args: '' }).catch(() => {})
     return
   }
   if (cmd.kind === 'interrupt') {
     // Ending the turn sends a command still running to the background (tool.call below stops it, as Esc here would).
-    if (my.turnId !== undefined) { my.stopping = true; await $.turn.abort({ turnId: my.turnId }) }
+    my.stops++ // a phone prompt not in yet won't be
+    const { turnId } = await turnNow($)
+    if (turnId !== null) { my.stopping = true; await $.turn.abort({ turnId }) }
     return
   }
   my.fromPhone = true
@@ -130,17 +225,70 @@ async function run($: EngineInterface, cmd: Cmd) {
   void deliver($, cmd.text)
 }
 
+/** An organization's settings that turn bypass off here hold for the phone too. */
+async function bypassOff($: EngineInterface) {
+  const p = (await $.settings.read({ key: 'permissions' }).catch(() => undefined)) as { disableBypassPermissionsMode?: string } | undefined
+  return p?.disableBypassPermissionsMode === 'disable'
+}
+
+/** The phone's mode lets this call run where this session's would ask. */
+const wantAllows = (tool: string) =>
+  my.want === 'bypassPermissions' || ((my.want === 'acceptEdits' || my.want === 'auto') && EDITS.has(tool))
+
+/** Rewound on the phone: the conversation goes back to just before the prompt, as /rewind here does. A load takes the
+ *  rows with their handles: a terminal reads them by id, the desktop app only plainly. The prompt's row: by uuid where
+ *  rows can be read with theirs (a read by count), else by its words, counting back from the end past `dup` repeats. */
+async function rewind($: EngineInterface, at: { uuid: string; raw: string; dup: number }): Promise<{ ok: boolean; why?: string }> {
+  const id = await $.session.id()
+  let rows: Awaited<ReturnType<typeof $.session.messages>>
+  try { rows = await $.session.messages({ id }) } catch { rows = await $.session.messages() }
+  if (!Array.isArray(rows)) return { ok: false, why: 'This session would not read its conversation' }
+  let row = -1
+  try {
+    const ids = await $.session.messages({ last: 4096 })
+    const i = Array.isArray(ids) ? ids.findIndex(r => r.uuid === at.uuid) : -1
+    if (i >= 0) row = i - (ids as unknown[]).length + rows.length
+  } catch { /* the desktop app: no reads by count */ }
+  if (row < 0) for (let i = rows.length - 1, skip = at.dup; i >= 0; i--) {
+    const r = rows[i]
+    if (r?.role !== 'user' || r.toolResults?.length || r.text !== at.raw) continue
+    if (skip-- === 0) { row = i; break }
+  }
+  if (row < 0 || rows[row]?.role !== 'user')
+    return { ok: false, why: 'That prompt is no longer in this conversation (compacted, or rewound here)' }
+  if (row === 0) return { ok: false, why: "That's the first prompt here: run /clear on the computer instead" }
+  let r: Awaited<ReturnType<typeof $.session.load>>
+  try { r = await $.session.load({ id, messages: rows.slice(0, row) }) } catch (e) {
+    // Older engines (the desktop app's, as of 2.1.325) have no load for mods.
+    if (/not a function|undefined|no implementation/.test(String(e))) return { ok: false, why: "This Claude Code can't be rewound from the phone yet. Rewind it on the computer; Relay follows" }
+    throw e
+  }
+  return r.skip !== undefined ? { ok: false, why: r.skip } : { ok: true }
+}
+
 /** As if typed here: idle, it starts a turn; mid-turn, it joins the running one after the tool calls under way (as a
- *  prompt typed here mid-turn does). Right after a Stop the session refuses a mod's prompts for a moment: try again,
- *  and if it still won't take it, the phone hears so instead of showing it as sent. */
+ *  prompt typed here mid-turn does). A refusal may pass in a moment: try again; if it won't, Relay hears why. After a
+ *  Stop here the session takes no mod's prompt until someone types in it (no time limit): Relay keeps the prompt then. */
+const STOP_HOLD = /stopped and nobody has sent input/
 async function deliver($: EngineInterface, text: string) {
   let why = ''
+  // A slash command: run as if typed here (the engine takes no "/" text as a prompt from a mod). Its refusal won't pass.
+  const slash = text.trim().match(/^\/([\w:-]+)(?:\s+([\s\S]*))?$/) // "/tmp/x is broken" is a prompt
+  if (slash) {
+    try { await $.command.run({ command: slash[1]!, args: (slash[2] ?? '').trim() }); return } catch (e) { why = String((e as Error)?.message ?? e) }
+    await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why })
+    return
+  }
+  const stops = my.stops
   for (const ms of [0, 1000, 3000, 8000]) {
     if (ms) await new Promise<void>(r => $.clock.after(ms, () => r()))
-    const r = await $.prompt.submit({ text, asUser: true, ...(my.turnId !== undefined && { wait: false }) })
+    const busy = (await turnNow($)).turnId !== null
+    if (my.stops !== stops) return // stopped on the phone before it went in
+    const r = await $.prompt.submit({ text, asUser: true, ...(busy && { wait: false }) })
       .catch((e: unknown) => ({ drop: String((e as Error)?.message ?? e) }))
     if (!r || !('drop' in r)) return
     why = String(r.drop)
+    if (STOP_HOLD.test(why)) break // waiting won't lift it
   }
   await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why })
 }
@@ -183,11 +331,35 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      my.turnId = e.turnId
+      const t = await turnSet($, e.turnId)
       my.stopping = false
-      void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'start', fromPhone: my.fromPhone })
+      // A `claude -p` run draws nowhere: Relay hears nothing of it (it would list every scripted run as a session).
+      if (await surface($)) void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'start', fromPhone: my.fromPhone, inst: t.id, turns: t.n })
     }
     return next(e)
+  })
+
+  // The mode changed here (by the person, or by an answer below): that's the mode now, on the phone too.
+  on('state.set', { plugin: 'engine', key: 'mode' }, async ($, e, next) => {
+    const r = await next(e)
+    // A /plan queued here that lands after the phone picked something else: that later pick still stands.
+    const late = my.planQueued && my.pick !== undefined && my.pick !== 'plan' && (await read($, MODE)) === 'plan'
+    my.planQueued = false
+    my.want = late ? my.pick : undefined
+    if (!late) my.pick = undefined
+    const where = my.conf && (await surface($))
+    if (where) void report($, where, true)
+    return r
+  })
+
+  // A stricter mode picked on the phone: what this session's mode would let through asks instead (a rule the person
+  // wrote still allows), until one answer switches the mode here.
+  on('tool.check', async ($, e, next) => {
+    const v = await next(e)
+    if (!my.want || v.decision !== 'allow' || v.rule || v.hook || READS.has(e.tool)) return v
+    if ((RANK[my.want] ?? 1) >= (RANK[(await read($, MODE)) ?? 'default'] ?? 1)) return v
+    if (my.want !== 'default' && my.want !== 'plan' && EDITS.has(e.tool)) return v
+    return { decision: 'ask' as const, reason: 'Permissions were changed from your phone' }
   })
 
   // The dialog here and the phone's card are up together: whichever answers first, the other goes.
@@ -199,14 +371,13 @@ export const register: Register = on => {
     // Outside this call: from inside the aborted turn's hook it would be refused along with the turn.
     const id = my.stopping && res?.backgroundedByTurnAbort ? res.backgroundTaskId : undefined
     if (id) $.clock.after(300, () => void $.tool.call({ tool: 'TaskStop', task_id: id } as never).catch(() => {}))
-    if (my.asks.size) await withdraw($, String(e.tool))
     return r
   })
 
   // The reply as it's written, for the phone: the transcript only has it once each block is done.
   on('turn.step', async function* ($, e, next) {
     const it = next(e)[Symbol.asyncIterator]()
-    const live = e.agentId === undefined && my.conf !== null
+    const live = e.agentId === undefined && my.conf !== null && my.where !== undefined
     const session = live ? await $.session.id() : ''
     let fresh = true
     let text: string[] = []
@@ -234,10 +405,9 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
-      if (my.asks.size) await withdraw($)
-      my.turnId = undefined
+      const t = await turnSet($, null)
       const failed = 'reason' in e && e.reason === 'refusal'
-      void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'end', text: e.answer?.slice(0, 2000), failed })
+      if (await surface($)) void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'end', text: e.answer?.slice(0, 2000), failed, inst: t.id, turns: t.n })
       my.fromPhone = false
     }
     return next(e)
@@ -247,6 +417,10 @@ export const register: Register = on => {
   // other goes away. The band says so only while the phone is in charge (it started the turn, or "away").
   on('classic.PermissionRequest', async ($, e, next) => {
     if (!(await read($, connected))) return next(e)
+    // A looser mode picked on the phone that allows this: it runs, and this session switches to that mode.
+    const want = my.want
+    if (want && !PERSON.has(e.tool_name) && wantAllows(e.tool_name))
+      return { decision: { behavior: 'allow' as const, updatedPermissions: [{ type: 'setMode' as const, mode: want as 'default', destination: 'session' as const }] } }
     const band = my.fromPhone || (await read($, away))
     const asked = await call<{ id: string }>($, '/api/bridge/ask', {
       session: await $.session.id(),
@@ -260,18 +434,21 @@ export const register: Register = on => {
     const gone = () => void call($, `/api/bridge/ask/${asked.id}/cancel`, {})
     next.signal.addEventListener('abort', gone, { once: true })
     let answer: Answer | undefined
+    let settled = false // Relay says it's over: answered, or cancelled there ("Answer here", its card gone)
     try {
       // Each wait is held up to 25 s; one that comes back at once over and over means something's off: ask here.
       for (let quick = 0; quick < 5 && my.asks.has(asked.id); ) {
         const t = await $.clock.now()
         const r = await call<{ answer?: Answer; done: boolean }>($, `/api/bridge/ask/${asked.id}/wait`, {})
         if (!r) break // Relay went away: ask here
-        if (r.done) { answer = r.answer; break }
+        if (r.done) { answer = r.answer; settled = true; break }
         quick = (await $.clock.now()) - t < 1000 ? quick + 1 : 0
       }
     } finally {
       my.asks.delete(asked.id)
       next.signal.removeEventListener('abort', gone)
+      // Gave up waiting (Relay unreachable, or answering oddly): the dialog here decides, so the phone's card goes.
+      if (!settled && !next.signal.aborted) gone()
       await update($, asking, cur => (cur?.id === asked.id ? null : cur))
     }
     if (!answer) return next(e) // "Answer here", or the phone's card went away
@@ -280,7 +457,8 @@ export const register: Register = on => {
     const input = e.tool_input as Record<string, unknown>
     const updates = [
       ...(answer.always ? (e.permission_suggestions ?? []) : []),
-      ...(answer.mode ? [{ type: 'setMode' as const, mode: answer.mode as 'default', destination: 'session' as const }] : []),
+      // The phone's own pick, else one it made earlier that this session isn't in yet.
+      ...(answer.mode ?? my.want ? [{ type: 'setMode' as const, mode: (answer.mode ?? my.want) as 'default', destination: 'session' as const }] : []),
     ]
     return {
       decision: {

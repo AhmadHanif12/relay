@@ -95,6 +95,8 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     }
 
     suspend fun interrupt(): Unit = api.interrupt(sessionId)
+    suspend fun takeOver() { api.takeOver(sessionId); _state.update { it.copy(settingsBump = it.settingsBump + 1) } } // the banner goes at once
+    suspend fun cancelQueued(seq: Long): Unit = api.cancelQueued(sessionId, seq)
 
     /** Refetch which approvals the server still holds (after a reconnect, a new approval, or a 410). */
     fun refreshWaiting() {
@@ -188,6 +190,8 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
             else -> {
                 val seq = e.seq ?: return
                 if (seq <= lastSeq) return
+                // A rewind takes back its range (from the prompt on): gone from the chat as it is from a reload.
+                if (e.type == "relay_rewind") (e.data.obj?.get("from") as? JsonPrimitive)?.longOrNull?.let { from -> events.removeAll { (it.seq ?: 0) >= from } }
                 events += e
                 lastSeq = seq
                 val promptText = if (e.type == "relay_prompt") e.data.obj.str("text") else null
@@ -195,14 +199,16 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                     val i = if (promptText != null) s.pending.indexOfFirst { it.text == promptText } else -1
                     s.copy(
                         pending = if (i < 0) s.pending else s.pending.filterIndexed { j, _ -> j != i },
-                        streaming = if (e.type in RESETS_STREAM) "" else s.streaming,
+                        // A turn ended with no reply line (stopped mid-stream): its streamed text goes too.
+                        streaming = if (e.type in RESETS_STREAM || (e.type == "relay_status" && e.data.obj.str("status") == "idle")) "" else s.streaming,
                     )
                 }
                 when (e.type) {
                     "prompt_suggestion" -> _state.update { it.copy(suggestion = e.data.obj.str("suggestion")?.trim()?.ifEmpty { null }) }
                     "relay_prompt" -> _state.update { it.copy(suggestion = null) }
                 }
-                if (e.type == "relay_settings" && _state.value.caughtUp) _state.update { it.copy(settingsBump = it.settingsBump + 1) }
+                // The session itself (settings, the Stop-hold banner, running or not) changed: the screen fetches it again.
+                if (e.type in REFETCH && _state.value.caughtUp) _state.update { it.copy(settingsBump = it.settingsBump + 1) }
                 if (e.type == "system" && e.data.obj.str("subtype")?.startsWith("task_") == true && _state.value.caughtUp) { refreshTasks(); return }
                 if (e.type == "relay_approval" && _state.value.caughtUp) {
                     e.data.obj.str("id")?.let { id -> _state.update { it.copy(waiting = it.waiting.orEmpty() + id) } }
@@ -270,12 +276,14 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         const val MIN_BACKOFF = 1_500L
         const val MAX_BACKOFF = 10_000L
         val RESETS_STREAM = setOf("assistant", "result", "relay_partial_text")
+        val REFETCH = setOf("relay_settings", "relay_held", "relay_takeover", "relay_status")
         val nextPending = AtomicLong(1)
     }
 }
 
 private val JsonElement?.obj get() = this as? JsonObject
 private fun JsonObject?.str(k: String) = (this?.get(k) as? JsonPrimitive)?.contentOrNull
+private fun JsonObject?.bool(k: String) = (this?.get(k) as? JsonPrimitive)?.booleanOrNull
 
 @OptIn(ExperimentalSerializationApi::class)
 private val pretty = Json { prettyPrint = true; prettyPrintIndent = "  " }
@@ -441,16 +449,52 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     var planFile: String? = null // last Write to ~/.claude/plans/*, for an ExitPlanMode that arrives without `plan`
     var next: ChatItem.Next? = null // shown at the end of its turn, like the desktop app's box
     fun flushNext() { next?.let { items += it }; next = null }
-    for (e in events) {
+    // A prompt waiting on the computer (sent mid-turn, or held by a Stop there: relay_queued) is drawn last, marked, until
+    // it runs (relay_unqueued), then where it ran. One the computer turned down, or long since overtaken by another
+    // prompt, stays where it was sent; one taken back is marked so.
+    val unqueued = HashMap<Long, String>() // prompt seq -> ran | dropped | cancelled
+    val requeued = HashSet<Long>()
+    val delivered = HashSet<Long>() // queued prompts the computer has: out of reach
+    val prompts = HashMap<Long, Event>()
+    for (e in events) when (e.type) {
+        "relay_unqueued" -> e.data.obj?.get("seq")?.jsonPrimitive?.longOrNull?.let {
+            unqueued[it] = when { e.data.obj.bool("cancelled") == true -> "cancelled"; e.data.obj.bool("dropped") == true -> "dropped"; else -> "ran" } }
+        "relay_queued" -> e.data.obj?.get("seq")?.jsonPrimitive?.longOrNull?.let { requeued += it }
+        "relay_delivered" -> e.data.obj?.get("seq")?.jsonPrimitive?.longOrNull?.let { delivered += it }
+        "relay_prompt" -> e.seq?.let { prompts[it] = e }
+    }
+    fun isQueued(e: Event) = e.type == "relay_prompt" && (e.data.obj.bool("queued") == true || e.seq in requeued)
+    val waiting = mutableListOf<ChatItem>()
+    fun prompt(e: Event, queued: Boolean = false, cancelled: Boolean = false): ChatItem {
         val d = e.data.obj
-        if (e.type == "relay_prompt") { next = next?.copy(open = false); flushNext() }
+        val t = d.str("text").orEmpty()
+        return if (d.str("from") == "child") ChatItem.Report(REPORT_TITLE.find(t)?.groupValues?.get(1) ?: "sub-session", t)
+        else ChatItem.User(t, (d?.get("images") as? JsonArray).orEmpty().mapNotNull { i ->
+            i.obj.str("id")?.let { uploadPath(it, i.obj.str("media_type")) }
+        }, e.seq, queued, cancelled, queued && e.seq in delivered)
+    }
+    for ((n, e) in events.withIndex()) {
+        val d = e.data.obj
+        val ran = if (e.type == "relay_unqueued") d?.get("seq")?.jsonPrimitive?.longOrNull?.takeIf { unqueued[it] == "ran" }?.let { prompts[it] } else null
+        val how = e.seq?.let { unqueued[it] }
+        if (isQueued(e) && how != "dropped" && how != "cancelled") {
+            if (how == "ran") continue // drawn where it ran
+            // Overtaken: the computer has it and something said since ran ahead. One still waiting here stays marked
+            // (and cancellable) whatever is typed on the computer meanwhile.
+            val overtaken = e.seq in delivered && (n + 1 until events.size).any { events[it].type == "relay_prompt" && !isQueued(events[it]) }
+            if (!overtaken) { waiting += prompt(e, queued = true); continue }
+        }
+        if (e.type == "relay_prompt" || ran != null) { next = next?.copy(open = false); flushNext() }
+        if (ran != null) items += prompt(ran)
         when (e.type) {
-            "relay_prompt" -> {
-                val t = d.str("text").orEmpty()
-                items += if (d.str("from") == "child") ChatItem.Report(REPORT_TITLE.find(t)?.groupValues?.get(1) ?: "sub-session", t)
-                else ChatItem.User(t, (d?.get("images") as? JsonArray).orEmpty().mapNotNull { i ->
-                    i.obj.str("id")?.let { uploadPath(it, i.obj.str("media_type")) }
-                })
+            "relay_prompt" -> items += prompt(e, cancelled = how == "cancelled")
+            "relay_held" -> items += ChatItem.Note("Stopped in the ${if (d.str("surface") == "desktop") "desktop app" else "terminal"} on your computer. " +
+                "Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.")
+            "relay_takeover" -> items += ChatItem.Note("Taken over from your computer: Claude runs it here now")
+            "relay_rewind" -> {
+                val n = (d?.get("files") as? JsonArray)?.size
+                val where = if (d.str("on") == "computer") " on your computer" else ""
+                items += ChatItem.Note(if (n == null) "Rewound$where" else "Rewound$where · $n file${if (n == 1) "" else "s"} restored")
             }
             "relay_child" -> {
                 val id = d.str("id") ?: continue
@@ -552,5 +596,5 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
         }
     }
     flushNext()
-    return items
+    return items + waiting
 }

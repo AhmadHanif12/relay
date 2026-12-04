@@ -65,9 +65,11 @@ function connect() {
       if (e.seq <= s.lastSeq) return s;
       const i = e.type === 'relay_prompt' ? s.pending.findIndex((p) => p.text === e.data.text) : -1;
       return {
-        events: [...s.events, e], lastSeq: e.seq,
+        // A rewind takes back its range (from the prompt on): gone from the chat as it is from a reload.
+        events: [...(e.type === 'relay_rewind' ? s.events.filter((x) => x.seq < e.data.from) : s.events), e], lastSeq: e.seq,
         pending: i < 0 ? s.pending : s.pending.filter((_, j) => j !== i),
-        streaming: e.type === 'assistant' || e.type === 'result' || e.type === 'relay_partial_text' ? [] : s.streaming,
+        // A turn ended with no reply line (stopped mid-stream): its streamed text goes too.
+        streaming: e.type === 'assistant' || e.type === 'result' || e.type === 'relay_partial_text' || (e.type === 'relay_status' && e.data.status === 'idle') ? [] : s.streaming,
       };
     });
     // Approvals that arrive live are pending until a session refetch newer than this says otherwise.

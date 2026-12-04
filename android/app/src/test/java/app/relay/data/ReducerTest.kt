@@ -21,13 +21,56 @@ class ReducerTest {
             ev(7, "relay_error", """{"message":"bad"}"""),
         ))
         assertEquals(listOf(
-            ChatItem.User("hi"),
+            ChatItem.User("hi", seq = 1),
             ChatItem.Text("ok"),
             ChatItem.Tool("t1", "Bash", "ls", "{\n  \"command\": \"ls\"\n}", ToolResult("a\n[image]", true)),
             ChatItem.Note("Stopped"),
             ChatItem.Note("boom", bad = true),
             ChatItem.Note("bad", bad = true),
         ), items)
+    }
+
+    // Typed on the computer while the phone's prompt still waits here: it stays Queued (and cancellable); only one the
+    // computer already has can be overtaken.
+    @Test fun queuedPromptKeepsItsMarkWhenTheComputerTypesOne() {
+        val events = listOf(
+            ev(1, "relay_prompt", "{\"text\":\"go\"}"),
+            ev(2, "relay_prompt", "{\"text\":\"phone: also\",\"queued\":true,\"bridged\":\"desktop\"}"),
+            ev(3, "relay_prompt", "{\"text\":\"typed at the computer\",\"from\":\"user\"}"),
+        )
+        assertEquals(ChatItem.User("phone: also", seq = 2, queued = true), toItems(events).last())
+        assertEquals(ChatItem.User("phone: also", seq = 2), toItems(events + ev(4, "relay_delivered", "{\"seq\":2}")).filterIsInstance<ChatItem.User>()[1])
+    }
+
+    @Test fun queuedPromptWaitsLastThenMovesWhereItRan() {
+        val turn = listOf(
+            ev(1, "relay_prompt", "{\"text\":\"go\"}"),
+            ev(2, "relay_prompt", "{\"text\":\"also\",\"queued\":true}"),
+            ev(3, "assistant", "{\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}"),
+        )
+        assertEquals(listOf(ChatItem.User("go", seq = 1), ChatItem.Text("done"), ChatItem.User("also", seq = 2, queued = true)), toItems(turn))
+        assertEquals(ChatItem.User("also", seq = 2, queued = true, sent = true), toItems(turn + ev(4, "relay_delivered", "{\"seq\":2}")).last()) // the computer has it: no Cancel
+        assertEquals(listOf(ChatItem.User("go", seq = 1), ChatItem.Text("done"), ChatItem.User("also", seq = 2)),
+            toItems(turn + ev(4, "relay_unqueued", "{\"seq\":2}")))
+        // Turned down by the computer: stays where it was sent, unmarked.
+        assertEquals(listOf(ChatItem.User("go", seq = 1), ChatItem.User("also", seq = 2), ChatItem.Text("done")),
+            toItems(turn + ev(4, "relay_unqueued", "{\"seq\":2,\"dropped\":true}")))
+    }
+
+    @Test fun promptHeldByAStopIsQueuedThenCancelledOrTakenOver() {
+        val held = listOf(
+            ev(1, "relay_prompt", "{\"text\":\"one\"}"),
+            ev(2, "relay_queued", "{\"seq\":1}"),
+            ev(3, "relay_held", "{\"surface\":\"desktop\"}"),
+            ev(4, "relay_prompt", "{\"text\":\"two\",\"queued\":true}"),
+        )
+        val note = toItems(held)[0] as ChatItem.Note
+        assert(note.text.startsWith("Stopped in the desktop app"))
+        assertEquals(listOf(ChatItem.User("one", seq = 1, queued = true), ChatItem.User("two", seq = 4, queued = true)), toItems(held).drop(1))
+        assertEquals(listOf(ChatItem.User("two", seq = 4, cancelled = true), ChatItem.User("one", seq = 1, queued = true)),
+            toItems(held + ev(5, "relay_unqueued", "{\"seq\":4,\"cancelled\":true}")).drop(1))
+        assertEquals(listOf(ChatItem.Note("Taken over from your computer: Claude runs it here now"), ChatItem.User("one", seq = 1), ChatItem.User("two", seq = 4)),
+            toItems(held + ev(5, "relay_takeover", "{}") + ev(6, "relay_unqueued", "{\"seq\":1}") + ev(7, "relay_unqueued", "{\"seq\":4}")).drop(1))
     }
 
     @Test fun reducesSettingsAndLocalCommands() {
@@ -122,7 +165,7 @@ class ReducerTest {
             ev(7, "relay_child", """{"id":"c2","status":"error"}"""),
         ))
         assertEquals(listOf(
-            ChatItem.User("go"),
+            ChatItem.User("go", seq = 1),
             ChatItem.Tool("t1", "Start sub-session", "pong", "{\n  \"prompt\": \"Reply PONG\",\n  \"title\": \"pong\"\n}", null),
             ChatItem.Child("c1", "pong", "idle", "PONG"),
             ChatItem.Child("c2", "other", "error", ""),
@@ -243,7 +286,13 @@ class ReducerTest {
     }
 
     @Test fun promptImages() {
-        assertEquals(listOf(ChatItem.User("", listOf("/api/uploads/a.jpg", "/api/uploads/b.png"))), toItems(listOf(
+        assertEquals(listOf(ChatItem.User("", listOf("/api/uploads/a.jpg", "/api/uploads/b.png"), 1)), toItems(listOf(
             ev(1, "relay_prompt", """{"text":"","images":[{"id":"a","media_type":"image/jpeg"},{"id":"b","media_type":"image/png"}]}"""))))
+    }
+
+    @Test fun rewindNote() {
+        assertEquals(listOf(ChatItem.User("a", seq = 1), ChatItem.Note("Rewound on your computer · 2 files restored")), toItems(listOf(
+            ev(1, "relay_prompt", """{"text":"a"}"""),
+            ev(3, "relay_rewind", """{"from":2,"text":"b","on":"computer","files":["x","y"]}"""))))
     }
 }
