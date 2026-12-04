@@ -179,3 +179,14 @@ test('a phone prompt waiting under the old id goes to the fork the moment it is 
   assert.equal(sessions.get(id)!.sdk_session_id, fork);
   assert.deepEqual(got.cmds.map((c) => c.kind === 'prompt' && c.text), ['then run the tests']);
 });
+// #32: the same across a restart: the waiting prompt is kept under the old id, and still goes to the fork.
+test('a phone prompt kept over a restart under the old id goes to the fork once it is followed', async () => {
+  const { id, orig, fork, kept, forkFile } = forked('x');
+  // As Relay starts again: the prompt waited mid-turn under the old id (written out as it stopped), no mod has polled yet.
+  const seq = events.append(id, 'relay_prompt', { text: 'after the restart', queued: true })!.seq;
+  bridge.restoreWaiting([{ sdkId: orig, surface: 'desktop', queue: [], later: [{ text: 'after the restart', seq }] }]);
+  writeFileSync(forkFile, [...kept, line('x4', 'x2', 'user', 'rewound here')].join('\n') + '\n');
+  const got = await bridge.poll({ session: fork, surface: 'desktop' }, new AbortController().signal);
+  assert.equal(sessions.get(id)!.sdk_session_id, fork);
+  assert.deepEqual(got.cmds.map((c) => c.kind === 'prompt' && c.text), ['after the restart']);
+});

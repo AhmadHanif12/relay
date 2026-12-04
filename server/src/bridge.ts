@@ -194,7 +194,7 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
   const full = [text, ...images.map((i) => `[Image from my phone: ${uploadPath(i)}]`)].filter(Boolean).join('\n\n');
   // Older mods hand "/compact" to the engine as a prompt, which it refuses: say why now rather than after its retries.
   if (b.v < 5 && SLASH.test(text.trim())) {
-    emit(sessionId, 'relay_error', { message: `The Relay mod on your computer is too old to run ${text.trim().split(/\s/)[0]} from the phone. Run /reload-plugins there once (or Take over) to update it.` });
+    emit(sessionId, 'relay_error', { message: `The Relay mod on your computer is too old to run ${text.trim().split(/\s/)[0]} from the phone. Type /reload-plugins in that session on your computer once to update it.` });
     return true;
   }
   // Mid-turn: it waits for that turn to end (the desktop app's engine), or joins it (newer Claude Code) — the apps say
