@@ -207,6 +207,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS left_sdk (sdk_id TEXT PRIMARY KEY, session_i
 const leftGet = db.prepare(`SELECT session_id FROM left_sdk WHERE sdk_id = ?`);
 const leftSet = db.prepare(`INSERT OR REPLACE INTO left_sdk (sdk_id, session_id) VALUES (?, ?)`);
 export const wasLeft = (sdkId: string) => !!leftGet.get(sdkId);
+/** The Relay session that followed a fork off this id (kept over a restart), if one did. */
+export const leftFor = (sdkId: string) => (leftGet.get(sdkId) as { session_id: string } | undefined)?.session_id;
 
 /** The Relay session `forkId` was forked from, or null. Points it at the fork and hides what the fork dropped. */
 export async function followFork(forkId: string, cwd: string, emit: Rewinders['emit']): Promise<string | null> {

@@ -168,3 +168,14 @@ test('a transcript is read on as it grows (not again whole): half-written lines 
   assert.equal(again.title, 'rewritten');
   assert.doesNotMatch(again.text, /reply words/);
 });
+
+// #32: what the phone sent that waited under the old id goes to the fork as soon as the fork is followed.
+test('a phone prompt waiting under the old id goes to the fork the moment it is followed', async () => {
+  const { id, orig, fork, kept, forkFile } = forked('w');
+  await bridge.poll({ session: orig, surface: 'desktop', running: true, now: true }, new AbortController().signal);
+  assert.equal(bridge.sendToBridge(id, 'then run the tests'), true); // mid-turn: waits for the turn's end
+  writeFileSync(forkFile, [...kept, line('w4', 'w2', 'user', 'rewound here')].join('\n') + '\n');
+  const got = await bridge.poll({ session: fork, surface: 'desktop' }, new AbortController().signal);
+  assert.equal(sessions.get(id)!.sdk_session_id, fork);
+  assert.deepEqual(got.cmds.map((c) => c.kind === 'prompt' && c.text), ['then run the tests']);
+});

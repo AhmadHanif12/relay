@@ -496,3 +496,20 @@ test("a Stop from the phone before the prompt it handed over went in: the phone'
   bridge.sendToBridge('rrev', 'two');
   assert.deepEqual((await bridge.poll({ session: SDKR, surface: 'desktop' }, never)).cmds.map((c: any) => c.text), ['two']);
 });
+
+// #32 across a restart: the waiting prompt's link to its Relay session is gone, the fork table isn't.
+test('a prompt waiting under the old id over a restart still finds the fork', async (t) => {
+  const OLD = '32323232-aaaa-3333-4444-555555555555', FORK = '32323232-bbbb-3333-4444-555555555555';
+  sessions.create({ id: 'r32b', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't32b' });
+  sessions.update('r32b', { sdk_session_id: FORK });
+  const { db } = await import('./db.ts');
+  db.prepare(`INSERT OR REPLACE INTO left_sdk (sdk_id, session_id) VALUES (?, ?)`).run(OLD, 'r32b');
+  bridge.restoreWaiting([{ sdkId: OLD, surface: 'desktop', queue: [], later: [{ text: 'kept over the restart', seq: 7 }] }]);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 });
+  await bridge.poll({ session: FORK, surface: 'desktop', now: true }, never);
+  bridge.runOrphaned();
+  bridge.runOrphaned(Date.now() + 10_000);
+  const got = await bridge.poll({ session: FORK, surface: 'desktop' }, never);
+  t.mock.timers.reset();
+  assert.deepEqual(got.cmds.map((c) => c.kind === 'prompt' && c.text), ['kept over the restart']);
+});

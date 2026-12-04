@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
-import { followFork, wasLeft } from './rewind.js';
+import { followFork, leftFor, wasLeft } from './rewind.js';
 import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
@@ -113,7 +113,13 @@ async function load(sdkId: string, mode: string) {
   if (!o || !insideRoot(o.cwd)) return null;
   // A rewind in the desktop app forks the session: the Relay session it came from follows it.
   const was = await followFork(sdkId, o.cwd, emit).catch((e) => { console.error('followFork', e); return null; });
-  if (was) { console.log(JSON.stringify({ msg: 'followed a fork', relay: was, sdk: sdkId })); void syncOutside(was); return sessions.get(was)!; }
+  if (was) {
+    console.log(JSON.stringify({ msg: 'followed a fork', relay: was, sdk: sdkId }));
+    // What the phone sent that was still waiting under the old id goes to the fork now, not at the next orphan check.
+    for (const ob of [...bridges.values()]) if (ob.sdkId !== sdkId && (ob.relay === was || leftFor(ob.sdkId) === was)) toFork(ob, sessions.get(was)!);
+    void syncOutside(was);
+    return sessions.get(was)!;
+  }
   const rid = randomUUID();
   sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: mode, effort: null, compact_window: null, title: o.title });
   sessions.update(rid, { sdk_session_id: o.id });
@@ -232,20 +238,28 @@ export function runOrphaned(now = Date.now()) {
     notHeld.set(b.sdkId, since);
     if (now - since < 10_000) continue;
     notHeld.delete(b.sdkId);
-    const s = sessions.bySdk(b.sdkId) ?? (b.relay ? sessions.get(b.relay) : undefined);
+    const rid = b.relay ?? leftFor(b.sdkId); // after a restart b.relay is gone; the fork table isn't
+    const s = sessions.bySdk(b.sdkId) ?? (rid ? sessions.get(rid) : undefined);
+    if (!s) { b.queue = []; b.later = []; b.held = undefined; continue; }
+    if (toFork(b, s)) continue;
     b.queue = []; b.later = []; b.held = undefined;
-    if (!s) continue;
-    // Its session followed a fork (a rewind in the desktop app) that a computer holds: they wait for that one's mod.
-    const nb = s.sdk_session_id !== b.sdkId ? holder(s.sdk_session_id) ?? awaitMod(s.sdk_session_id) : null;
-    if (nb) {
-      nb.relay = s.id;
-      if (nb.held) nb.held.prompts.push(...waiting);
-      else if (busy(nb) && !joinsMidTurn(nb.sdkId)) nb.later.push(...waiting);
-      else { nb.queue.push(...waiting.map((c) => ({ id: randomUUID(), kind: 'prompt' as const, text: c.text, seq: c.seq, queued: true }))); nb.wake?.(); }
-      continue;
-    }
     for (const c of waiting) { settleEcho(s.id, c.text.trim(), 'ran', c.seq); sendPrompt(s.id, c.text, 'user', [], true); }
   }
+}
+
+/** The session followed a fork (a rewind in the desktop app) that a computer holds: what the phone sent that waited
+ *  under the old id waits for that one's mod instead, in the order sent. False = no such computer. */
+function toFork(b: Bridge, s: { id: string; sdk_session_id: string | null }): boolean {
+  const nb = s.sdk_session_id && s.sdk_session_id !== b.sdkId ? holder(s.sdk_session_id) ?? bridges.get(s.sdk_session_id) ?? awaitMod(s.sdk_session_id) : null;
+  if (!nb) return false;
+  const waiting = [...b.queue.filter((c) => c.kind === 'prompt'), ...b.later, ...(b.held?.prompts ?? [])] as { text: string; seq?: number }[];
+  b.queue = b.queue.filter((c) => c.kind !== 'prompt'); b.later = []; b.held = undefined;
+  nb.relay = s.id;
+  if (!waiting.length) return true;
+  if (nb.held) nb.held.prompts.push(...waiting);
+  else if (busy(nb) && !joinsMidTurn(nb.sdkId)) nb.later.push(...waiting);
+  else { nb.queue.push(...waiting.map((c) => ({ id: randomUUID(), kind: 'prompt' as const, text: c.text, seq: c.seq, queued: true }))); nb.wake?.(); }
+  return true;
 }
 setInterval(runOrphaned, 10_000).unref();
 
