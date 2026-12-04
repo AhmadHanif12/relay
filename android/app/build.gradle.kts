@@ -14,7 +14,7 @@ android {
         applicationId = "app.relay"
         minSdk = 29
         targetSdk = 35
-        versionName = "0.1.45.22"
+        versionName = "0.1.45.23"
         // From versionName, so every build (local 4-part ones too) installs as an update: 0.1.45.21 -> 145021.
         // Holds while minor and patch stay under 100 and the 4th part under 1000.
         versionCode = versionName!!.split('.').map { it.toInt() }.let { v -> v[0] * 10_000_000 + v[1] * 100_000 + v[2] * 1_000 + v.getOrElse(3) { 0 } }
