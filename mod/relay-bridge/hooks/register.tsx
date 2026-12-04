@@ -34,7 +34,7 @@ type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; 
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 2
+const BUILD = 3
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
