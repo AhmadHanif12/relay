@@ -70,6 +70,8 @@ class RelayApi private constructor(val base: String) {
     suspend fun session(id: String): Session = get("/api/sessions/$id")
     /** 3s timeout: used to validate a URL and as the online probe. */
     suspend fun machine(): MachineInfo = json.decodeFromString(call("/api/machine", null, client = probeHttp))
+    /** Newest APK in this machine's ~/relay-builds; null = none. 3s timeout: asked of every machine on an update check. */
+    suspend fun apk(): Apk? = json.decodeFromString(call("/api/apk", null, client = probeHttp))
     /** null path = $HOME; result.path of that call is the home dir. */
     suspend fun fs(path: String? = null, files: Boolean = false): Dir =
         get("/api/fs?" + listOfNotNull(path?.let { "path=" + URLEncoder.encode(it, "UTF-8").replace("+", "%20") }, "files=1".takeIf { files }).joinToString("&"))

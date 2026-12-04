@@ -45,6 +45,10 @@ data class Session(
     val label get() = plainMentions(title)
 }
 
+/** GET /api/apk: newest Android build on a machine; [url] is a signed /api/file link. */
+@Serializable
+data class Apk(val version: String, val url: String, val size: Long = 0)
+
 @Serializable
 data class MachineInfo(val name: String, val host: String? = null, val home: String = "", val version: Int = 0)
 

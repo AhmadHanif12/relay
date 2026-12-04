@@ -13,11 +13,15 @@ import androidx.core.content.IntentCompat
 import app.relay.BuildConfig
 import app.relay.MainActivity
 import app.relay.R
+import app.relay.data.Machines
 import app.relay.data.RelayApi
 import app.relay.notify.Notices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,7 +29,7 @@ import kotlinx.serialization.Serializable
 import okhttp3.Request
 
 /**
- * App updates from GitHub releases: check the latest release, then stream relay.apk straight into a
+ * App updates from GitHub releases or a machine's local builds (GET /api/apk): find the newest, then stream it straight into a
  * PackageInstaller session. Android shows its own "Update?" prompt (and, the first time, the
  * "install unknown apps" switch); once Relay has installed itself, Android 12+ can skip the prompt.
  */
@@ -65,25 +69,32 @@ object Updater {
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("relay", Context.MODE_PRIVATE)
 
-    /** Ask GitHub. Leaves a download/install in progress alone. */
+    /** Ask GitHub and every machine (its ~/relay-builds); the newest wins. Leaves a download/install in progress alone. */
     suspend fun check(ctx: Context): State.Ready? {
         if (state.value is State.Downloading || state.value is State.Installing) return null
         state.value = State.Checking
-        return try {
+        val github = runCatching {
             val r = withContext(Dispatchers.IO) {
                 RelayApi.http.newCall(Request.Builder().url(LATEST).header("Accept", "application/vnd.github+json").build()).execute().use {
                     if (!it.isSuccessful) error("GitHub answered ${it.code}")
                     RelayApi.json.decodeFromString(Release.serializer(), it.body!!.string())
                 }
             }
-            prefs(ctx).edit().putLong("update_checked", System.currentTimeMillis()).apply()
-            val apk = r.assets.find { it.name == "relay.apk" }
-            if (apk != null && newer(r.tag_name, current)) {
-                State.Ready(r.tag_name.removePrefix("v"), apk.browser_download_url, apk.size, r.body).also { state.value = it }
-            } else { state.value = State.Current; null }
-        } catch (e: Exception) {
-            state.value = State.Failed("Couldn't check for updates: ${e.message ?: e.javaClass.simpleName}", null); null
+            r.assets.find { it.name == "relay.apk" }?.let { State.Ready(r.tag_name.removePrefix("v"), it.browser_download_url, it.size, r.body) }
         }
+        // Offline machines and older servers (no /api/apk) just don't count.
+        val local = coroutineScope {
+            Machines.list.value.map { m -> async { runCatching { m.api.apk() }.getOrNull()?.let { State.Ready(it.version, m.url.trimEnd('/') + it.url, it.size, "Built on ${m.name}.") } } }.awaitAll()
+        }.filterNotNull()
+        val e = github.exceptionOrNull()
+        if (e != null && local.isEmpty()) {
+            state.value = State.Failed("Couldn't check for updates: ${e.message ?: e.javaClass.simpleName}", null); return null
+        }
+        prefs(ctx).edit().putLong("update_checked", System.currentTimeMillis()).apply()
+        val best = (local + listOfNotNull(github.getOrNull())).filter { newer(it.version, current) }
+            .fold(null as State.Ready?) { a, b -> if (a == null || newer(b.version, a.version)) b else a }
+        state.value = best ?: State.Current
+        return best
     }
 
     /** Check at most every [maxAgeMs]; notify once per version when Relay isn't on screen. */

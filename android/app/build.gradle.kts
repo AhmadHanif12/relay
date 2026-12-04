@@ -14,8 +14,10 @@ android {
         applicationId = "app.relay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 47
         versionName = "0.1.45.21"
+        // From versionName, so every build (local 4-part ones too) installs as an update: 0.1.45.21 -> 145021.
+        // Holds while minor and patch stay under 100 and the 4th part under 1000.
+        versionCode = versionName!!.split('.').map { it.toInt() }.let { v -> v[0] * 10_000_000 + v[1] * 100_000 + v[2] * 1_000 + v.getOrElse(3) { 0 } }
         // Seed machine for updaters from <=0.1.3. Set relay.legacyUrl in ~/.gradle/gradle.properties or local.properties (not in git).
         val legacyUrl = (findProperty("relay.legacyUrl") as String?)
             ?: rootProject.file("local.properties").takeIf { it.exists() }

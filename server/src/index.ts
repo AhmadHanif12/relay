@@ -6,11 +6,12 @@ import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, createReadStream, existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
+import { goodSignature, signedFileUrl } from './signed.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
@@ -100,7 +101,9 @@ app.addHook('onRequest', async (req, reply) => {
     return;
   }
   const api = req.url.startsWith('/api') || req.url.startsWith('/ws');
-  if (req.headers['sec-fetch-site'] === 'cross-site' && (api || req.headers['sec-fetch-mode'] !== 'navigate')) return deny('cross-site', { url: req.url });
+  // A tapped download link (signed.ts) is cross-site too; its signature stands in for same-site. Owner still checked below.
+  const signed = req.method === 'GET' && req.url.startsWith('/api/file?') && goodSignature(req.query as object);
+  if (req.headers['sec-fetch-site'] === 'cross-site' && !signed && (api || req.headers['sec-fetch-mode'] !== 'navigate')) return deny('cross-site', { url: req.url });
   if (req.headers['tailscale-user-login'] !== OWNER) return deny('not owner', { login: req.headers['tailscale-user-login'] ?? null });
   if (req.headers.upgrade?.toLowerCase() === 'websocket' && sockets >= MAX_SOCKETS) return reply.code(503).send({ error: 'too many connections' });
 });
@@ -166,6 +169,25 @@ app.get('/api/file', async (req, reply) => {
   return reply.header('content-type', mimeOf(f.name)).header('content-length', f.size)
     .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`)
     .header('cache-control', 'private, no-store').send(createReadStream(f.path));
+});
+
+// A link to this file that also works when tapped in a chat or another app (24h). POST: it hands out access.
+app.post<{ Body: { path?: unknown } }>('/api/file/link', async (req, reply) => {
+  const path = req.body?.path;
+  if (typeof path !== 'string' || !fileAt(path)) return reply.code(404).send({ error: 'no such file' });
+  return { url: signedFileUrl(path) };
+});
+
+// Newest Android build in ~/relay-builds (relay-<version>.apk), for the app's update check; null = none.
+const APK_DIR = process.env.RELAY_APK_DIR ?? join(HOME, 'relay-builds');
+const vparts = (v: string) => v.split('.').map(Number);
+const vcmp = (a: string, b: string) => { const x = vparts(a), y = vparts(b); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0); return 0; };
+app.get('/api/apk', async () => {
+  let names: string[] = [];
+  try { names = readdirSync(APK_DIR); } catch { return null; }
+  const version = names.map((n) => /^relay-(\d+(?:\.\d+)*)\.apk$/.exec(n)?.[1]).filter((v): v is string => !!v).sort(vcmp).pop();
+  const f = version && fileAt(join(APK_DIR, `relay-${version}.apk`));
+  return f ? { version, url: signedFileUrl(f.path), size: f.size } : null;
 });
 
 // ---------------------------------------------------------------- bridge (mod in Claude Code on this computer)
