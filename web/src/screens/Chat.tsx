@@ -177,6 +177,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const [settings, setSettings] = useState(false);
   const [tool, setTool] = useState<'changes' | 'preview' | null>(null);
   const [rewinding, setRewinding] = useState<{ seq: number; text: string } | null>(null);
+  const [rewindList, setRewindList] = useState(false); // /rewind: pick the prompt from a list, no scrolling back
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
   const plan = useMemo(() => (mine ? livePlan(events, session?.plan) : null), [events, mine, session?.plan]);
@@ -378,10 +379,11 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
       {session?.bridge?.held && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />}
-      <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion}>
+      <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion} onRewindList={session?.agent === 'codex' ? undefined : () => setRewindList(true)}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
       <RewindSheet base={base} id={id} at={rewinding} running={running} onClose={() => setRewinding(null)} />
+      <PromptsSheet base={base} id={id} open={rewindList} onClose={() => setRewindList(false)} onPick={(p) => { setRewindList(false); setRewinding(p); }} />
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} onTool={(t) => { setSettings(false); setTool(t); }} />}
       {session && <ChangesSheet base={base} session={session} open={tool === 'changes'} onOpenChange={(o) => !o && setTool(null)} />}
@@ -552,6 +554,28 @@ function useDictation(onText: (s: string) => void) {
   return { ok: !!SR, on, toggle, stop };
 }
 
+/** /rewind: the prompts still in the chat, newest first, so an old one doesn't take scrolling back to. Picking one opens
+ *  RewindSheet. The opening prompt can't be rewound to (nothing before it). */
+function PromptsSheet({ base, id, open, onClose, onPick }: { base: string; id: string; open: boolean; onClose: () => void; onPick: (p: { seq: number; text: string }) => void }) {
+  const list = useQuery({ queryKey: [base, 'prompts', id], queryFn: () => relay(base).prompts(id), enabled: open, staleTime: 0 });
+  return (
+    <Sheet open={open} onOpenChange={(o) => { if (!o) onClose(); }} title="Rewind to…">
+      {list.isPending ? <div className="mx-5 mb-6 flex flex-col gap-2.5">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-9 w-full" />)}</div>
+        : !list.data?.length ? <p className="mx-5 mb-6 text-[14px] text-muted">No prompts to go back to</p>
+        : (
+          <div className="mx-5 mb-6 max-h-[60dvh] overflow-y-auto rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
+            {list.data.map((p) => (
+              <button key={p.seq} disabled={p.first} onClick={() => onPick(p)} className="flex w-full flex-col gap-0.5 p-3.5 text-left active:bg-paper disabled:opacity-60">
+                <span className={cn('line-clamp-2 text-[15px] whitespace-pre-wrap', p.first ? 'text-muted' : 'text-ink')}>{p.text || '(image)'}</span>
+                {p.first && <span className="text-[13px] text-muted">The first prompt: start a new session instead</span>}
+              </button>
+            ))}
+          </div>
+        )}
+    </Sheet>
+  );
+}
+
 /** Tapped a prompt: take the conversation (and optionally the files Claude edited) back to just before it, as /rewind
  *  does on the computer. The prompt's text comes back in the composer to edit and resend. */
 function RewindSheet({ base, id, at, running, onClose }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; onClose: () => void }) {
@@ -599,7 +623,7 @@ function HeldBanner({ base, id, where }: { base: string; id: string; where: stri
   );
 }
 
-function Composer({ base, id, cwd, home, running, suggestion, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; children?: React.ReactNode }) {
+function Composer({ base, id, cwd, home, running, suggestion, onRewindList, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; onRewindList?: () => void; children?: React.ReactNode }) {
   const api = relay(base);
   // Unsent text survives leaving the chat (and reloads); one entry per session, cleared when sent or emptied.
   // ponytail: drafts of deleted sessions stay behind (a few bytes each); prune on delete if it ever matters.
@@ -610,12 +634,18 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
   }, [draftKey, text]);
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
-  const commands = useCommands(base, cwd);
+  const listed = useCommands(base, cwd);
+  // /rewind opens a list of the prompts (the app's own), even where Claude Code doesn't list it.
+  const commands = onRewindList && listed && !listed.some((c) => c.name === 'rewind') ? [...listed, { name: 'rewind', description: 'Go back to an earlier prompt', argumentHint: '', builtin: true }] : listed;
   const at = useMentions(text, setText, field);
   // "/" at the start or after a space opens the picker for that word; picking replaces only that word,
   // so several skills fit in one message.
   const q = at.query === null ? slashQuery(text, at.caret) : null;
-  const pick = (name: string) => { buzz(10); const r = insertCommand(text, at.caret, name); at.place(r.text, r.caret); };
+  const pick = (name: string) => {
+    buzz(10);
+    if (name === 'rewind' && onRewindList && q !== null) { const start = at.caret - q.length - 1; at.place((text.slice(0, start) + text.slice(at.caret)).trim(), start); onRewindList(); return; }
+    const r = insertCommand(text, at.caret, name); at.place(r.text, r.caret);
+  };
   const toggleSlash = () => {
     if (q !== null) { const start = at.caret - q.length - 1; at.place(text.slice(0, start) + text.slice(at.caret), start); return; }
     const pre = text.slice(0, at.caret), ins = !pre || /\s$/.test(pre) ? '/' : ' /';
@@ -633,6 +663,7 @@ function Composer({ base, id, cwd, home, running, suggestion, children }: { base
   const send = async () => {
     const t = text.trim();
     if (!canSend) return;
+    if (t === '/rewind' && onRewindList && !att.items.length) { setText(''); onRewindList(); return; }
     voice.stop();
     const wire = at.encode(t);
     const files = att.items;

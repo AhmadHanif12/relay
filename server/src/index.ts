@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { resumeCutOff, keptNow, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
-import { rewind } from './rewind.js';
+import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
@@ -475,6 +475,10 @@ app.post('/api/sessions/:id/interrupt', async (req) => {
   return { ok: true };
 });
 
+app.get('/api/sessions/:id/prompts', async (req, reply) => {
+  const { id } = req.params as { id: string };
+  return sessions.get(id) ? promptsOf(id) : reply.code(404).send({ error: 'not found' });
+});
 app.post('/api/sessions/:id/rewind', async (req, reply) => {
   const { id } = req.params as { id: string };
   const b = (req.body ?? {}) as { seq?: unknown; code?: unknown };

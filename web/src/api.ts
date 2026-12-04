@@ -95,6 +95,7 @@ export const relay = (base: string) => {
     /** A prompt still waiting for the computer, taken back (409 once it's there). */
     cancelQueued: (id: string, seq: number) => r(`/api/sessions/${id}/queued/${seq}`, undefined, 'DELETE'),
     copyResume: (id: string) => r(`/api/sessions/${id}/copy-resume`, {}),
+    prompts: (id: string) => r<{ seq: number; text: string; first: boolean }[]>(`/api/sessions/${id}/prompts`),
     rewind: (id: string, seq: number, code: boolean) => r<{ text: string; files?: string[] }>(`/api/sessions/${id}/rewind`, { seq, code }),
     archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
     /** Deletes the session and its sub-sessions for good, with their images. */

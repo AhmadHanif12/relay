@@ -99,3 +99,15 @@ test("the desktop app's rewind (a fork) moves the Relay session to the fork and 
   assert.equal(sessions.get(id)!.synced_size, Buffer.byteLength(kept.join('\n') + '\n')); // reads on from "two, edited"
   assert.equal(await followFork(randomUUID(), cwd, emit), null);
 });
+
+test('/rewind list: the prompts still in the chat, newest first; the opening one marked (nothing before it)', async () => {
+  const { promptsOf } = await import('./rewind.ts');
+  const id = randomUUID();
+  sessions.create({ id, cwd: home, agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
+  const one = events.append(id, 'relay_prompt', { text: 'one' }).seq;
+  const two = events.append(id, 'relay_prompt', { text: 'two' }).seq;
+  events.append(id, 'relay_prompt', { text: 'three' });
+  assert.deepEqual(promptsOf(id), [{ seq: two + 1, text: 'three', first: false }, { seq: two, text: 'two', first: false }, { seq: one, text: 'one', first: true }]);
+  events.append(id, 'relay_rewind', { from: two }); // rewound to before 'two'
+  assert.deepEqual(promptsOf(id).map((p) => p.text), ['one']);
+});

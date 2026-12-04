@@ -140,6 +140,12 @@ const inChain = (o: any) => typeof o?.uuid === 'string' && !o.isSidechain && ['u
 const lineJson = (l: string) => { try { return JSON.parse(l); } catch { return null; } };
 const promptAt = (o: any) => transcriptEvents(JSON.stringify(o), '').find((e) => e.type === 'relay_prompt')?.data.text as string | undefined;
 const visiblePrompts = db.prepare(`SELECT seq, json FROM events WHERE session_id = ? AND type = 'relay_prompt' ORDER BY seq`);
+/** The prompts still in the conversation, newest first, for the apps' /rewind list (no scrolling back to find one).
+ *  first: the conversation's opening prompt, which can't be rewound to (nothing before it). */
+export function promptsOf(sessionId: string): { seq: number; text: string; first: boolean }[] {
+  const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
+  return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? '').slice(0, 300), first: i === 0 })).reverse();
+}
 
 /** The last message before byte `at` of the transcript (after a restart: no tip in memory). */
 async function tipBefore(file: string, at: number) {

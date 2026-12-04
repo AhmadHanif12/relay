@@ -81,6 +81,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.relay.data.Command
+import app.relay.data.PromptRef
 import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
 import app.relay.data.Step
@@ -182,6 +183,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     var settingsOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var rewinding by remember { mutableStateOf<ChatItem.User?>(null) }
+    var rewindList by remember { mutableStateOf(false) } // /rewind: pick the prompt from a list, no scrolling back
     val prefill = remember { mutableStateOf<String?>(null) } // a rewound prompt's text, for the composer
     var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
@@ -495,7 +497,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             api = api, sessionId = sessionId,
             running = state.running,
             suggestion = state.suggestion,
-            commands = commands,
+            commands = if (codex) commands else commands?.let { c -> if (c.any { it.name == "rewind" }) c else c + Command("rewind", "Go back to an earlier prompt", builtin = true) },
+            onRewindList = if (codex) null else ({ rewindList = true }),
             mode = session?.permissionMode,
             onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
             onModes = { modesOpen = true },
@@ -504,7 +507,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             onSend = { t, imgs ->
                 // `/btw question` goes to the side chat, not the session.
                 val q = t.trim().takeIf { imgs.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
-                if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
+                if (!codex && imgs.isEmpty() && t.trim() == "/rewind") rewindList = true
+                else if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
             },
             onStop = { store.interrupt() },
             prefill = prefill,
@@ -522,6 +526,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) }, onMessage = { t, text -> store.send(agentMessage(t, text)) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
+    if (rewindList) PromptsSheet(api, sessionId, onDismiss = { rewindList = false }) { p -> rewindList = false; rewinding = ChatItem.User(p.text, seq = p.seq) }
     rewinding?.let { u ->
         RewindSheet(u.text, running = state.running, onDismiss = { rewinding = null }) { code ->
             try {
@@ -1090,7 +1095,7 @@ private fun StatusPill(status: Int) {
 @Composable
 private fun Composer(
     api: RelayApi, sessionId: String,
-    running: Boolean, suggestion: String?, commands: List<Command>?, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
+    running: Boolean, suggestion: String?, commands: List<Command>?, onRewindList: (() -> Unit)? = null, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     model: String?, onModels: () -> Unit,
     onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
     prefill: MutableState<String?> = mutableStateOf(null),
@@ -1190,6 +1195,12 @@ private fun Composer(
         ) {
             SkillPicker(commands, sq.orEmpty()) { c ->
                 haptic(HapticFeedbackType.TextHandleMove)
+                if (c.name == "rewind" && onRewindList != null) { // a list of the prompts, not a command for Claude
+                    val at = tf.selection.start
+                    setText((text.take((at - sq.orEmpty().length - 1).coerceAtLeast(0)) + text.drop(at)).trim())
+                    onRewindList()
+                    return@SkillPicker
+                }
                 val (t, at) = insertCommand(text, tf.selection.start, c.name)
                 tf.edit { replace(0, length, t); selection = TextRange(at) }
                 focus.requestFocus()
@@ -1415,6 +1426,36 @@ private fun Glyph(lines: List<FloatArray>, size: Dp, color: Color, modifier: Mod
                 for (i in 2 until l.size step 2) lineTo(l[i] * k, l[i + 1] * k)
             }
             drawPath(path, color, style = st)
+        }
+    }
+}
+
+/** /rewind: the prompts still in the chat, newest first, so an old one doesn't take scrolling back to. Picking one opens
+ *  [RewindSheet]. The opening prompt can't be rewound to (nothing before it). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PromptsSheet(api: RelayApi, sessionId: String, onDismiss: () -> Unit, onPick: (PromptRef) -> Unit) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val prompts by produceState<List<PromptRef>?>(null, sessionId) { value = runCatching { api.prompts(sessionId) }.getOrDefault(emptyList()) }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, containerColor = Relay.Ivory, scrimColor = Relay.Scrim,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
+        Text("Rewind to…", style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 14.dp))
+        val list = prompts
+        when {
+            list == null -> Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                repeat(3) { Skeleton(Modifier.fillMaxWidth().height(36.dp)) }
+            }
+            list.isEmpty() -> Text("No prompts to go back to", style = Type.small, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp))
+            else -> LazyColumn(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp).fillMaxWidth().heightIn(max = 480.dp).card()) {
+                itemsIndexed(list, key = { _, p -> p.seq }) { i, p ->
+                    if (i > 0) HorizontalDivider(color = Relay.LineSoft)
+                    Column(Modifier.fillMaxWidth().heightIn(min = 52.dp).pressable(enabled = !p.first) { onPick(p) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(p.text.ifBlank { "(image)" }, style = Type.rowTitle, color = if (p.first) Relay.Muted else Relay.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (p.first) Text("The first prompt: start a new session instead", style = Type.small)
+                    }
+                }
+            }
         }
     }
 }

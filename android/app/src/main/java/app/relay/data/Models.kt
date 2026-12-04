@@ -88,6 +88,10 @@ data class Event(val seq: Long? = null, val type: String, val data: JsonElement?
 @Serializable
 data class EventPage(val events: List<Event>, val before: Long)
 
+/** A prompt still in the conversation, for the /rewind list; first = the opening one (nothing before it to go back to). */
+@Serializable
+data class PromptRef(val seq: Long, val text: String, val first: Boolean = false)
+
 @Serializable
 data class Command(val name: String, val description: String = "", val argumentHint: String = "", val builtin: Boolean = false)
 
