@@ -494,6 +494,16 @@ export function dropLost(kept: Set<number>) {
   }
 }
 
+/** Relay restarted: every Claude it ran went with it (relay.service kills the whole group), and their background
+ *  commands, subagents and workflows with them. One still marked running would stay "running" with a Stop that does
+ *  nothing: it's marked stopped. Called at startup, before any CLI runs again. */
+export function stopLostTasks() {
+  for (const s of sessions.list())
+    for (const t of tasksOf(s.id))
+      if (t.status === 'running' || t.status === 'pending')
+        emit(s.id, 'system', { type: 'system', subtype: 'task_notification', task_id: t.id, status: 'stopped', summary: 'Stopped: Relay restarted' });
+}
+
 /** Deletes a session and its sub-sessions for good: stops them, drops their history, images and Claude Code transcripts. */
 export async function removeTree(rootId: string): Promise<{ sessions: number; images: number }> {
   const ids = [rootId];

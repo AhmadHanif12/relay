@@ -178,3 +178,16 @@ test('a mode the computer can\'t take: refused, and the chat says why (#9)', asy
   const msgs = events.after('md', 0).filter((e: any) => e.type === 'relay_error').map((e: any) => e.data.message);
   assert.match(msgs.at(-1), /instead of plan: the desktop app takes Plan mode only/);
 });
+
+// A command running when Relay restarted died with its Claude: it isn't left "running" with a Stop that does nothing.
+test('background work cut off by a restart shows stopped, not running', async () => {
+  const { stopLostTasks } = await import('./runner.ts');
+  const { tasksOf } = await import('./tasks.ts');
+  mk('rt');
+  emit('rt', 'system', { type: 'system', subtype: 'task_started', task_id: 'b1', task_type: 'local_bash', description: 'npm test', is_backgrounded: true });
+  emit('rt', 'system', { type: 'system', subtype: 'task_started', task_id: 'b2', task_type: 'local_bash', description: 'ls', is_backgrounded: true });
+  emit('rt', 'system', { type: 'system', subtype: 'task_notification', task_id: 'b2', status: 'completed' });
+  assert.deepEqual(tasksOf('rt').map((t) => [t.id, t.status]), [['b2', 'completed'], ['b1', 'running']]);
+  stopLostTasks();
+  assert.deepEqual(tasksOf('rt').map((t) => [t.id, t.status]), [['b2', 'completed'], ['b1', 'killed']]);
+});
