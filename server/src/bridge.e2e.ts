@@ -99,6 +99,9 @@ test('a real terminal session, driven from the phone', { skip: !ON && 'set RELAY
   await api('POST', `/api/sessions/${id}/prompt`, { text: 'Use the Bash tool to run exactly `sleep 120 && touch late.txt`, then reply with only the word: elder' });
   await approve(id);
   await running(id);
+  // A long command: the mod beats (every 10 s while a turn runs) beside its poll, and the phone still shows running.
+  await until('a beat mid-turn', () => log.includes('/api/bridge/beat'), 25_000);
+  assert.equal((await session(id)).bridge?.running, true);
   const stopped = Date.now();
   assert.equal((await api('POST', `/api/sessions/${id}/interrupt`)).status, 200);
   await idle(id);

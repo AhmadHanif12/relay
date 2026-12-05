@@ -34,7 +34,7 @@ type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; 
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 3
+const BUILD = 4
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
@@ -53,8 +53,10 @@ const PERSON = new Set(['AskUserQuestion', 'ExitPlanMode'])
 // the phone's last pick; planQueued: a /plan this mod queued that hasn't landed yet (a later pick still stands then).
 // where: the surface last seen. The desktop app keeps a session's process running after you switch to another session
 // (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
-// stops: the phone's Stops so far (a prompt still being retried gives up when it changes).
-const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number } =
+// stops: the phone's Stops so far (a prompt still being retried gives up when it changes). beat: the turn running here, as
+// beat() tells it; beating: its timer is set; ended: the count of the last turn end here (a poll built before it is late).
+type Beat = { session: string; inst: string; turns: number }
+const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number; beat?: Beat; beating?: boolean; ended?: number } =
   { conf: null, fromPhone: false, started: false, asks: new Map(), stops: 0 }
 
 
@@ -129,6 +131,7 @@ async function report($: EngineInterface, where: string, side = false) {
   const tell = mode !== my.mode || session !== my.modeOf
   if (tell) { my.mode = mode; my.modeOf = session }
   const t = await turnNow($)
+  if (t.turnId !== null && !my.beat) beat($, { session, inst: t.id, turns: t.n }) // a reload mid-turn
   const r = await call<{ cmds: Cmd[]; relay?: string | null }>($, '/api/bridge/poll', {
     session,
     cwd: await $.session.cwd(),
@@ -164,6 +167,22 @@ async function poll($: EngineInterface) {
     wait = await Promise.race([step(), new Promise<number>(ok => $.clock.after(60_000, () => ok(10_000)))])
   } catch { /* wait 10 s */ }
   $.clock.after(wait, () => void poll($))
+}
+
+/** While a turn runs here, Relay hears so every 10 s beside the long poll: a long tool call can hold the poll up, and the
+ *  phone would show the session idle. The clock and the network only, nothing that waits on the engine. */
+const BEAT_MS = 10_000
+function beat($: EngineInterface, b: Beat) {
+  if (b.turns <= (my.ended ?? -1)) return
+  my.beat = b
+  if (my.beating) return
+  my.beating = true
+  const tick = () => {
+    if (!my.beat) { my.beating = false; return }
+    void call($, '/api/bridge/beat', my.beat)
+    $.clock.after(BEAT_MS, tick)
+  }
+  $.clock.after(BEAT_MS, tick)
 }
 
 /** Away on or off: Relay hears now, not at the next poll. */
@@ -334,7 +353,11 @@ export const register: Register = on => {
       const t = await turnSet($, e.turnId)
       my.stopping = false
       // A `claude -p` run draws nowhere: Relay hears nothing of it (it would list every scripted run as a session).
-      if (await surface($)) void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'start', fromPhone: my.fromPhone, inst: t.id, turns: t.n })
+      if (await surface($)) {
+        const session = await $.session.id()
+        void call($, '/api/bridge/turn', { session, phase: 'start', fromPhone: my.fromPhone, inst: t.id, turns: t.n })
+        beat($, { session, inst: t.id, turns: t.n })
+      }
     }
     return next(e)
   })
@@ -406,6 +429,8 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       const t = await turnSet($, null)
+      my.beat = undefined
+      my.ended = t.n
       const failed = 'reason' in e && e.reason === 'refusal'
       if (await surface($)) void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'end', text: e.answer?.slice(0, 2000), failed, inst: t.id, turns: t.n })
       my.fromPhone = false

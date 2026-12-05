@@ -513,3 +513,45 @@ test('a prompt waiting under the old id over a restart still finds the fork', as
   t.mock.timers.reset();
   assert.deepEqual(got.cmds.map((c) => c.kind === 'prompt' && c.text), ['kept over the restart']);
 });
+
+test('two processes on one session: commands and the surface go to the one mid-turn, else the newest; never the other', async () => {
+  const S = 'b1b1b1b1-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r42', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't42' });
+  sessions.update('r42', { sdk_session_id: S });
+  const desk = (running = false, turns = 0) => bridge.poll({ session: S, surface: 'desktop', v: 5, running, inst: 'a', turns }, never);
+  const term = (running = false, turns = 0) => bridge.poll({ session: S, surface: 'terminal', v: 5, running, inst: 'b', turns }, never);
+  await desk();
+  await new Promise((r) => setTimeout(r, 5));
+  await term(); // `claude --resume` in a terminal, started after the desktop app
+  assert.equal(bridge.sendToBridge('r42', 'hi'), true);
+  assert.deepEqual((await desk()).cmds, [], "the desktop's poll took the terminal's prompt");
+  assert.equal(bridge.bridgeInfo(S)?.surface, 'terminal', 'the surface followed the last poll');
+  assert.deepEqual((await term()).cmds.map((c) => c.kind === 'prompt' && c.text), ['hi']);
+  await bridge.turn({ session: S, phase: 'start', inst: 'a', turns: 1 }); // the desktop runs a turn now
+  assert.equal(bridge.bridgeInfo(S)?.surface, 'desktop');
+  bridge.interruptBridge('r42');
+  assert.deepEqual((await term()).cmds, [], 'the idle terminal took the Stop');
+  assert.equal(bridge.bridgeInfo(S)?.surface, 'desktop');
+  assert.deepEqual((await desk(true, 1)).cmds.map((c) => c.kind), ['interrupt']);
+  await bridge.turn({ session: S, phase: 'end', inst: 'a', turns: 2 });
+});
+
+test('a turn whose mod is quiet in a long tool call stays running while its beats come; a late beat changes nothing', async (t) => {
+  const S = 'b2b2b2b2-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r43', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't43' });
+  sessions.update('r43', { sdk_session_id: S });
+  await bridge.poll({ session: S, surface: 'desktop', running: true, inst: 'a', turns: 1 }, never);
+  await bridge.poll({ session: S, surface: 'terminal', running: false, inst: 'b', turns: 0 }, never);
+  assert.equal(sessions.get('r43')!.status, 'running');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (let i = 0; i < 8; i++) { t.mock.timers.tick(10_000); await bridge.beat({ session: S, inst: 'a', turns: 1 }); } // 80 s, no poll from it
+  await bridge.poll({ session: S, surface: 'terminal', running: false, inst: 'b', turns: 0 }, never);
+  assert.equal(sessions.get('r43')!.status, 'running', "the other process's poll ended a turn still beating");
+  assert.equal(bridge.bridgeInfo(S)?.running, true);
+  assert.equal(bridge.bridgeInfo(S)?.surface, 'desktop');
+  t.mock.timers.reset();
+  await bridge.turn({ session: S, phase: 'end', inst: 'a', turns: 2 });
+  assert.equal(sessions.get('r43')!.status, 'idle');
+  await bridge.beat({ session: S, inst: 'a', turns: 1 }); // sent just before the turn ended
+  assert.equal(sessions.get('r43')!.status, 'idle', 'a late beat restarted the turn');
+});

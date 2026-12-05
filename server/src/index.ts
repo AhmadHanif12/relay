@@ -211,6 +211,12 @@ app.post('/api/bridge/turn', async (req, reply) => {
   await bridge.turn({ session: b.session!, phase: b.phase, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, text: typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined, failed: !!b.failed, ...proc(b) });
   return { ok: true };
 });
+app.post('/api/bridge/beat', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; inst?: unknown; turns?: unknown };
+  if (!sdkId(b.session)) return reply.code(400).send({ error: 'session' });
+  await bridge.beat({ session: b.session!, ...proc(b) });
+  return { ok: true };
+});
 app.post('/api/bridge/mode-refused', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; mode?: unknown; why?: unknown };
   if (!sdkId(b.session) || !MODES.has(String(b.mode))) return reply.code(400).send({ error: 'session, mode' });

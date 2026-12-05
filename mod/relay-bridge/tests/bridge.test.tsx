@@ -435,3 +435,31 @@ test('a Stop from the phone cancels a prompt still being retried', async ($, on)
   await clock.advance(12_500)
   expect({ before, after: submits }).toEqual({ before: 1, after: 1 })
 })
+
+test('while a turn runs, Relay hears a beat every 10 s beside the poll; none once it ends', async ($, on) => {
+  const state = new Map<string, unknown>()
+  let version = 1
+  const beats: { session: string; inst: string; turns: number }[] = []
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.id', () => ({ value: 's1' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('fs.read', () => ({ value: CONF }))
+  on('state.get', (_, e) => ({ value: { value: state.get(e.key) ?? null, version } }))
+  on('state.set', (_, e) => { state.set(e.key, e.value); return { value: { isSet: true as const, version: ++version } } })
+  on('http.fetch', (_, e) => {
+    if (String(e.url).endsWith('/api/bridge/beat')) beats.push(JSON.parse(String(e.init?.body)))
+    return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
+  })
+  const clock = mock.clock(on)
+  await $.turn.start({ text: 'hi', turnId: 't1' } as never).catch(() => {})
+  await clock.advance(9_000)
+  expect(beats.length).toBe(0)
+  await clock.advance(1_000)
+  await clock.advance(10_000)
+  expect(beats.length).toBe(2)
+  expect(beats[0]).toEqual({ session: 's1', inst: expect.any(String), turns: 1 })
+  await $.turn.complete({ turnId: 't1', answer: 'done' } as never).catch(() => {})
+  await clock.advance(30_000)
+  expect(beats.length).toBe(2)
+})

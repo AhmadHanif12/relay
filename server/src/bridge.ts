@@ -12,8 +12,9 @@ import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho
 // conversation, shown live on both. The mod long-polls for commands, reports when turns start and end, and puts
 // permission prompts to the phone when asked to (see the mod for when). Relay follows the transcript file for the rest.
 
-type Cmd = { id: string; kind: 'prompt'; text: string; seq?: number; queued?: boolean } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
-  | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string } | { id: string; kind: 'reload' };
+// to: the one process (its mod's inst) the command is for; otherwise it goes to target(), whichever that is when it polls.
+type Cmd = ({ id: string; kind: 'prompt'; text: string; seq?: number; queued?: boolean } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
+  | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string } | { id: string; kind: 'reload' }) & { to?: string };
 type Bridge = {
   sdkId: string; surface: string; cwd: string; seen: number;
   running: boolean; away: boolean; fromPhone: boolean; // fromPhone: the running turn was started from the phone
@@ -31,8 +32,9 @@ type Bridge = {
   v: number; // the mod's protocol: 2 = runs "rename", 3 = "rewind", 4 = "mode", 5 = "reload" and slash commands
   build?: number; reloadAsked?: number; // the mod's BUILD, and the installed BUILD it was last told to reload for
   // Each Claude Code process on this session (the desktop app and a terminal's `claude --resume` can both hold it), by
-  // the id its mod picked: running = any of them mid-turn. turns: its count of turn events, last heard.
-  procs?: Record<string, { turns: number; running: boolean; seen: number }>;
+  // the id its mod picked: running = any of them mid-turn. turns: its count of turn events, last heard. at: when it was
+  // first heard or last had a turn event. surface: where it draws.
+  procs?: Record<string, { turns: number; running: boolean; seen: number; at: number; surface?: string }>;
   relay?: string; // the Relay session the phone's prompts here came from: still known once it follows a fork off sdkId
   inRegistry?: boolean; // its Claude Code was seen in the registry (one that never writes there isn't judged by it)
 };
@@ -41,14 +43,23 @@ const ALIVE_MS = 45_000; // polls come every <= 25 s
 
 /** What one process says it's doing. False = out of date: a poll built before the turn event it crossed on the way.
  *  Older mods send no id or count: the last word wins. */
-function heard(b: Bridge, inst = '', turns: number | undefined, running: boolean) {
-  const me = ((b.procs ??= {})[inst] ??= { turns: -1, running: false, seen: 0 });
+function heard(b: Bridge, inst = '', turns: number | undefined, running: boolean | undefined) {
+  const me = ((b.procs ??= {})[inst] ??= { turns: -1, running: false, seen: 0, at: Date.now() });
   me.seen = Date.now();
   if (turns !== undefined && turns < me.turns) return false;
+  if (turns !== undefined && turns !== me.turns) me.at = Date.now();
   me.turns = turns ?? me.turns;
-  me.running = running;
+  me.running = running ?? me.running;
   return true;
 }
+/** The process the phone's commands go to, and whose surface the phone shows: the one mid-turn, else the one started or
+ *  used most recently. Not whichever polls first, so two processes on one session (the desktop app, and `claude
+ *  --resume` in a terminal) don't take turns at it. */
+function target(b: Bridge): string | undefined {
+  const live = Object.entries(b.procs ?? {}).filter(([, x]) => Date.now() - x.seen < ALIVE_MS);
+  return live.sort(([, x], [, y]) => Number(y.running) - Number(x.running) || y.at - x.at)[0]?.[0];
+}
+const pin = (b: Bridge) => { const s = b.procs?.[target(b) ?? '']?.surface; if (s) b.surface = s; };
 // ponytail: a process gone without a turn end stops counting after ALIVE_MS, noticed at the next poll or turn event.
 const procsRunning = (b: Bridge) => Object.values(b.procs ?? {}).some((x) => x.running && Date.now() - x.seen < ALIVE_MS);
 const HOLD_MS = Number(process.env.RELAY_HOLD_MS) || 25_000; // tests: short, else every held poll costs them 25 s
@@ -136,15 +147,24 @@ export type PollIn = { session: string; cwd?: string; surface?: string; running?
 /** Heartbeat + long poll: answers queued commands at once, else waits up to HOLD_MS for one. */
 export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null }> {
   let b = bridges.get(p.session);
+  const was = alive(b);
+  if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
+  const me = p.inst ?? '';
+  const fresh = heard(b, me, p.turns, p.running);
+  b.procs![me]!.surface = p.surface ?? b.procs![me]!.surface;
+  const mine = target(b) === me;
   // Answered at once when new (so the computer knows it's connected) or when "away" or the mode changed (the mod reports
   // those itself).
-  const now = !b || !alive(b) || b.away !== !!p.away;
-  if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
-  Object.assign(b, { seen: Date.now(), surface: p.surface ?? b.surface, cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1, build: p.build });
+  const now = !was || (mine && b.away !== !!p.away);
+  b.seen = Date.now();
+  // Another process on this session: it counts for running (above), the rest is the target's.
+  pin(b);
+  if (mine) Object.assign(b, { cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1, build: p.build });
   // A newer copy of the mod is installed (a local release): an idle session loads it, once per installed build.
-  const inst = b.v >= 5 ? installedModBuild() : 0;
-  if (inst > (b.build ?? 0) && b.reloadAsked !== inst && !p.running) { b.reloadAsked = inst; b.queue.push({ id: randomUUID(), kind: 'reload' }); }
-  if (p.running !== undefined && heard(b, p.inst, p.turns, p.running) && procsRunning(b) !== b.running)
+  // ponytail: asked once per bridge, so a second process on it with the old build waits for the next build.
+  const inst = (p.v ?? 1) >= 5 ? installedModBuild() : 0;
+  if (inst > (p.build ?? 0) && b.reloadAsked !== inst && !p.running) { b.reloadAsked = inst; b.queue.push({ id: randomUUID(), kind: 'reload', to: me }); }
+  if (p.running !== undefined && fresh && procsRunning(b) !== b.running)
     await turn({ session: p.session, phase: p.running ? 'start' : 'end', inst: p.inst, turns: p.turns, fromPhone: p.fromPhone });
   const s = await relaySession(p.session, p.mode).catch(() => null);
   // Added on the computer while idle (a rename, a prompt typed there): the phone sees it within a poll, not only on open.
@@ -161,7 +181,8 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   if (s && isLive(s.id)) release(s.id, b.running); // Relay's own copy of the session steps aside while idle
   // A mode told (it changed there, or Relay hadn't taken it): answered at once once the session is here, so the poll it
   // rode on isn't held beside the next one. Not before: the mod tells it with every poll until then.
-  if (!b.queue.length && !now && !p.now && !(p.mode !== undefined && s)) {
+  const forMe = (c: Cmd) => (c.to ?? target(b!) ?? me) === me;
+  if (!b.queue.some(forMe) && !now && !p.now && !(p.mode !== undefined && s)) {
     const all = (b.waiting ??= new Set());
     b.wake = () => all.forEach((f) => f());
     let end = () => {};
@@ -175,7 +196,8 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   }
   b.seen = Date.now();
   // A side report (p.now): its commands are left for the mod's poll loop, woken for them.
-  const cmds = p.now ? [] : b.queue.splice(0);
+  const cmds = p.now ? [] : b.queue.filter(forMe);
+  b.queue = b.queue.filter((c) => !cmds.includes(c));
   // Queued prompts the computer now has: out of the phone's reach (it can't take them back from there).
   if (s) for (const c of cmds) if (c.kind === 'prompt' && c.queued && c.seq) emit(s.id, 'relay_delivered', { seq: c.seq });
   // A prompt the computer is about to run: the phone's next waits as if mid-turn (the desktop app's engine would merge them).
@@ -357,6 +379,7 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
   if (b) {
     if (!heard(b, p.inst, p.turns, p.phase === 'start')) return; // its poll already told of a later one
     b.running = procsRunning(b); b.seen = Date.now(); b.handed = undefined;
+    pin(b);
   }
   // The turn is over (reported once: the mod's call and its poll may both say so).
   if (b && was && !b.running) next(b);
@@ -388,6 +411,17 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
     else { turnChanges(s.id); setStatus(s.id, 'idle'); }
   }
   if (b) b.fromPhone = false;
+}
+
+/** A turn still running there: the mod beats every 10 s while one runs, beside its long poll (which a long tool call can
+ *  hold up). Its process stays alive and running, as a poll saying so would keep it. */
+export async function beat(p: { session: string; inst?: string; turns?: number }) {
+  const b = bridges.get(p.session);
+  if (!b || !heard(b, p.inst, p.turns, true)) return; // its turn already ended (the beat crossed the turn end)
+  b.seen = Date.now();
+  if (!b.running) return turn({ session: p.session, phase: 'start', inst: p.inst, turns: p.turns });
+  const s = sessions.bySdk(p.session);
+  if (s && s.status !== 'running') { setStatus(s.id, 'running'); follow(s.id); }
 }
 
 /** The computer's Claude Code wouldn't take a phone prompt. */
