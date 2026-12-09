@@ -96,6 +96,7 @@ const holder = (sdkId: string | null | undefined) => {
   const b = sdkId ? bridges.get(sdkId) : undefined;
   return alive(b) ?? (b && heldOnComputer(b.sdkId) ? b : null);
 };
+const oldModOf = (b: Bridge) => (b.build ?? 0) < installedModBuild();
 /** For the app: where the session is open and what it's doing; offline = its mod isn't answering right now.
  *  The registry too: a mod quiet through a long engine call is still Live while its Claude Code says busy or waiting;
  *  one whose Claude Code quit (no goodbye from the mod) isn't, though it polled a moment ago. */
@@ -105,7 +106,9 @@ export const bridgeInfo = (sdkId: string | null | undefined) => {
   const st = holderEntry(b.sdkId)?.status;
   if (st) b.inRegistry = true;
   const offline = alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell';
-  return { surface: b.surface, running: b.running, away: b.away, ...(offline && { offline: true }), ...(b.held && { held: b.held.since }) };
+  // oldMod: running an older copy of the mod than the installed one (a local release); a mod from before BUILD counts as 0.
+  const oldMod = oldModOf(b);
+  return { surface: b.surface, running: b.running, away: b.away, ...(offline && { offline: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }) };
 };
 
 /**
@@ -483,11 +486,12 @@ export function cancelQueued(sessionId: string, seq: number): boolean {
  * Take over from a computer whose Claude Code is held by a Stop and nobody's there to type: that Claude Code is closed
  * (as closing the session there would) and Relay runs what the phone sent, in the same conversation. The desktop app
  * reopens it from the transcript, Relay's turns included. Only on the person's own tap in the app.
+ * Also one idle on an older mod than the one installed (the desktop app can't reload it): opened there again, it loads the new one.
  */
 export async function takeOver(sessionId: string): Promise<{ ok: true } | { error: string; code: number }> {
   const s = sessions.get(sessionId), sdk = s?.sdk_session_id;
   const b = sdk ? bridges.get(sdk) : undefined;
-  if (!s || !sdk || !b?.held) return { error: 'Not waiting on your computer', code: 409 };
+  if (!s || !sdk || !b || !(b.held || (oldModOf(b) && !b.running))) return { error: 'Not waiting on your computer', code: 409 };
   const who = holderEntry(sdk);
   if (who) {
     // The registry's pid, checked to still be a Claude Code (a pid can be reused once its process is gone).
@@ -501,7 +505,7 @@ export async function takeOver(sessionId: string): Promise<{ ok: true } | { erro
   bridges.delete(sdk); // its mod is gone with it: what comes next runs here
   // Everything the phone sent that the computer hasn't taken, in the order sent, shown after the Take over note.
   const queued = b.queue.flatMap((c) => (c.kind === 'prompt' ? [{ text: c.text, seq: c.seq }] : []));
-  const prompts = [...b.later, ...b.held.prompts, ...queued].sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+  const prompts = [...b.later, ...(b.held?.prompts ?? []), ...queued].sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
   b.held = undefined;
   emit(sessionId, 'relay_takeover', { surface: b.surface });
   for (const p of prompts) settleEcho(sessionId, p.text.trim(), 'ran', p.seq);

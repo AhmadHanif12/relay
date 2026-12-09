@@ -362,6 +362,17 @@ test('a newer installed mod: an idle session is told to reload it, once per buil
   assert.equal(await reloads({ v: 5, build: 1, running: false }), 1);
   assert.equal(await reloads({ v: 5, build: 1 }), 0, 'asked once for this build');
   assert.equal(await reloads({ v: 5, build: 2 }), 0, 'already current');
+  assert.equal(bridge.bridgeInfo(SDK)?.oldMod, undefined, 'current mod: no flag');
+  await reloads({ v: 5, build: 1, surface: 'desktop' });
+  assert.equal(bridge.bridgeInfo(SDK)?.oldMod, true, 'the phone shows the session runs an older mod');
+  const SDK40 = '40404040-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r40', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't40' });
+  sessions.update('r40', { sdk_session_id: SDK40 });
+  await bridge.poll({ session: SDK40, surface: 'desktop', v: 5, build: 1, running: true }, never);
+  assert.equal((await bridge.takeOver('r40') as { code: number }).code, 409, 'not mid-turn');
+  await bridge.poll({ session: SDK40, surface: 'desktop', v: 5, build: 1, running: false }, never);
+  assert.deepEqual(await bridge.takeOver('r40'), { ok: true }, 'idle on an old mod: the phone can take it over');
+  assert.equal(bridge.bridgeOf(SDK40), null);
   rmSync(join(hooks, '..', '..'), { recursive: true });
   // A v4 mod would hand "/compact" to its engine as a prompt, which refuses it: the phone hears why at once.
   await bridge.poll({ session: SDK, surface: 'terminal', v: 4 }, never);

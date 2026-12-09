@@ -465,15 +465,17 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
         // A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
-        session?.bridge?.takeIf { it.held != null }?.let { b ->
+        // Also an older mod there: taken over while idle, it loads the new one when opened there again.
+        session?.bridge?.takeIf { it.held != null || it.oldMod }?.let { b ->
             var confirm by remember { mutableStateOf(false) }
             var taking by remember { mutableStateOf(false) }
             val where = b.where
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait.",
+                Text(if (b.held != null) "Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait."
+                    else "Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one.",
                     style = Type.small.copy(fontSize = 13.sp, color = Relay.Amber, lineHeight = 18.sp))
-                Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)
+                if (b.held != null || !b.running) Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)
                     .pressable(enabled = !taking) { confirm = true }.padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Take over here" },
                     style = Type.small.copy(fontSize = 13.sp, color = Relay.Ink, fontWeight = FontWeight.SemiBold))
             }

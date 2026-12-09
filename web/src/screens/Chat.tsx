@@ -378,7 +378,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
-      {session?.bridge?.held && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />}
+      {session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
+        : session?.bridge?.oldMod && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
+          text="Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one." />}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion} onRewindList={session?.agent === 'codex' ? undefined : () => setRewindList(true)}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
@@ -606,8 +608,9 @@ function RewindSheet({ base, id, at, running, onClose }: { base: string; id: str
   );
 }
 
-/** A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over. */
-function HeldBanner({ base, id, where }: { base: string; id: string; where: string }) {
+/** A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
+ *  Also an older mod there (text): taken over while idle, it loads the new one when opened there again. */
+function HeldBanner({ base, id, where, text, canTake = true }: { base: string; id: string; where: string; text?: string; canTake?: boolean }) {
   const [busy, setBusy] = useState(false);
   const qc = useQueryClient();
   const take = () => {
@@ -617,8 +620,8 @@ function HeldBanner({ base, id, where }: { base: string; id: string; where: stri
   };
   return (
     <div className="mx-4 mb-2 flex flex-col gap-2 rounded-[14px] border border-line bg-surface px-3.5 py-2.5 text-[13px] leading-[18px] text-amber">
-      Stopped in {where} on your computer. It takes no prompts from your phone until someone types there; yours wait.
-      <button disabled={busy} onClick={take} className="self-start rounded-full bg-amber-tint px-3 py-1.5 font-semibold text-ink">{busy ? 'Taking over…' : 'Take over here'}</button>
+      {text ?? `Stopped in ${where} on your computer. It takes no prompts from your phone until someone types there; yours wait.`}
+      {canTake && <button disabled={busy} onClick={take} className="self-start rounded-full bg-amber-tint px-3 py-1.5 font-semibold text-ink">{busy ? 'Taking over…' : 'Take over here'}</button>}
     </div>
   );
 }
