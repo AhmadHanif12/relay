@@ -53,14 +53,25 @@ const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
 // on every proxied request (incl. WebSocket upgrades); we listen on loopback so nothing else reaches us.
-function ownerLogin(): string {
+function ownerLogin(): string | undefined {
   if (process.env.RELAY_OWNER) return process.env.RELAY_OWNER;
-  const st = JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' }));
-  const login = st.User?.[String(st.Self?.UserID)]?.LoginName;
-  if (!login) throw new Error('could not read owner login from tailscale status');
-  return login;
+  try {
+    const st = JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' }));
+    return st.User?.[String(st.Self?.UserID)]?.LoginName || undefined;
+  } catch { return undefined; }
 }
-const OWNER = ownerLogin();
+// Right after a boot Tailscale may not be up yet: wait for it (up to 3 min) instead of failing the start, which the
+// launcher would count against this version and roll back.
+async function waitOwner(): Promise<string> {
+  for (let i = 0; i < 90; i++) {
+    const login = ownerLogin();
+    if (login) return login;
+    if (i === 0) console.error('Waiting for Tailscale to report this machine\'s owner…');
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error('could not read owner login from tailscale status');
+}
+const OWNER = await waitOwner();
 
 export const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
 await app.register(websocket);
