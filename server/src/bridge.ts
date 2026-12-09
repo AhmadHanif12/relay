@@ -165,7 +165,10 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   if (mine) Object.assign(b, { cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1, build: p.build });
   // A newer copy of the mod is installed (a local release): an idle session loads it, once per installed build.
   // ponytail: asked once per bridge, so a second process on it with the old build waits for the next build.
-  const inst = (p.v ?? 1) >= 5 ? installedModBuild() : 0;
+  // Not in the desktop app: it runs Claude Code as a non-interactive session, where /reload-plugins runs only when
+  // typed there by the person (a mod's command is refused, and the refusal lands in their chat). Those load the new
+  // copy when the app restarts their process.
+  const inst = (p.v ?? 1) >= 5 && p.surface !== 'desktop' ? installedModBuild() : 0;
   if (inst > (p.build ?? 0) && b.reloadAsked !== inst && !p.running) { b.reloadAsked = inst; b.queue.push({ id: randomUUID(), kind: 'reload', to: me }); }
   if (p.running !== undefined && fresh && procsRunning(b) !== b.running)
     await turn({ session: p.session, phase: p.running ? 'start' : 'end', inst: p.inst, turns: p.turns, fromPhone: p.fromPhone });

@@ -357,6 +357,7 @@ test('a newer installed mod: an idle session is told to reload it, once per buil
   writeFileSync(join(hooks, 'register.tsx'), "const SELF = 'relay-bridge'\nconst BUILD = 2\n");
   const reloads = async (p: Partial<bridge.PollIn>) => (await bridge.poll({ session: SDK, surface: 'terminal', ...p }, never)).cmds.filter((c) => c.kind === 'reload').length;
   assert.equal(await reloads({ v: 4 }), 0, 'a mod without "reload" is not asked');
+  assert.equal(await reloads({ v: 5, build: 1, surface: 'desktop' }), 0, "the desktop app's sessions can't reload a mod");
   assert.equal(await reloads({ v: 5, build: 1, running: true }), 0, 'not mid-turn');
   assert.equal(await reloads({ v: 5, build: 1, running: false }), 1);
   assert.equal(await reloads({ v: 5, build: 1 }), 0, 'asked once for this build');
