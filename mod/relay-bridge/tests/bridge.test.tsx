@@ -346,7 +346,7 @@ for (const [name, cmd, fails, want] of [
     await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
     await clock.advance(1)
     await clock.advance(15_000)
-    expect(polls[0]).toMatchObject({ v: 5, build: expect.any(Number) })
+    expect(polls[0]).toMatchObject({ v: 6, build: expect.any(Number) })
     expect(runs).toEqual([want])
     expect(submits).toBe(0)
     expect(dropped.length).toBe(fails ? 1 : 0)

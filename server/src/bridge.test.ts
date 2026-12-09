@@ -555,3 +555,29 @@ test('a turn whose mod is quiet in a long tool call stays running while its beat
   await bridge.beat({ session: S, inst: 'a', turns: 1 }); // sent just before the turn ended
   assert.equal(sessions.get('r43')!.status, 'idle', 'a late beat restarted the turn');
 });
+
+test("sessions archived in the desktop app leave Relay's list, and come back when unarchived there", async () => {
+  const mk = (id: string, host: string | null) => {
+    sessions.create({ id, cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: id });
+    if (host) sessions.setFamily(id, host, null);
+  };
+  mk('arch-a', 'local_a'); mk('arch-b', 'local_b'); mk('arch-mine', 'local_m'); mk('arch-busy', 'local_busy'); mk('arch-none', null);
+  sessions.archive('arch-mine'); // archived here by the person: the desktop app doesn't bring it back
+  const listed = () => new Set(sessions.list().map((s) => s.id));
+
+  // Asked of a v6 desktop mod, once a minute across all sessions; never of a terminal or an older mod.
+  const D = '99999999-2222-3333-4444-555555555555';
+  bridge.askArchivesNow();
+  assert.equal((await bridge.poll({ session: D, surface: 'terminal', v: 6 }, never)).archives, undefined);
+  assert.equal((await bridge.poll({ session: D, surface: 'desktop', v: 5, now: true }, never)).archives, undefined);
+  assert.equal((await bridge.poll({ session: D, surface: 'desktop', v: 6, now: true }, never)).archives, true);
+  assert.equal((await bridge.poll({ session: D, surface: 'desktop', v: 6, now: true }, never)).archives, undefined, 'not again within the minute');
+
+  assert.deepEqual(sessions.mirrorArchived(['local_a', 'local_m', 'local_busy'], ['local_b'], (id) => id === 'arch-busy'), { archived: 1, unarchived: 0 });
+  let l = listed();
+  assert.ok(!l.has('arch-a') && l.has('arch-b') && l.has('arch-busy') && l.has('arch-none') && !l.has('arch-mine'));
+  bridge.mirrorArchives(['local_m'], ['local_a', 'local_m']); // unarchived in the app
+  l = listed();
+  assert.ok(l.has('arch-a'), 'back');
+  assert.ok(!l.has('arch-mine'), "one archived in Relay stays archived");
+});

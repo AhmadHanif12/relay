@@ -63,6 +63,9 @@ const pin = (b: Bridge) => { const s = b.procs?.[target(b) ?? '']?.surface; if (
 // ponytail: a process gone without a turn end stops counting after ALIVE_MS, noticed at the next poll or turn event.
 const procsRunning = (b: Bridge) => Object.values(b.procs ?? {}).some((x) => x.running && Date.now() - x.seen < ALIVE_MS);
 const HOLD_MS = Number(process.env.RELAY_HOLD_MS) || 25_000; // tests: short, else every held poll costs them 25 s
+// How often a desktop session's mod is asked for the desktop app's archive list (one session per ask).
+const ARCHIVES_MS = 60_000;
+let archivesAsked = 0;
 // ponytail: a hand-over that never reports back (its turn start, or a refusal) stops counting after 30 s.
 const busy = (b: Bridge) => b.running || Date.now() - (b.handed ?? 0) < 30_000;
 const SLASH = /^\/[\w:-]+(\s|$)/; // a slash command, run as such (no turn of its own to wait for)
@@ -145,7 +148,7 @@ export { relaySession as bringIn };
 export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean; v?: number; build?: number; mode?: string; inst?: string; turns?: number; fromPhone?: boolean; now?: boolean };
 
 /** Heartbeat + long poll: answers queued commands at once, else waits up to HOLD_MS for one. */
-export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null }> {
+export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null; archives?: true }> {
   let b = bridges.get(p.session);
   const was = alive(b);
   if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
@@ -202,8 +205,20 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   if (s) for (const c of cmds) if (c.kind === 'prompt' && c.queued && c.seq) emit(s.id, 'relay_delivered', { seq: c.seq });
   // A prompt the computer is about to run: the phone's next waits as if mid-turn (the desktop app's engine would merge them).
   if (cmds.some((c) => c.kind === 'prompt' && !SLASH.test(c.text.trim()))) b.handed = Date.now();
-  return { cmds, relay: s?.id ?? null };
+  // The desktop app's archive list lives on the computer the app's window runs on, which Relay can't read: a desktop
+  // session's mod (v6) fetches it for Relay through the app's own session tool, see mirrorArchives.
+  const archives = p.surface === 'desktop' && (p.v ?? 1) >= 6 && Date.now() - archivesAsked > ARCHIVES_MS;
+  if (archives) archivesAsked = Date.now();
+  return { cmds, relay: s?.id ?? null, ...(archives && { archives: true as const }) };
 }
+
+/** Sessions archived in the desktop app leave Relay's list too, and come back when unarchived there. One Relay is
+ *  running itself stays (the phone is using it). */
+export function mirrorArchives(archived: string[], open: string[]) {
+  return sessions.mirrorArchived(archived, open, isLive);
+}
+/** Tests: the next desktop poll is asked again. */
+export const askArchivesNow = () => { archivesAsked = 0; };
 
 /** The phone's prompt, for a session a computer holds: queued for its mod. False = no bridge (Relay runs it). */
 export function sendToBridge(sessionId: string, text: string, images: Image[] = [], from: 'user' | 'child' = 'user'): boolean {

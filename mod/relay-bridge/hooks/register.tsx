@@ -34,7 +34,7 @@ type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; 
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 4
+const BUILD = 5
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
@@ -132,7 +132,7 @@ async function report($: EngineInterface, where: string, side = false) {
   if (tell) { my.mode = mode; my.modeOf = session }
   const t = await turnNow($)
   if (t.turnId !== null && !my.beat) beat($, { session, inst: t.id, turns: t.n }) // a reload mid-turn
-  const r = await call<{ cmds: Cmd[]; relay?: string | null }>($, '/api/bridge/poll', {
+  const r = await call<{ cmds: Cmd[]; relay?: string | null; archives?: boolean }>($, '/api/bridge/poll', {
     session,
     cwd: await $.session.cwd(),
     surface: where,
@@ -142,7 +142,7 @@ async function report($: EngineInterface, where: string, side = false) {
     away: await read($, away),
     ...(tell && { mode }),
     fromPhone: my.fromPhone, // a Relay restarted mid-turn learns who started it from here
-    v: 5, // runs "rename", "rewind", "mode", "reload" and slash commands
+    v: 6, // runs "rename", "rewind", "mode", "reload" and slash commands; sends the desktop app's archive list
     build: BUILD,
     ...(side && { now: true }),
   })
@@ -150,8 +150,28 @@ async function report($: EngineInterface, where: string, side = false) {
   if ((await read($, connected)) !== !!r) await update($, connected, () => !!r)
   // Relay already took them off its queue: one refused (a rename past a Stop here, a Stop as the turn ends anyway)
   // mustn't lose the rest. A phone prompt's own refusal reaches Relay from deliver.
+  if (r?.archives) void archives($)
   for (const cmd of r?.cmds ?? []) await run($, cmd).catch(() => {})
   return !!r
+}
+
+/** The desktop app keeps its archive list on the computer its window runs on; its session tool (this session's own MCP
+ *  server from the app) reads it. Relay hides what's archived there. This session isn't in the list: it's open. */
+async function archives($: EngineInterface) {
+  try {
+    const r = await $.mcp.call('ccd_session_mgmt', 'list_sessions', { include_archived: true, limit: 5000 })
+    if (r.isError) return
+    const text = r.content.map((c) => (c.type === 'text' ? c.text ?? '' : '')).join('\n')
+    // The list, then a note from the app: the longest bracketed stretch that parses.
+    type Row = { sessionId?: string; isArchived?: boolean }
+    let list: Row[] | null = null
+    const start = text.indexOf('[')
+    for (let end = text.lastIndexOf(']'); !list && start >= 0 && end > start; end = text.lastIndexOf(']', end - 1))
+      try { list = JSON.parse(text.slice(start, end + 1)) as Row[] } catch { /* a bracket in the note */ }
+    if (!Array.isArray(list)) return
+    const ids = (archived: boolean) => list!.filter((s) => s.sessionId && !!s.isArchived === archived).map((s) => s.sessionId!)
+    await call($, '/api/bridge/archives', { archived: ids(true), open: ids(false) })
+  } catch { /* not the desktop app, or the app's tool changed: Relay asks again in a minute */ }
 }
 
 // One long poll at a time, for as long as the session runs. A step that never settles (an engine call that hangs) is

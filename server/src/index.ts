@@ -217,6 +217,13 @@ app.post('/api/bridge/beat', async (req, reply) => {
   await bridge.beat({ session: b.session!, ...proc(b) });
   return { ok: true };
 });
+app.post('/api/bridge/archives', async (req, reply) => {
+  const b = (req.body ?? {}) as { archived?: unknown; open?: unknown };
+  const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.startsWith('local_')).slice(0, 5000) : null);
+  const archived = ids(b.archived), open = ids(b.open);
+  if (!archived || !open) return reply.code(400).send({ error: 'archived, open' });
+  return bridge.mirrorArchives(archived, open);
+});
 app.post('/api/bridge/mode-refused', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; mode?: unknown; why?: unknown };
   if (!sdkId(b.session) || !MODES.has(String(b.mode))) return reply.code(400).send({ error: 'session, mode' });

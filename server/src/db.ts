@@ -113,6 +113,16 @@ export const sessions = {
   archive: (id: string) => q.archive.run(id).changes > 0,
   children: (id: string) => q.children.all(id) as Session[],
   recentCwds: () => (q.recentCwds.all() as { cwd: string }[]).map((r) => r.cwd),
+  /** The desktop app's archive list (its local_ ids), mirrored. A mirrored archive is 2, not 1, so unarchiving there brings
+   *  back only those, never one archived here. Sessions keep: whose desktop id Relay never learned, and those busy() says
+   *  Relay is running. */
+  mirrorArchived(archived: string[], open: string[], busy: (id: string) => boolean) {
+    const off = (db.prepare(`SELECT id FROM sessions WHERE archived = 0 AND host_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(archived)) as { id: string }[])
+      .filter((r) => !busy(r.id));
+    for (const r of off) db.prepare(`UPDATE sessions SET archived = 2 WHERE id = ?`).run(r.id);
+    const on = db.prepare(`UPDATE sessions SET archived = 0 WHERE archived = 2 AND host_id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(open)).changes;
+    return { archived: off.length, unarchived: Number(on) };
+  },
   /** Not a user-visible change, so updated_at stays. */
   setFamily: (id: string, host: string | null, parentHost: string | null) => db.prepare(`UPDATE sessions SET host_id = COALESCE(?, host_id), parent_host = COALESCE(?, parent_host) WHERE id = ?`).run(host, parentHost, id),
   /** Desktop sub-sessions -> the Relay session of the desktop session that started them. Not parent_id: that one is Relay's own (reports, cascades). */

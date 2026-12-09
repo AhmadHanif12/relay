@@ -12,6 +12,7 @@ type Opts = {
   wait?: (n: number) => unknown // the answer to the n-th /wait (a value, or a promise of one)
   commands?: string[]
   settings?: unknown
+  archives?: boolean // Relay asks for the desktop app's archive list on the first poll
 }
 
 function setup(on: any, o: Opts) {
@@ -36,7 +37,7 @@ function setup(on: any, o: Opts) {
     ;(bodies[path] ??= []).push(e.init?.body ? JSON.parse(String(e.init.body)) : undefined)
     if (path === '/api/bridge/poll') {
       const n = polls++
-      return n === 0 ? ok({ cmds: o.cmds ?? [], relay: o.relay ? o.relay(n) : 'r1' }) : n < 4 ? ok({ cmds: [], relay: o.relay ? o.relay(n) : 'r1' }) : { value: { status: 503, ok: false, headers: {}, text: '' } }
+      return n === 0 ? ok({ cmds: o.cmds ?? [], relay: o.relay ? o.relay(n) : 'r1', ...(o.archives && { archives: true }) }) : n < 4 ? ok({ cmds: [], relay: o.relay ? o.relay(n) : 'r1' }) : { value: { status: 503, ok: false, headers: {}, text: '' } }
     }
     if (path === '/api/bridge/ask') return ok({ id: 'ask1' })
     if (path.endsWith('/wait')) return await (o.wait?.(waits++) ?? ok({ done: false }))
@@ -121,4 +122,19 @@ test('#31 every poll says whether the phone started the running turn', async ($,
   const { bodies } = setup(on, {})
   await started($, on)
   expect(bodies['/api/bridge/poll']![0].fromPhone).toBe(false)
+})
+
+test("desktop app archives: asked by Relay, the app's own list goes to Relay, archived and open", async ($, on) => {
+  const { bodies } = setup(on, { surface: 'desktop', archives: true })
+  const asked: unknown[] = []
+  on('mcp.call', (_: unknown, e: any) => {
+    asked.push(e)
+    const list = [{ sessionId: 'local_a', isArchived: true }, { sessionId: 'local_b', isArchived: false }]
+    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify(list, null, 2) + '\n\nOnly sessions on this SSH connection [note].' }] } } as never
+  })
+  const clock = await started($, on)
+  for (let i = 0; i < 5 && !bodies['/api/bridge/archives']; i++) await clock.advance(1)
+  expect(asked[0]).toMatchObject({ server: 'ccd_session_mgmt', tool: 'list_sessions', args: { include_archived: true } })
+  expect(bodies['/api/bridge/archives']?.[0]).toEqual({ archived: ['local_a'], open: ['local_b'] })
+  expect(bodies['/api/bridge/poll']![0].v).toBe(6)
 })
