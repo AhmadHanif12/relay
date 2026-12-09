@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
-import { mkdirSync, existsSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, rmSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -12,6 +12,8 @@ export const UPLOADS = join(dir, 'uploads');
 export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 export const uploadPath = (img: { id: string; media_type: string }) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
 db.exec('PRAGMA journal_mode = WAL');
+// The WAL file keeps its biggest size otherwise (a VACUUM writes the whole database through it).
+db.exec('PRAGMA journal_size_limit = 67108864');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS sessions (
@@ -189,8 +191,8 @@ function storeImage(b: any): string | null {
   return `${id}.${ext}`;
 }
 
-/** Deletes a session's events and row, plus the image files only it used. Returns how many files were removed. */
-export function removeSession(id: string): number {
+/** Deletes a session's events and row (unless `keepRow`), plus the image files only it used. Returns how many files were removed. */
+export function removeSession(id: string, keepRow = false): number {
   const files = new Set<string>();
   for (const e of (q.imageEvents.all(id) as Row[]).map(row)) {
     const d = e.data as any;
@@ -204,7 +206,7 @@ export function removeSession(id: string): number {
     }
   }
   db.exec('BEGIN');
-  try { q.removeEvents.run(id); q.remove.run(id); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
+  try { q.removeEvents.run(id); if (!keepRow) q.remove.run(id); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
   let n = 0;
   for (const f of files) if (existsSync(f)) { rmSync(f, { force: true }); n++; }
   return n;
@@ -264,3 +266,27 @@ export const events = {
     return { events: unrewound(sessionId, page).map((r) => slim(row(r))), before: more ? page[0].seq : 0 };
   },
 };
+
+const DAY = 86_400_000;
+const VACUUMED = join(dir, 'vacuumed'); // its mtime: the last VACUUM
+/**
+ * Keeps relay.db from growing forever (#45). Drops the history of sessions archived here (archived = 1) and idle for
+ * `days`: the row stays, so search still finds the title and a desktop session isn't adopted again as a new one. Not
+ * those the desktop app archived (2): unarchiving there brings them back with their chat. Plus events whose session is
+ * gone. Then a VACUUM at most weekly: deleted rows only leave free pages, the file shrinks only then.
+ * ponytail: VACUUM blocks the event loop (~1 s per 100 MB); go incremental_vacuum if databases get much bigger.
+ */
+export function prune(now = Date.now(), days = 30): { sessions: number; orphans: number; vacuumed: boolean } {
+  const old = db.prepare(`SELECT id FROM sessions s WHERE archived = 1 AND updated_at < ? AND EXISTS (SELECT 1 FROM events WHERE session_id = s.id)`)
+    .all(now - days * DAY) as { id: string }[];
+  for (const { id } of old) removeSession(id, true);
+  const orphans = Number(db.prepare(`DELETE FROM events WHERE session_id NOT IN (SELECT id FROM sessions)`).run().changes);
+  let vacuumed = false;
+  if (!existsSync(VACUUMED) || now - statSync(VACUUMED).mtimeMs > 7 * DAY) {
+    db.exec('VACUUM');
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    writeFileSync(VACUUMED, new Date(now).toISOString());
+    vacuumed = true;
+  }
+  return { sessions: old.length, orphans, vacuumed };
+}

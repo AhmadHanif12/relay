@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { sessions, events, slim, search, cutOff, dir as dataDir } from './db.js';
+import { sessions, events, slim, search, cutOff, prune, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { goodSignature, signedFileUrl } from './signed.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
@@ -749,4 +749,8 @@ try {
 void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
+// Old archived history out, and a weekly VACUUM (db.ts prune): a minute after start, then daily.
+const pruneDb = () => { try { const r = prune(); if (r.sessions || r.orphans || r.vacuumed) app.log.info(r, 'database pruned'); } catch (err) { app.log.warn({ err }, 'database prune'); } };
+setTimeout(pruneDb, 60_000).unref();
+setInterval(pruneDb, 86_400_000).unref();
 app.log.info({ owner: OWNER }, 'relay up');
