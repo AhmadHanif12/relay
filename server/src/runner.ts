@@ -834,34 +834,44 @@ export async function applySettings(sessionId: string, p: { model?: string; perm
 export type BtwTurn = { q: string; a: string };
 
 /**
- * Side question ("by the way"): a throwaway fork of the transcript. No tools, no hooks/plugins, nothing saved,
- * so the session itself (running or not) never sees it. Earlier side Q&A is replayed in the prompt.
+ * Side question ("by the way"): a throwaway fork of the transcript, nothing saved, so the session itself (running or
+ * not) never sees it. Earlier side Q&A is replayed in the prompt. Same system prompt, settings, tools and MCP servers
+ * as the session (start()), so it reads the session's prompt cache instead of writing the whole conversation again;
+ * the instructions ride in the prompt for the same reason. Tools stay listed but every call is refused by an SDK hook
+ * (runs before permission rules; the user's own hooks are off here).
  */
+const BTW_DENY = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const,
+  permissionDecisionReason: 'Tools are off in side questions: answer from the conversation so far.' } };
+
 export async function btw(sessionId: string, text: string, history: BtwTurn[]): Promise<string> {
   const s = sessions.get(sessionId)!;
   if (s.agent === 'codex') throw new Error('Side questions are not available for Codex sessions yet');
+  if (!s.sdk_session_id) throw new Error('Nothing to ask about yet: send a first message in this session');
   const prior = history.map((h) => `Earlier side question: ${h.q}\nYour answer: ${h.a}`).join('\n\n');
   const q = query({
-    prompt: (prior ? `${prior}\n\nNew side question: ` : '') + text,
+    prompt: '[Side question: the main work carries on separately. Answer directly and concisely from the conversation so far. ' +
+      'Tools are off here, so do not offer to run or change anything.]\n\n' + (prior ? `${prior}\n\nNew side question: ` : '') + text,
     options: {
       cwd: s.cwd,
       model: s.model,
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
       pathToClaudeCodeExecutable: CLAUDE,
-      resume: s.sdk_session_id!,
+      resume: s.sdk_session_id,
       forkSession: true,
       persistSession: false,
-      tools: [],
-      settingSources: [],
-      maxTurns: 1,
-      systemPrompt: { type: 'preset', preset: 'claude_code', append:
-        'The user is asking a quick side question while the main work carries on separately. ' +
-        'Answer it directly and concisely from the conversation so far. You have no tools here, so do not offer to run or change anything.' },
+      settingSources: ['user', 'project'],
+      systemPrompt: { type: 'preset', preset: 'claude_code' },
+      env: { ...process.env, RELAY_SESSION: '1' },
+      mcpServers: { relay: relayTools(sessionId) },
+      settings: { disableAllHooks: true },
+      hooks: { PreToolUse: [{ hooks: [async () => BTW_DENY] }] },
+      maxTurns: 3, // a refused tool call costs a turn; the answer comes in the next
     },
   });
   for await (const m of q as AsyncIterable<SDKMessage>) {
     if (m.type !== 'result') continue;
-    if (m.subtype !== 'success' || m.is_error) throw new Error('side chat failed');
+    if (m.subtype === 'success' && !m.is_error && m.num_turns === 0 && !m.result) continue; // model-less result the CLI sends first
+    if (m.subtype !== 'success' || m.is_error) throw new Error(`side chat failed: ${('errors' in m && m.errors?.join('; ')) || m.subtype}`);
     return m.result;
   }
   throw new Error('side chat ended without an answer');
