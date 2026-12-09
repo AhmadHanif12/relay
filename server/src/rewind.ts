@@ -142,9 +142,12 @@ const promptAt = (o: any) => transcriptEvents(JSON.stringify(o), '').find((e) =>
 const visiblePrompts = db.prepare(`SELECT seq, json FROM events WHERE session_id = ? AND type = 'relay_prompt' ORDER BY seq`);
 /** The prompts still in the conversation, newest first, for the apps' /rewind list (no scrolling back to find one).
  *  first: the conversation's opening prompt, which can't be rewound to (nothing before it). */
+// Built-in commands that run on the computer and never reach the model: not a turn of the conversation to go back to.
+const LOCAL_COMMAND = /^\/(rename|compact|rewind|clear|model|effort|permissions|context|cost|usage|status|config|help|resume|exit|btw)\b/;
 export function promptsOf(sessionId: string): { seq: number; text: string; first: boolean }[] {
   const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
-  return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? '').slice(0, 300), first: i === 0 })).reverse();
+  return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? ''), first: i === 0 }))
+    .filter((p) => !LOCAL_COMMAND.test(p.text.trim())).map((p) => ({ ...p, text: p.text.slice(0, 300) })).reverse();
 }
 
 /** The last message before byte `at` of the transcript (after a restart: no tip in memory). */

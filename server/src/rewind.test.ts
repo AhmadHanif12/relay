@@ -111,3 +111,12 @@ test('/rewind list: the prompts still in the chat, newest first; the opening one
   events.append(id, 'relay_rewind', { from: two }); // rewound to before 'two'
   assert.deepEqual(promptsOf(id).map((p) => p.text), ['one']);
 });
+
+test('/rewind list: commands run on the computer (/rename, /compact…) are no turn to go back to; skills are', async () => {
+  const { promptsOf } = await import('./rewind.ts');
+  const id = randomUUID();
+  sessions.create({ id, cwd: home, agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't' });
+  for (const text of ['one', '/rename New name', '/review the diff', '/compact', ' /rewind', '/renamer'])
+    events.append(id, 'relay_prompt', { text });
+  assert.deepEqual(promptsOf(id).map((p) => p.text), ['/renamer', '/review the diff', 'one']);
+});
