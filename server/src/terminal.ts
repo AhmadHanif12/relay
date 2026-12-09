@@ -259,7 +259,7 @@ export const modelAlias = (m: string | null) => (m && ['opus', 'sonnet', 'haiku'
 /**
  * Sessions a Claude Code process outside Relay holds open, id -> 'desktop app' | 'terminal'. The desktop app keeps a
  * process per opened session with the chat in memory; it won't see messages sent from Relay until it restarts.
- * ponytail: ps only (Linux, macOS); Windows returns nothing, add a Get-CimInstance Win32_Process query if needed there.
+ * The registry covers any OS; older Claude Code without it is found by its `--resume <id>` in the process list.
  */
 let psCache: { at: number; map: Map<string, string> } | null = null;
 export async function openElsewhere(): Promise<Map<string, string>> {
@@ -274,16 +274,27 @@ export async function openElsewhere(): Promise<Map<string, string>> {
       map.set(r.sessionId, r.entrypoint === 'claude-desktop' ? 'desktop app' : 'terminal');
     } catch { /* half-written or gone */ }
   }
-  if (process.platform !== 'win32') { // older Claude Code without the registry
-    const out = await promisify(execFile)('ps', ['-ww', '-eo', 'ppid=,args='], { maxBuffer: 16 << 20 }).then((r) => r.stdout, () => '');
-    for (const line of out.split('\n')) {
-      const m = line.match(/^\s*(\d+)\s+(.*)$/);
-      if (!m || Number(m[1]) === process.pid) continue; // Relay's own Claude processes
-      const id = m[2].match(/--resume[= ]([0-9a-f]{8}-[0-9a-f-]{27})/)?.[1];
-      if (id) map.set(id, m[2].includes('ccd-cli') ? 'desktop app' : 'terminal');
-    }
-  }
+  const [bin, args] = procList();
+  const out = await promisify(execFile)(bin, args, { maxBuffer: 16 << 20, timeout: 10_000, windowsHide: true }).then((r) => r.stdout, () => '');
+  for (const [id, where] of resumedIn(out)) map.set(id, where);
   psCache = { at: Date.now(), map };
+  return map;
+}
+
+/** The command listing every process as "<parent pid> <command line>" lines: ps, or Win32_Process on Windows. */
+export const procList = (platform = process.platform): [string, string[]] => platform === 'win32'
+  ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ParentProcessId) $($_.CommandLine)" }']]
+  : ['ps', ['-ww', '-eo', 'ppid=,args=']];
+
+/** Sessions a `--resume <id>` in that list holds, Relay's own children (parent `self`) left out. */
+export function resumedIn(out: string, self = process.pid): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!m || Number(m[1]) === self) continue;
+    const id = m[2].match(/--resume[= ]"?([0-9a-f]{8}-[0-9a-f-]{27})/)?.[1];
+    if (id) map.set(id, m[2].includes('ccd-cli') ? 'desktop app' : 'terminal');
+  }
   return map;
 }
 

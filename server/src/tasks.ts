@@ -62,11 +62,12 @@ export function tasksOf(sessionId: string, live = true): Task[] {
   return list;
 }
 
-/** Claude Code writes each task's output to $TMPDIR/claude-<uid>/<escaped cwd>/<sdk session>/tasks/<task>.output. */
+/** Claude Code writes each task's output to $TMPDIR/claude-<uid>/<escaped cwd>/<sdk session>/tasks/<task>.output
+ *  (no uid on Windows: %TEMP%\\claude\\…). ponytail: the Windows folder name is unverified there; wrong = no task output, no crash. */
 function outputPath(sessionId: string, taskId: string): string | null {
   const sdk = sessions.get(sessionId)?.sdk_session_id;
   if (!sdk || !/^[a-z0-9]+$/i.test(taskId)) return null;
-  const root = join(tmpdir(), `claude-${process.getuid?.() ?? 0}`);
+  const root = join(tmpdir(), process.getuid ? `claude-${process.getuid()}` : 'claude');
   if (!existsSync(root)) return null;
   for (const proj of readdirSync(root)) {
     const p = join(root, proj, sdk, 'tasks', `${taskId}.output`);

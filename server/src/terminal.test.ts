@@ -8,7 +8,7 @@ const root = mkdtempSync(join(homedir(), '.relay-projects-test-'));
 process.env.RELAY_CLAUDE_PROJECTS = root;
 const running = mkdtempSync(join(homedir(), '.relay-sessions-test-'));
 process.env.RELAY_CLAUDE_SESSIONS = running;
-const { outsideSessions, outsideSession, outsideEvents, transcriptEvents, modelAlias, openElsewhere } = await import('./terminal.ts');
+const { outsideSessions, outsideSession, outsideEvents, transcriptEvents, modelAlias, openElsewhere, procList, resumedIn } = await import('./terminal.ts');
 
 const line = (o: object) => JSON.stringify(o);
 function session(id: string, entrypoint: string, prompt: string, reply: string) {
@@ -144,4 +144,30 @@ test("a reply typed in the desktop app after one of its notes (a session it star
   const u = (content: unknown) => JSON.stringify({ type: 'user', message: { role: 'user', content } });
   const ev = transcriptEvents([u([{ type: 'text', text: note }, { type: 'text', text: 'Yes, fix them' }]), u(note + 'Leave it'), u(note)].join('\n'), 'x');
   assert.deepEqual(ev.map((e) => e.data), [{ text: 'Yes, fix them', from: 'user' }, { text: 'Leave it', from: 'user' }]);
+});
+
+test('older Claude Code is found by --resume in the process list: ps on Linux/macOS, Win32_Process on Windows', () => {
+  assert.equal(procList('linux')[0], 'ps');
+  assert.equal(procList('darwin')[0], 'ps');
+  assert.equal(procList('win32')[0], 'powershell');
+  assert.match(procList('win32')[1].at(-1)!, /Win32_Process.*ParentProcessId.*CommandLine/);
+  const a = '11111111-2222-3333-4444-555555555555', b = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', c = '99999999-8888-7777-6666-555555555555';
+  const ps = [
+    `  812 /home/u/.local/bin/claude --resume ${a}`,
+    ` 4000 /opt/Claude/claude-code/ccd-cli/claude --resume=${b} --output-format stream-json`,
+    ` 4242 /home/u/.local/bin/claude --resume ${c}`, // Relay's own child
+    '    1 /sbin/init',
+  ].join('\n');
+  assert.deepEqual([...resumedIn(ps, 4242)], [[a, 'terminal'], [b, 'desktop app']]);
+  // PowerShell: CRLF lines, quoted args, processes with no command line (System, Idle).
+  const win = [
+    '0 ',
+    '4 ',
+    `6120 "C:\\Users\\u\\.local\\bin\\claude.exe" --resume "${a}"`,
+    `7000 C:\\Users\\u\\AppData\\Local\\AnthropicClaude\\ccd-cli\\claude.exe --resume ${b}`,
+    `4242 "C:\\Users\\u\\.local\\bin\\claude.exe" --resume ${c}`,
+    '',
+  ].join('\r\n');
+  assert.deepEqual([...resumedIn(win, 4242)], [[a, 'terminal'], [b, 'desktop app']]);
+  assert.equal(resumedIn('').size, 0); // command missing or failed: registry only
 });
