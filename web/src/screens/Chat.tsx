@@ -402,9 +402,10 @@ function BridgeTag({ b }: { b: NonNullable<Session['bridge']> }) {
   const where = b.surface === 'desktop' ? 'Desktop' : b.surface === 'vscode' ? 'VS Code' : 'Terminal';
   return (
     <span title={b.offline ? `Open in ${bridgeWhere(b)}, which isn't answering right now. What you send waits and runs there when it's back.`
+      : b.by === 'computer' ? `Claude in ${bridgeWhere(b)} is working on a prompt typed on your computer. What you send now waits for it, or joins it.`
       : `Live in ${bridgeWhere(b)} on your computer: what you send runs there.${b.away ? ' Away: its approvals come here.' : ''}`}
       className={cn('shrink-0 rounded-full px-1.5 py-px text-[10.5px] font-semibold', b.offline ? 'bg-amber-tint text-amber' : 'bg-ok-tint text-ok')}>
-      {b.offline ? 'Waiting' : 'Live'} · {where}
+      {b.offline ? 'Waiting' : b.by === 'computer' ? 'Busy' : 'Live'} · {where}
     </span>
   );
 }

@@ -637,3 +637,50 @@ test("sessions archived in the desktop app leave Relay's list, and come back whe
   assert.ok(l.has('arch-a'), 'back');
   assert.ok(!l.has('arch-mine'), "one archived in Relay stays archived");
 });
+
+test('#41 a v7 mod says how each phone prompt went: busy until it does, however long; the next waits, then goes in', async () => {
+  const S = '41414141-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r41', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't41' });
+  sessions.update('r41', { sdk_session_id: S });
+  const mod = async (delivering: string[]) => (await bridge.poll({ session: S, surface: 'desktop', v: 7, delivering }, never)).cmds as any[];
+  const prompts = () => events.after('r41', 0).filter((e: any) => e.type === 'relay_prompt');
+  await mod([]);
+  bridge.sendToBridge('r41', 'yes');
+  const [one] = await mod([]);
+  const real = Date.now;
+  Date.now = () => real() + 31_000; // past the 30 s older mods get: this one hasn't said, so it's still going in
+  try {
+    bridge.sendToBridge('r41', 'yes');
+    assert.equal(prompts()[1].data.queued, true, 'mid-hand-over: queued');
+    assert.deepEqual(await mod([one.id]), [], 'waits here, not in the engine beside the first');
+  } finally { Date.now = real; }
+  bridge.taken(S, one.id); // it went in: no turn running, so the next goes now
+  const [two] = await mod([]);
+  assert.equal(two.text, 'yes');
+  assert.equal(two.seq, prompts()[1].seq);
+  // That copy of the mod no longer lists it (reloaded, or done without a word): not in hand any more.
+  await mod([]);
+  bridge.sendToBridge('r41', 'three');
+  assert.equal(prompts()[2].data.queued, undefined, 'idle: straight in');
+  // A turn typed on the computer: the phone sees whose it is.
+  await bridge.turn({ session: S, phase: 'start', fromPhone: false });
+  assert.equal(bridge.bridgeInfo(S)?.by, 'computer');
+  await bridge.turn({ session: S, phase: 'end' });
+  assert.equal(bridge.bridgeInfo(S)?.by, undefined);
+});
+
+test('#41 a refusal names its prompt: the same words sent twice, the right one is held', async () => {
+  const S = '41414141-3333-3333-4444-555555555555';
+  sessions.create({ id: 'r41b', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't41b' });
+  sessions.update('r41b', { sdk_session_id: S });
+  const mod = async (delivering: string[]) => (await bridge.poll({ session: S, surface: 'terminal', v: 7, delivering }, never)).cmds as any[];
+  await mod([]);
+  bridge.sendToBridge('r41b', 'ok');
+  const [a] = await mod([]);
+  bridge.sendToBridge('r41b', 'ok'); // waits for the first to go in
+  bridge.taken(S, a.id);
+  const [b] = await mod([a.id]);
+  bridge.dropped(S, 'ok', 'the session was stopped and nobody has sent input since', b.id);
+  const sent = events.after('r41b', 0).filter((e: any) => e.type === 'relay_prompt');
+  assert.deepEqual(bridge.waitingNow().find((w) => w.sdkId === S)?.held?.prompts.map((p) => p.seq), [sent[1].seq], 'the second is the one held, not the first');
+});

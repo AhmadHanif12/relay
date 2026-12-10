@@ -708,7 +708,7 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
                 Spacer(Modifier.width(6.dp))
                 // Open on the computer: what you send runs there. Amber while its Claude Code isn't answering: it waits.
                 session?.bridge?.let { b ->
-                    Text((if (b.offline) "Waiting · " else "Live · ") + when (b.surface) { "desktop" -> "Desktop"; "vscode" -> "VS Code"; else -> "Terminal" },
+                    Text((if (b.offline) "Waiting · " else if (b.by == "computer") "Busy · " else "Live · ") + when (b.surface) { "desktop" -> "Desktop"; "vscode" -> "VS Code"; else -> "Terminal" },
                         Modifier.clip(CircleShape).background(if (b.offline) Relay.AmberTint else Relay.OkTint).padding(horizontal = 6.dp, vertical = 1.dp),
                         style = Type.small.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = if (b.offline) Relay.Amber else Relay.Ok), maxLines = 1)
                     Spacer(Modifier.width(6.dp))
