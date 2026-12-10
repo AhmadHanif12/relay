@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { db, sessions, unrewound } from './db.js';
 import { heldOnComputer, transcriptEvents, transcriptFile } from './terminal.js';
+import * as codex from './codex.js';
 
 // Rewind: the conversation goes back to just before one of its prompts, as /rewind does in Claude Code; optionally the
 // files Claude edited go back too, from the backups Claude Code keeps (~/.claude/file-history/<session>/). The prompt's
@@ -29,15 +30,20 @@ const rawText = (m: any): string => { const c = m?.content; return typeof c === 
 const promptOf = (m: { type: string; message: unknown }) =>
   m.type === 'user' ? (transcriptEvents(JSON.stringify({ type: 'user', message: m.message }), '').find((e) => e.type === 'relay_prompt')?.data.text as string | undefined) : undefined;
 
+/** The prompt at `seq` in Relay's log, and how many later prompts say the same (to count back from the end). */
+function promptRow(sessionId: string, seq: number) {
+  const mine = unrewound(sessionId, q.prompts.all(sessionId, seq) as { seq: number; json: string }[]);
+  if (mine[0]?.seq !== seq) fail(404, 'No such prompt');
+  const text = String(JSON.parse(mine[0].json).text ?? '').trim();
+  return { text, later: mine.slice(1).filter((r) => String(JSON.parse(r.json).text ?? '').trim() === text).length };
+}
+
 /**
  * The transcript entry of the prompt at `seq` in Relay's log: the same text, counted from the end (a prompt sent twice).
  * Relay's own prompts reach the transcript with notes or skills around them, so containing the text is enough.
  */
 export async function locate(sdkId: string, sessionId: string, seq: number) {
-  const mine = unrewound(sessionId, q.prompts.all(sessionId, seq) as { seq: number; json: string }[]);
-  if (mine[0]?.seq !== seq) fail(404, 'No such prompt');
-  const text = String(JSON.parse(mine[0].json).text ?? '').trim();
-  const later = mine.slice(1).filter((r) => String(JSON.parse(r.json).text ?? '').trim() === text).length;
+  const { text, later } = promptRow(sessionId, seq);
   const chain = await getSessionMessages(sdkId);
   let skip = later;
   for (let i = chain.length - 1; i >= 0; i--) {
@@ -114,8 +120,17 @@ export type Rewinders = {
 /** Rewinds the session to just before the prompt at `seq`; `code`: the files too. Returns the prompt's text. */
 export async function rewind(sessionId: string, seq: number, code: boolean, r: Rewinders) {
   const s = sessions.get(sessionId) ?? fail(404, 'not found');
-  if (s.agent === 'codex' || !s.sdk_session_id) fail(400, 'Nothing to rewind');
-  if (r.running(sessionId)) fail(409, 'Claude is working: stop it first');
+  if (!s.sdk_session_id) fail(400, 'Nothing to rewind');
+  if (r.running(sessionId)) fail(409, `${s.agent === 'codex' ? 'Codex' : 'Claude'} is working: stop it first`);
+  if (s.agent === 'codex') {
+    if (code) fail(400, "Codex keeps no copies of the files it edits: rewind the conversation only");
+    const { text, later } = promptRow(sessionId, seq);
+    const found = await codex.rewindTo(sessionId, text, later).catch((e: Error) =>
+      fail(409, /paginated/.test(e.message) ? 'This conversation was started by an older Codex, which can\'t rewind it' : `Codex couldn't rewind: ${e.message}`));
+    if (!found) fail(409, "Couldn't find that prompt in the conversation (a prompt sent mid-turn can't be rewound to)");
+    r.emit(sessionId, 'relay_rewind', { from: seq, at: null, text });
+    return { text, files: undefined };
+  }
   const sdk = s.sdk_session_id!;
   const t = await locate(sdk, sessionId, seq);
   const plan = code ? await filesAt(sdk, s.cwd, t.uuid) : undefined; // before anything changes: it can refuse

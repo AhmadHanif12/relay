@@ -47,7 +47,7 @@ export default function NewSession() {
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
-  const commands = useCommands(base, claude ? folder : null); // ponytail: Codex skills aren't listed yet
+  const commands = useCommands(base, folder, agent);
   const skills = commands.filter((c) => !c.builtin);
   const at = useMentions(prompt, setPrompt, first);
   const q = at.query === null ? slashQuery(prompt, at.caret) : null;

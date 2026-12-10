@@ -84,7 +84,7 @@ export const relay = (base: string) => {
     create: (b: { cwd: string; agent: Agent; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
     patch: (id: string, b: Settings & { title?: string }) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
     context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
-    commands: (cwd: string) => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}`),
+    commands: (cwd: string, agent: Agent = 'claude') => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}&agent=${agent}`),
     models: (agent: Agent = 'claude') => r<Model[]>(`/api/models?agent=${agent}`),
     /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
     usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
@@ -155,8 +155,8 @@ export const modelLabel = (models: Model[], k: string) => {
   const n = models.find((m) => m.value === k)?.displayName ?? k;
   return n.replace(/ \(.*\)$/, ''); // "Default (recommended)" -> "Default"
 };
-export const useCommands = (base: string, cwd?: string | null) =>
-  useQuery({ queryKey: [base, 'commands', cwd], queryFn: () => relay(base).commands(cwd!), enabled: !!cwd, staleTime: 5 * 60_000 }).data ?? [];
+export const useCommands = (base: string, cwd?: string | null, agent: Agent = 'claude') =>
+  useQuery({ queryKey: [base, 'commands', cwd, agent], queryFn: () => relay(base).commands(cwd!, agent), enabled: !!cwd, staleTime: 5 * 60_000 }).data ?? [];
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const effortLabel = (e: string | null) => (e ? e[0].toUpperCase() + e.slice(1) : 'Model default');

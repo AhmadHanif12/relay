@@ -177,8 +177,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     val parent by produceState<Session?>(null, parentId) { if (parentId != null) value = runCatching { api.session(parentId) }.getOrNull() }
     val cwd = session?.cwd
     val codex = session?.agent == "codex"
-    // ponytail: Codex skills aren't listed yet, so a Codex session's picker offers no Claude commands.
-    val commands by produceState<List<Command>?>(null, cwd, codex) { if (cwd != null) value = if (codex) emptyList() else runCatching { api.commands(cwd) }.getOrNull() ?: emptyList() }
+    val commands by produceState<List<Command>?>(null, cwd, codex) { if (cwd != null) value = runCatching { api.commands(cwd, if (codex) "codex" else "claude") }.getOrNull() ?: emptyList() }
     val models = rememberModels(api, session?.agent ?: "claude")
     var settingsOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -382,7 +381,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
                         ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
                             { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
-                            if (codex) null else { u -> rewinding = u },
+                            { u -> rewinding = u },
                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp))) { seq ->
                             scope.launch { runCatching { store.cancelQueued(seq) }.onFailure { e -> flash(if ((e as? RelayException)?.code == 409) "Already on your computer" else "Couldn't cancel: ${e.message}") } }
                         }
@@ -499,8 +498,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             api = api, sessionId = sessionId,
             running = state.running,
             suggestion = state.suggestion,
-            commands = if (codex) commands else commands?.let { c -> if (c.any { it.name == "rewind" }) c else c + Command("rewind", "Go back to an earlier prompt", builtin = true) },
-            onRewindList = if (codex) null else ({ rewindList = true }),
+            commands = commands?.let { c -> if (c.any { it.name == "rewind" }) c else c + Command("rewind", "Go back to an earlier prompt", builtin = true) },
+            onRewindList = { rewindList = true },
             mode = session?.permissionMode,
             onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
             onModes = { modesOpen = true },
@@ -509,7 +508,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             onSend = { t, imgs ->
                 // `/btw question` goes to the side chat, not the session.
                 val q = t.trim().takeIf { imgs.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
-                if (!codex && imgs.isEmpty() && t.trim() == "/rewind") rewindList = true
+                if (imgs.isEmpty() && t.trim() == "/rewind") rewindList = true
                 else if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
             },
             onStop = { store.interrupt() },
@@ -530,7 +529,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     viewing?.let { ImageViewer(api, it) { viewing = null } }
     if (rewindList) PromptsSheet(api, sessionId, onDismiss = { rewindList = false }) { p -> rewindList = false; rewinding = ChatItem.User(p.text, seq = p.seq) }
     rewinding?.let { u ->
-        RewindSheet(u.text, running = state.running, onDismiss = { rewinding = null }) { code ->
+        RewindSheet(u.text, running = state.running, codex = codex, onDismiss = { rewinding = null }) { code ->
             try {
                 val (text, files) = api.rewind(sessionId, u.seq!!, code)
                 prefill.value = text
@@ -1466,7 +1465,7 @@ private fun PromptsSheet(api: RelayApi, sessionId: String, onDismiss: () -> Unit
  *  Claude edited since. The prompt's text comes back in the composer. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RewindSheet(text: String, running: Boolean, onDismiss: () -> Unit, onRewind: suspend (Boolean) -> Boolean) {
+private fun RewindSheet(text: String, running: Boolean, codex: Boolean, onDismiss: () -> Unit, onRewind: suspend (Boolean) -> Boolean) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -1475,10 +1474,12 @@ private fun RewindSheet(text: String, running: Boolean, onDismiss: () -> Unit, o
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Rewind to here", style = Type.sheetTitle, color = Relay.Ink)
             Text(text, style = Type.small, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (running) Text("Claude is working. Stop it first, then rewind.", style = Type.body)
+            val who = if (codex) "Codex" else "Claude"
+            if (running) Text("$who is working. Stop it first, then rewind.", style = Type.body)
             else Column(Modifier.fillMaxWidth().card()) {
-                listOf(false to ("Rewind conversation" to "Claude forgets this prompt and everything after it. Files stay as they are."),
-                    true to ("Rewind conversation and code" to "Also puts back the files Claude edited since (not changes made by commands).")).forEachIndexed { i, (code, t) ->
+                // Codex keeps no copies of the files it edits: the conversation only.
+                listOf(false to ("Rewind conversation" to "$who forgets this prompt and everything after it. Files stay as they are."),
+                    true to ("Rewind conversation and code" to "Also puts back the files Claude edited since (not changes made by commands).")).filter { !codex || !it.first }.forEachIndexed { i, (code, t) ->
                     if (i > 0) HorizontalDivider(color = Relay.LineSoft)
                     Column(Modifier.fillMaxWidth().heightIn(min = 56.dp).pressable(enabled = !busy) {
                         busy = true

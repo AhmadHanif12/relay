@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit
  *
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text, images?}, GET /api/uploads/<id>.<ext>,
- * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=, GET /api/models,
+ * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=&agent=, GET /api/models,
  * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
  * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running),
@@ -85,7 +85,7 @@ class RelayApi private constructor(val base: String) {
         }))
     /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
     suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
-    suspend fun commands(cwd: String): List<Command> = get("/api/commands?cwd=" + URLEncoder.encode(cwd, "UTF-8").replace("+", "%20"))
+    suspend fun commands(cwd: String, agent: String = "claude"): List<Command> = get("/api/commands?agent=$agent&cwd=" + URLEncoder.encode(cwd, "UTF-8").replace("+", "%20"))
     suspend fun context(id: String): ContextUsage = get("/api/sessions/$id/context")
     private val modelCache = java.util.concurrent.ConcurrentHashMap<String, List<ModelInfo>>()
     /** Last successful /api/models for [agent], for labels. */

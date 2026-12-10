@@ -198,8 +198,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
 
     var skills by remember { mutableStateOf<List<Command>?>(null) }
     var allSkills by remember { mutableStateOf(false) }
-    // ponytail: Codex skills aren't listed yet, so Codex sessions get no skill chips.
-    LaunchedEffect(folder, api, claude) { skills = null; skills = folder?.takeIf { claude }?.let { f -> attempt { api.commands(f) } }?.filter { !it.builtin } }
+    LaunchedEffect(folder, api, agent) { skills = null; skills = folder?.let { f -> attempt { api.commands(f, agent) } }?.filter { !it.builtin } }
 
     Column(Modifier.fillMaxSize().background(Relay.Ivory).imePadding()) {
         // Header

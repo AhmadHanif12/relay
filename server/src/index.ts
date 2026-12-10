@@ -277,8 +277,10 @@ app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));
 
 app.get('/api/commands', async (req, reply) => {
-  const cwd = insideRoot((req.query as { cwd?: string }).cwd || HOME);
+  const q = req.query as { cwd?: string; agent?: string };
+  const cwd = insideRoot(q.cwd || HOME);
   if (!cwd) return reply.code(400).send({ error: 'not a directory under home' });
+  if (q.agent === 'codex') { try { return await codex.commands(cwd); } catch (e) { return reply.code(502).send({ error: (e as Error).message }); } }
   return commandsFor(cwd);
 });
 

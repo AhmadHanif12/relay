@@ -334,7 +334,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: session?.agent === 'codex' ? undefined : (seq, text) => setRewinding({ seq, text }) }} tasks={byToolUse} openTask={openTask} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: (seq, text) => setRewinding({ seq, text }) }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -375,16 +375,15 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
       {plan && <PlanBar steps={plan} />}
-      {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
       {session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
         : session?.bridge?.oldMod && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
           text="Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one." />}
-      <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion} onRewindList={session?.agent === 'codex' ? undefined : () => setRewindList(true)}>
+      <Composer key={id} base={base} id={id} cwd={session?.cwd} agent={session?.agent} home={home} running={running} suggestion={suggestion} onRewindList={() => setRewindList(true)}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
-      <RewindSheet base={base} id={id} at={rewinding} running={running} onClose={() => setRewinding(null)} />
+      <RewindSheet base={base} id={id} at={rewinding} running={running} codex={session?.agent === 'codex'} onClose={() => setRewinding(null)} />
       <PromptsSheet base={base} id={id} open={rewindList} onClose={() => setRewindList(false)} onPick={(p) => { setRewindList(false); setRewinding(p); }} />
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} onTool={(t) => { setSettings(false); setTool(t); }} />}
@@ -580,7 +579,7 @@ function PromptsSheet({ base, id, open, onClose, onPick }: { base: string; id: s
 
 /** Tapped a prompt: take the conversation (and optionally the files Claude edited) back to just before it, as /rewind
  *  does on the computer. The prompt's text comes back in the composer to edit and resend. */
-function RewindSheet({ base, id, at, running, onClose }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; onClose: () => void }) {
+function RewindSheet({ base, id, at, running, codex, onClose }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; codex?: boolean; onClose: () => void }) {
   const go = useMutation({
     mutationFn: (code: boolean) => relay(base).rewind(id, at!.seq, code),
     onSuccess: (r) => {
@@ -590,12 +589,14 @@ function RewindSheet({ base, id, at, running, onClose }: { base: string; id: str
     },
     onError: (e) => toast.error((e as Error).message),
   });
-  const opts = [[false, 'Rewind conversation', 'Claude forgets this prompt and everything after it. Files stay as they are.'],
-    [true, 'Rewind conversation and code', 'Also puts back the files Claude edited since (not changes made by commands).']] as const;
+  const who = codex ? 'Codex' : 'Claude';
+  // Codex keeps no copies of the files it edits: the conversation only.
+  const opts = ([[false, 'Rewind conversation', `${who} forgets this prompt and everything after it. Files stay as they are.`],
+    [true, 'Rewind conversation and code', 'Also puts back the files Claude edited since (not changes made by commands).']] as const).filter(([code]) => !codex || !code);
   return (
     <Sheet open={!!at} onOpenChange={(o) => { if (!o) onClose(); }} title="Rewind to here">
       {at && <p className="mx-5 mb-3 line-clamp-3 text-[13.5px] whitespace-pre-wrap text-muted">{at.text}</p>}
-      {running ? <p className="mx-5 mb-6 text-[14px] text-body">Claude is working. Stop it first, then rewind.</p> : (
+      {running ? <p className="mx-5 mb-6 text-[14px] text-body">{who} is working. Stop it first, then rewind.</p> : (
         <div className="mx-5 mb-6 overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
           {opts.map(([code, t, d]) => (
             <button key={t} disabled={go.isPending} onClick={() => go.mutate(code)} className="flex w-full flex-col gap-0.5 p-3.5 text-left active:bg-paper disabled:opacity-50">
@@ -626,7 +627,7 @@ function HeldBanner({ base, id, where, text, canTake = true }: { base: string; i
   );
 }
 
-function Composer({ base, id, cwd, home, running, suggestion, onRewindList, children }: { base: string; id: string; cwd?: string; home?: string; running: boolean; suggestion: string; onRewindList?: () => void; children?: React.ReactNode }) {
+function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindList, children }: { base: string; id: string; cwd?: string; agent?: Agent; home?: string; running: boolean; suggestion: string; onRewindList?: () => void; children?: React.ReactNode }) {
   const api = relay(base);
   // Unsent text survives leaving the chat (and reloads); one entry per session, cleared when sent or emptied.
   // ponytail: drafts of deleted sessions stay behind (a few bytes each); prune on delete if it ever matters.
@@ -637,7 +638,7 @@ function Composer({ base, id, cwd, home, running, suggestion, onRewindList, chil
   }, [draftKey, text]);
   const [err, setErr] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
-  const listed = useCommands(base, cwd);
+  const listed = useCommands(base, cwd, agent);
   // /rewind opens a list of the prompts (the app's own), even where Claude Code doesn't list it.
   const commands = onRewindList && listed && !listed.some((c) => c.name === 'rewind') ? [...listed, { name: 'rewind', description: 'Go back to an earlier prompt', argumentHint: '', builtin: true }] : listed;
   const at = useMentions(text, setText, field);

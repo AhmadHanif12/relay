@@ -10,6 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import type { Command } from './commands.js';
 import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
@@ -149,9 +150,13 @@ export async function send(sessionId: string, text: string, images: Image[]) {
     const t = await load(rpc, s);
     // The apps' "Compact conversation" sends /compact, a Claude Code command; Codex has its own call.
     if (text.trim() === '/compact' && !images.length && !t.turnId) { await rpc.call('thread/compact/start', { threadId: t.threadId }); return; }
+    // A /skill named anywhere in the message goes along as a skill input, as Codex's own $skill does.
+    const named = new Set([...text.matchAll(/(?:^|\s)\/([\w.:-]+)(?=\s|$)/g)].map((m) => m[1]));
+    const picked = named.size ? (await skillsIn(rpc, s.cwd).catch(() => [])).filter((k) => named.has(k.name)) : [];
     const input = [
       ...images.map((i) => ({ type: 'localImage', path: uploadPath(i) })),
       ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+      ...picked.map((k) => ({ type: 'skill', name: k.name, path: k.path })),
     ];
     const clientUserMessageId = randomUUID();
     t.mine.add(clientUserMessageId);
@@ -185,6 +190,44 @@ export function contextUsage(sessionId: string) {
   if (!u) return null;
   const total = u.last?.totalTokens ?? 0, max = u.modelContextWindow ?? 0;
   return { totalTokens: total, maxTokens: max, percentage: max ? Math.round((100 * total) / max) : 0, model: sessions.get(sessionId)?.model ?? '', categories: [] };
+}
+
+type Skill = { name: string; description: string; shortDescription?: string; interface?: { shortDescription?: string }; path: string; enabled: boolean };
+const skillsIn = async (rpc: Rpc, cwd: string): Promise<Skill[]> =>
+  ((await rpc.call('skills/list', { cwds: [cwd] })).data?.[0]?.skills ?? []).filter((k: Skill) => k.enabled);
+
+/** The / menu for a Codex session in `cwd`: its skills (user, repo, system), and /compact (Relay maps it onto Codex's). */
+export async function commands(cwd: string): Promise<Command[]> {
+  const list = (await skillsIn(await connect(), cwd)).map((k) => ({ name: k.name, description: k.interface?.shortDescription ?? k.shortDescription ?? k.description, argumentHint: '', builtin: false }));
+  return [...list.sort((a, b) => a.name.localeCompare(b.name)), { name: 'compact', description: 'Summarize the conversation so far to free up context', argumentHint: '', builtin: true }];
+}
+
+/**
+ * Takes the thread back to just before the turn that `text` started (`later`: how many later prompts say the same, so
+ * a repeated prompt is counted from the end). Relay's prompts reach Codex with notes around them: containing is enough.
+ * false = no turn starts with it (sent mid-turn, steered into another). Codex keeps no file backups: history only.
+ */
+export async function rewindTo(sessionId: string, text: string, later: number): Promise<boolean> {
+  const s = sessions.get(sessionId);
+  if (!s) return false;
+  const rpc = await connect();
+  const t = await load(rpc, s);
+  const want = text.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1'); // tagged sessions reach Codex as @title
+  let cursor: string | null = null, skip = later;
+  do {
+    const page: any = await rpc.call('thread/turns/list', { threadId: t.threadId, cursor, limit: 50, sortDirection: 'desc', itemsView: 'summary' });
+    for (const turn of page.data ?? []) {
+      const first = turn.items?.find((i: any) => i.type === 'userMessage');
+      if (!first) continue;
+      const said = (first.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n').trim();
+      if (!(said === want || (want && said.includes(want))) || skip-- > 0) continue;
+      // ponytail: thread/revert only (current Codex); threads from before paginated history can't be rewound.
+      await rpc.call('thread/revert', { threadId: t.threadId, beforeTurnId: turn.id });
+      return true;
+    }
+    cursor = page.nextCursor ?? null;
+  } while (cursor);
+  return false;
 }
 
 export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean };
