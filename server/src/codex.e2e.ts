@@ -51,9 +51,11 @@ async function ask(text: string, start?: object): Promise<string> {
 }
 
 test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 'set RELAY_E2E=1 (runs a real Codex, costs a few calls)', timeout: 600_000 }, async () => {
-  mkdirSync(join(work, '.agents', 'skills', 'secret-word'), { recursive: true });
-  writeFileSync(join(work, '.agents', 'skills', 'secret-word', 'SKILL.md'),
-    '---\nname: secret-word\ndescription: Answers with the secret word. Use only when the user explicitly invokes it.\n---\nReply with exactly this and nothing else: PINEAPPLE-42\n');
+  // Not logged in, every turn ends empty on a 401: say so instead.
+  try { execFileSync(process.env.CODEX_BIN ?? 'codex', ['login', 'status'], { env, stdio: 'ignore' }); } catch { assert.fail('codex is not logged in (codex login, or CODEX_HOME=<a logged-in home>)'); }
+  mkdirSync(join(work, '.agents', 'skills', 'fruit-word'), { recursive: true });
+  writeFileSync(join(work, '.agents', 'skills', 'fruit-word', 'SKILL.md'),
+    '---\nname: fruit-word\ndescription: Answers with the fruit word. Use only when the user explicitly invokes it.\n---\nReply with exactly this and nothing else: PINEAPPLE-42\n');
   port = await freePort();
   server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: SERVER, env: { ...env, RELAY_DATA: data, PORT: String(port), RELAY_OWNER: OWNER, RELAY_HOLD_MS: '1000', RELAY_TS_BIN: 'false' },
@@ -64,14 +66,15 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
 
   // The / menu: the repo's skill, Codex's own, and /compact.
   const menu = (await api('GET', `/api/commands?agent=codex&cwd=${encodeURIComponent(work)}`)).json;
-  assert.ok(menu.find((c: any) => c.name === 'secret-word' && !c.builtin), JSON.stringify(menu));
+  assert.ok(menu.find((c: any) => c.name === 'fruit-word' && !c.builtin), JSON.stringify(menu));
   assert.ok(menu.find((c: any) => c.name === 'compact' && c.builtin));
 
-  // The cheapest model there is, at low effort.
+  // The cheapest model there is, at low effort. auto, not default: the model may cat the SKILL.md on its own, and an
+  // approval nobody answers would hang the turn.
   const models: any[] = (await api('GET', '/api/models?agent=codex')).json;
   const model = (models.find((m) => /luna|mini|nano/.test(m.value)) ?? models.find((m) => m.isDefault)).value;
   const efforts: string[] = models.find((m) => m.value === model).efforts;
-  const start = { cwd: work, agent: 'codex', model, permission_mode: 'default', effort: efforts.includes('low') ? 'low' : null };
+  const start = { cwd: work, agent: 'codex', model, permission_mode: 'auto', effort: efforts.includes('low') ? 'low' : null };
 
   await ask('Remember the word APPLE. Reply only: ok', start);
   await ask('Remember the word BANANA. Reply only: ok');
@@ -85,5 +88,5 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
   assert.match(words, /APPLE/i);
   assert.doesNotMatch(words, /BANANA/i);
 
-  assert.match(await ask('/secret-word'), /PINEAPPLE-42/);
+  assert.match(await ask('/fruit-word'), /PINEAPPLE-42/);
 });
