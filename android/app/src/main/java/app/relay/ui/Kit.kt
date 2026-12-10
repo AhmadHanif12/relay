@@ -243,8 +243,9 @@ fun OptionSheet(title: String, options: List<Option>, value: String, onDismiss: 
                     }.padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(o.label, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
-                        if (o.desc.isNotEmpty()) Text(o.desc, style = Type.small)
+                        // off: greyed, saying why; a tap still reaches onPick (the caller offers a way round).
+                        Text(o.label, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold), color = if (o.off != null) Relay.Muted else Color.Unspecified)
+                        (o.off ?: o.desc).takeIf { it.isNotEmpty() }?.let { Text(it, style = Type.small) }
                     }
                     Radio(o.key == value)
                 }

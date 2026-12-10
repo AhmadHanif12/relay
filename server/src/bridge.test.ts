@@ -31,7 +31,7 @@ test('the phone prompt goes to the connected computer, shown at once', async () 
   assert.deepEqual(cmds.map((c) => c.kind === 'prompt' && c.text), ['fix the test']);
   const shown = events.page('r1', Number.MAX_SAFE_INTEGER, 50).events.filter((e: any) => e.type === 'relay_prompt');
   assert.equal(shown.length, 1);
-  assert.deepEqual(bridge.bridgeInfo(SDK), { surface: 'terminal', running: false, away: false });
+  assert.deepEqual(bridge.bridgeInfo(SDK), { surface: 'terminal', running: false, away: false, lacks: ['midturn'] });
   await bridge.turn({ session: SDK, phase: 'start' }); // its turn, as the mod reports it
   await bridge.turn({ session: SDK, phase: 'end' });
 });
@@ -132,7 +132,7 @@ test('a computer gone quiet keeps its session: prompts wait for it; once it quit
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 }); // its mod hasn't polled for a minute
   assert.equal(bridge.sendToBridge('r2', 'still there?'), true, 'waits for the computer, no second copy');
   assert.equal(isLive('r2'), false);
-  assert.deepEqual(bridge.bridgeInfo(SDK2), { surface: 'desktop', running: false, away: false, offline: true });
+  assert.deepEqual(bridge.bridgeInfo(SDK2), { surface: 'desktop', running: false, away: false, offline: true, lacks: ['plan', 'midturn'] });
   bridge.runOrphaned();
   const back = await bridge.poll({ session: SDK2 }, never); // it's back: answered at once, with the prompt
   assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['still there?']);
@@ -162,7 +162,7 @@ test('after a restart, a session the computer holds waits for its mod: no second
   // Relay never heard from this session's mod (it restarted, the mod stalled).
   assert.equal(bridge.sendToBridge('r3', 'hello'), true, 'waits for the mod');
   assert.equal(isLive('r3'), false);
-  assert.deepEqual(bridge.bridgeInfo(SDK3), { surface: 'desktop', running: false, away: false, offline: true });
+  assert.deepEqual(bridge.bridgeInfo(SDK3), { surface: 'desktop', running: false, away: false, offline: true, lacks: ['plan', 'midturn'] });
   const back = await bridge.poll({ session: SDK3, surface: 'desktop' }, never);
   assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['hello']);
   rmSync(holder); rmSync(mod, { recursive: true });
@@ -592,4 +592,22 @@ test("sessions archived in the desktop app leave Relay's list, and come back whe
   l = listed();
   assert.ok(l.has('arch-a'), 'back');
   assert.ok(!l.has('arch-mine'), "one archived in Relay stays archived");
+});
+
+test("the phone hears what the computer's Claude Code can't take from it (#38)", async () => {
+  const SDK50 = '50505050-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r50', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't50' });
+  sessions.update('r50', { sdk_session_id: SDK50 });
+  const holder = join(registry, '50.json');
+  const lacks = async (version: string, surface: string) => {
+    writeFileSync(holder, JSON.stringify({ pid: process.pid, sessionId: SDK50, entrypoint: surface === 'desktop' ? 'claude-desktop' : 'cli', version, status: 'idle' }));
+    await bridge.poll({ session: SDK50, surface }, never);
+    return bridge.bridgeInfo(SDK50)?.lacks;
+  };
+  assert.deepEqual(await lacks('2.1.325', 'desktop'), ['plan', 'rewind', 'midturn'], "the desktop app's old engine");
+  assert.deepEqual(await lacks('2.1.333', 'desktop'), ['plan', 'midturn'], 'rewinds from 2.1.333');
+  assert.deepEqual(await lacks('2.1.335', 'desktop'), ['plan'], 'joins a turn from 2.1.335; the app still has no /plan');
+  assert.equal(await lacks('2.1.340', 'terminal'), undefined, 'a current terminal takes everything');
+  assert.equal((await bridge.takeOver('r50') as { code: number }).code, 409, 'so no Take over for it');
+  rmSync(holder);
 });

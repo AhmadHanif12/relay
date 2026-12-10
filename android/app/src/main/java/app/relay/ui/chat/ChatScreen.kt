@@ -86,7 +86,7 @@ import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
 import app.relay.data.Step
 import app.relay.data.UsageWindow
-import app.relay.data.MODES
+import app.relay.data.modesFor
 import app.relay.data.ModelInfo
 import app.relay.data.RelayException
 import app.relay.data.WINDOWS
@@ -183,6 +183,13 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     var settingsOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var rewinding by remember { mutableStateOf<ChatItem.User?>(null) }
+    // Asked for something the computer's Claude Code can't take from the phone (bridge.lacks): the banner says why and
+    // offers Take over (Relay's own Claude Code has it all).
+    var offer by remember(sessionId) { mutableStateOf<String?>(null) }
+    val rewindTo: (ChatItem.User) -> Unit = { u ->
+        session?.bridge?.takeIf { "rewind" in it.lacks }?.let { offer = "Claude Code in ${it.where} is too old to rewind from the phone. Rewind there (Relay follows), or take this session over." }
+            ?: run { rewinding = u }
+    }
     var rewindList by remember { mutableStateOf(false) } // /rewind: pick the prompt from a list, no scrolling back
     val prefill = remember { mutableStateOf<String?>(null) } // a rewound prompt's text, for the composer
     var viewing by remember { mutableStateOf<String?>(null) }
@@ -303,6 +310,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             catch (e: Exception) { session = before; flash(e.message ?: "Couldn't change settings") }
         }
     }
+    /** A permission mode the computer's Claude Code can't take from the phone (Plan in the desktop app): say so instead. */
+    fun pickMode(m: String) {
+        session?.bridge?.takeIf { m in it.lacks }?.let { offer = "Plan mode can't be set from the phone in ${it.where}. Pick it there, or take this session over to use it here."; return }
+        change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
+    }
 
     /** Switch model; drop an effort level the new model doesn't support. Applies mid-turn too. */
     fun pickModel(m: String) {
@@ -382,7 +394,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     androidx.compose.runtime.CompositionLocalProvider(LocalFindMark provides if (i == foundRow) fq else null) {
                         ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
                             { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
-                            if (codex) null else { u -> rewinding = u },
+                            if (codex) null else rewindTo,
                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp))) { seq ->
                             scope.launch { runCatching { store.cancelQueued(seq) }.onFailure { e -> flash(if ((e as? RelayException)?.code == 409) "Already on your computer" else "Couldn't cancel: ${e.message}") } }
                         }
@@ -466,18 +478,23 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
         // A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
         // Also an older mod there: taken over while idle, it loads the new one when opened there again.
-        session?.bridge?.takeIf { it.held != null || it.oldMod }?.let { b ->
+        // Also something its Claude Code can't take from the phone, just asked for (offer).
+        session?.bridge?.takeIf { it.held != null || it.oldMod || offer != null }?.let { b ->
             var confirm by remember { mutableStateOf(false) }
             var taking by remember { mutableStateOf(false) }
             val where = b.where
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (b.held != null) "Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait."
-                    else "Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one.",
+                    else offer ?: "Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one.",
                     style = Type.small.copy(fontSize = 13.sp, color = Relay.Amber, lineHeight = 18.sp))
-                if (b.held != null || !b.running) Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)
-                    .pressable(enabled = !taking) { confirm = true }.padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Take over here" },
-                    style = Type.small.copy(fontSize = 13.sp, color = Relay.Ink, fontWeight = FontWeight.SemiBold))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (b.held != null || !b.running) Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)
+                        .pressable(enabled = !taking) { confirm = true }.padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Take over here" },
+                        style = Type.small.copy(fontSize = 13.sp, color = Relay.Ink, fontWeight = FontWeight.SemiBold))
+                    if (b.held == null && offer != null) Text("Not now", Modifier.clip(CircleShape).pressable { offer = null }.padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = Type.small.copy(fontSize = 13.sp, color = Relay.Ink))
+                }
             }
             if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = Relay.Ivory,
                 title = { Text("Take over from your computer?", style = Type.sheetTitle, color = Relay.Ink) },
@@ -485,7 +502,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                     style = Type.small, color = Relay.Body) },
                 confirmButton = { TextButton(onClick = {
                     confirm = false; taking = true
-                    scope.launch { runCatching { store.takeOver() }.onFailure { e -> flash("Couldn't take over: ${e.message}") }; taking = false }
+                    scope.launch { runCatching { store.takeOver(); offer = null }.onFailure { e -> flash("Couldn't take over: ${e.message}") }; taking = false }
                 }) { Text("Take over", color = Relay.Ink, fontWeight = FontWeight.SemiBold) } },
                 dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel", color = Relay.Ink) } })
         }
@@ -502,7 +519,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             commands = if (codex) commands else commands?.let { c -> if (c.any { it.name == "rewind" }) c else c + Command("rewind", "Go back to an earlier prompt", builtin = true) },
             onRewindList = if (codex) null else ({ rewindList = true }),
             mode = session?.permissionMode,
-            onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }; if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
+            onMode = { m -> pickMode(m); if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
             onModes = { modesOpen = true },
             model = session?.let { s -> models.find { it.value == s.model }?.displayName ?: modelLabel(s.model) },
             onModels = { modelsOpen = true },
@@ -519,8 +536,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
 
     val s = session
-    if (modesOpen && s != null) OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { modesOpen = false }) { m ->
-        modesOpen = false; change({ it.copy(permissionMode = m) }) { put("permission_mode", m) }
+    if (modesOpen && s != null) OptionSheet("Permissions", modesFor(s.bridge), s.permissionMode, onDismiss = { modesOpen = false }) { m ->
+        modesOpen = false; pickMode(m)
     }
     if (modelsOpen && s != null) OptionSheet("Model", modelOptions(models), s.model, onDismiss = { modelsOpen = false }) { m ->
         modelsOpen = false; pickModel(m)
@@ -528,7 +545,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) }, onMessage = { t, text -> store.send(agentMessage(t, text)) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
-    if (rewindList) PromptsSheet(api, sessionId, onDismiss = { rewindList = false }) { p -> rewindList = false; rewinding = ChatItem.User(p.text, seq = p.seq) }
+    if (rewindList) PromptsSheet(api, sessionId, onDismiss = { rewindList = false }) { p -> rewindList = false; rewindTo(ChatItem.User(p.text, seq = p.seq)) }
     rewinding?.let { u ->
         RewindSheet(u.text, running = state.running, onDismiss = { rewinding = null }) { code ->
             try {
@@ -543,7 +560,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         change({ it.copy(title = t) }) { put("title", t) }
     }
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
-        onMode = { m -> change({ it.copy(permissionMode = m) }) { put("permission_mode", m) } },
+        onMode = { m -> pickMode(m); if (m in s.bridge?.lacks.orEmpty()) settingsOpen = false },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
         onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true })
     if (changesOpen && s != null) ChangesSheet(api, s, home, onDismiss = { changesOpen = false }, onDiff = { diff = it }, onDone = { flash(it, ok = true) })
@@ -648,7 +665,7 @@ private fun SettingsSheet(
     when (sub) {
         "model" -> OptionSheet("Model", modelOptions(models), s.model, onDismiss = { sub = null }, onPick = onModel)
         "effort" -> OptionSheet("Effort", effortOptions(info), s.effort.orEmpty(), onDismiss = { sub = null }) { onEffort(it.ifEmpty { null }) }
-        "mode" -> OptionSheet("Permissions", MODES, s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
+        "mode" -> OptionSheet("Permissions", modesFor(s.bridge), s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
         "window" -> OptionSheet("Auto-compact at", WINDOWS, s.compactWindow ?: "auto", onDismiss = { sub = null }, onPick = onWindow)
     }
 }
@@ -772,7 +789,8 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
-            it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } })
+            it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } },
+            later = it.queued && !it.sent && session?.bridge?.let { b -> b.running && "midturn" in b.lacks } == true)
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
         is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
@@ -912,7 +930,7 @@ private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, b
 
 @Composable
 private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier, onRewind: (() -> Unit)? = null,
-                       queued: Boolean = false, cancelled: Boolean = false, onCancel: (() -> Unit)? = null) {
+                       queued: Boolean = false, cancelled: Boolean = false, onCancel: (() -> Unit)? = null, later: Boolean = false) { // later: goes when the computer's turn ends
     val open by rememberUpdatedState(onOpen)
     val mark = app.relay.ui.chat.LocalFindMark.current
     val shown = remember(text, mark) { mentionText(text) { open(it) }.marked(mark) }
@@ -922,7 +940,7 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
             if (text.isNotEmpty()) {
                 SelectionContainer { Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble) }
                 Row(Modifier.offset(x = 8.dp, y = (-4).dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (queued) Text("Queued", Modifier.padding(end = 4.dp), style = Type.small)
+                    if (queued) Text(if (later) "Will send when this turn ends" else "Queued", Modifier.padding(end = 4.dp), style = Type.small)
                     if (onCancel != null) Text("Cancel", Modifier.clip(CircleShape).pressable(onClick = onCancel).padding(horizontal = 8.dp, vertical = 6.dp),
                         style = Type.small.copy(color = Relay.Ink, fontWeight = FontWeight.Medium))
                     if (cancelled) Text("Cancelled", Modifier.padding(end = 4.dp), style = Type.small)
