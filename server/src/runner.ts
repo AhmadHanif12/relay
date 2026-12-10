@@ -312,13 +312,13 @@ function takeEcho(sessionId: string, text: string, seq?: number) {
   return i < 0 ? null : l!.splice(i, 1)[0];
 }
 /** The computer turned the prompt down: a queued one stops waiting where it is. */
-export const forgetEcho = (sessionId: string, text: string) => {
-  const x = takeEcho(sessionId, text);
+export const forgetEcho = (sessionId: string, text: string, seq?: number) => {
+  const x = takeEcho(sessionId, text, seq);
   if (x?.queued) emit(sessionId, 'relay_unqueued', { seq: x.seq, dropped: true });
 };
 /** Kept waiting on the computer (a Stop there holds it): marked queued, if it wasn't already. Its seq, if known. */
-export function holdEcho(sessionId: string, text: string) {
-  const x = echoes.get(sessionId)?.find((e) => e.text === text);
+export function holdEcho(sessionId: string, text: string, seq?: number) {
+  const x = echoes.get(sessionId)?.find((e) => (seq ? e.seq === seq : e.text === text));
   if (x && !x.queued && x.seq) { x.queued = true; emit(sessionId, 'relay_queued', { seq: x.seq }); }
   return x?.seq;
 }

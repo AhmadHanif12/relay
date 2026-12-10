@@ -56,8 +56,9 @@ data class MachineInfo(val name: String, val host: String? = null, val home: Str
 @Serializable
 /** [offline]: open on the computer, its mod not answering right now; prompts wait and run there.
  *  [held]: since when a Stop there holds the phone's prompts (Claude Code takes none until someone types there).
- *  [oldMod]: it runs an older Relay mod than the one installed (restarted or taken over, it gets the new one). */
-data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false, val held: Long? = null, val oldMod: Boolean = false) {
+ *  [oldMod]: it runs an older Relay mod than the one installed (restarted or taken over, it gets the new one).
+ *  [by]: whose prompt the running turn is: "computer" (typed there) or "phone". */
+data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false, val held: Long? = null, val oldMod: Boolean = false, val by: String? = null) {
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
 

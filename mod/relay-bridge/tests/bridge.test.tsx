@@ -256,7 +256,7 @@ for (const [name, why, tries] of [['held by a Stop', 'the session was stopped an
     await clock.advance(1)
     if (tries === 4) await clock.advance(12_500)
     expect(submits).toBe(tries)
-    expect(dropped).toEqual([{ session: 's1', text: 'hi', why }])
+    expect(dropped).toEqual([{ session: 's1', text: 'hi', why, id: 'c1' }])
   })
 
 // Permissions picked on the phone: a mod can't set the mode outright, so the phone's mode decides what asks until a
@@ -346,7 +346,7 @@ for (const [name, cmd, fails, want] of [
     await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
     await clock.advance(1)
     await clock.advance(15_000)
-    expect(polls[0]).toMatchObject({ v: 6, build: expect.any(Number) })
+    expect(polls[0]).toMatchObject({ v: 7, build: expect.any(Number) })
     expect(runs).toEqual([want])
     expect(submits).toBe(0)
     expect(dropped.length).toBe(fails ? 1 : 0)
@@ -434,6 +434,44 @@ test('a Stop from the phone cancels a prompt still being retried', async ($, on)
   const before = submits
   await clock.advance(12_500)
   expect({ before, after: submits }).toEqual({ before: 1, after: 1 })
+})
+
+// Relay counts the session busy from the hand-over until the mod says how the prompt went, not for a guessed while.
+test('a phone prompt is listed as being put in until it is, then Relay hears it went in', async ($, on) => {
+  const polls: any[] = [], taken: any[] = []
+  let entered = () => {}
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  on('session.id', () => ({ value: 's1' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('fs.read', () => ({ value: CONF }))
+  on('state.get', () => ({ value: { value: null, version: 1 } }))
+  on('state.set', () => ({ value: { isSet: true as const, version: 2 } }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_, e) => new Promise((ok) => { entered = () => ok({ text: e.text } as never) }) as never)
+  on('http.fetch', (_, e) => {
+    const url = String(e.url), body = JSON.parse(String(e.init?.body))
+    if (url.endsWith('/api/bridge/taken')) taken.push(body)
+    if (url.endsWith('/api/bridge/poll')) {
+      polls.push(body)
+      // The first hands the prompt over; the rest go unanswered (the loop waits 10 s), so the test sees each one.
+      if (polls.length === 1) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ cmds: [{ id: 'c1', kind: 'prompt', text: 'hi' }] }) } }
+      return { value: { status: 503, ok: false, headers: {}, text: '' } }
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(polls[0]).toMatchObject({ v: 7, build: 6, delivering: [] })
+  expect(polls[1].delivering).toEqual(['c1']) // still going in: Relay keeps the phone's next waiting
+  expect(taken).toEqual([])
+  entered()
+  await clock.advance(10_001)
+  expect(taken).toEqual([{ session: 's1', id: 'c1' }])
+  expect(polls.at(-1).delivering).toEqual([])
 })
 
 test('while a turn runs, Relay hears a beat every 10 s beside the poll; none once it ends', async ($, on) => {
