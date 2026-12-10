@@ -305,12 +305,14 @@ export function heldWhere(sdkId: string): 'desktop' | 'terminal' | null {
   const r = holderEntry(sdkId);
   return r ? (r.entrypoint === 'claude-desktop' ? 'desktop' : 'terminal') : null;
 }
-/** Its Claude Code puts a mod's prompt into the running turn (wait: false; from 2.1.335). Older ones, the desktop app's
- *  among them, keep it in a queue of their own until the turn ends, where nobody can see or take it back. */
-export function joinsMidTurn(sdkId: string) {
-  const v = holderEntry(sdkId)?.version?.split('.').map(Number);
-  return !!v && v.length >= 3 && (v[0] - 2 || v[1] - 1 || v[2] - 335) >= 0;
+/** A Claude Code version (the registry's) is 2.1.<patch> or newer; undefined = not known. */
+export function atLeast(version: string | undefined, patch: number): boolean | undefined {
+  const v = version?.split('.').map(Number);
+  return v && v.length >= 3 ? (v[0] - 2 || v[1] - 1 || v[2] - patch) >= 0 : undefined;
 }
+/** Its Claude Code puts a mod's prompt into the running turn (wait: false; from 2.1.335). Older ones keep it in a
+ *  queue of their own until the turn ends, where nobody can see or take it back. */
+export const joinsMidTurn = (sdkId: string) => !!atLeast(holderEntry(sdkId)?.version, 335);
 /** The registry entry of the Claude Code (not Relay's own) running this session: its pid, for Take over. */
 export function holderEntry(sdkId: string): { pid: number; entrypoint: string; version?: string; status?: string } | null {
   let names: string[] = [];

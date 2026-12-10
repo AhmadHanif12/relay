@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
-import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
+import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
 import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
@@ -109,20 +109,26 @@ const holder = (sdkId: string | null | undefined) => {
   return alive(b) ?? (b && heldOnComputer(b.sdkId) ? b : null);
 };
 const oldModOf = (b: Bridge) => (b.build ?? 0) < installedModBuild();
+/** What its Claude Code can't take from the phone: the apps grey it out and offer Take over (Relay's own has it all).
+ *  plan: the desktop app's engine has no /plan (terminal-only, still so in 2.1.335). rewind: no $.session.load before
+ *  2.1.333. midturn: a prompt sent mid-turn waits here for the turn's end (sendToBridge). */
+const lacksOf = (b: Bridge, version = holderEntry(b.sdkId)?.version) =>
+  [b.surface === 'desktop' && 'plan', atLeast(version, 333) === false && 'rewind', !atLeast(version, 335) && 'midturn'].filter((x): x is string => !!x);
 /** For the app: where the session is open and what it's doing; offline = its mod isn't answering right now.
  *  The registry too: a mod quiet through a long engine call is still Live while its Claude Code says busy or waiting;
  *  one whose Claude Code quit (no goodbye from the mod) isn't, though it polled a moment ago. */
 export const bridgeInfo = (sdkId: string | null | undefined) => {
   const b = holder(sdkId);
   if (!b) return null;
-  const st = holderEntry(b.sdkId)?.status;
+  const h = holderEntry(b.sdkId), st = h?.status;
   if (st) b.inRegistry = true;
   const detached = desktopDetached(b.sdkId);
   const offline = detached || (alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell');
   // oldMod: running an older copy of the mod than the installed one (a local release); a mod from before BUILD counts as 0.
   const oldMod = oldModOf(b);
   // by: whose prompt the running turn is (the mod says: typed there, or sent from the phone).
-  return { surface: b.surface, running: b.running, ...(b.running && { by: b.fromPhone ? 'phone' as const : 'computer' as const }), away: b.away, ...(offline && { offline: true }), ...(detached && { detached: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }) };
+  const lacks = lacksOf(b, h?.version);
+  return { surface: b.surface, running: b.running, ...(b.running && { by: b.fromPhone ? 'phone' as const : 'computer' as const }), away: b.away, ...(offline && { offline: true }), ...(detached && { detached: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }), ...(lacks.length && { lacks }) };
 };
 
 /**
@@ -523,12 +529,13 @@ export function cancelQueued(sessionId: string, seq: number): boolean {
  * (as closing the session there would) and Relay runs what the phone sent, in the same conversation. The desktop app
  * reopens it from the transcript, Relay's turns included. Only on the person's own tap in the app.
  * Also one idle on an older mod than the one installed (the desktop app can't reload it): opened there again, it loads the new one.
+ * Also one idle whose Claude Code lacks something the phone offers (lacksOf): Relay's own runs it with everything.
  */
 export async function takeOver(sessionId: string): Promise<{ ok: true } | { error: string; code: number }> {
   const s = sessions.get(sessionId), sdk = s?.sdk_session_id;
   const b = sdk ? bridges.get(sdk) : undefined;
   // Or one not answering there (the desktop app not connected, its mod gone quiet) while no turn runs there.
-  if (!s || !sdk || !b || !(b.held || (!b.running && (oldModOf(b) || bridgeInfo(sdk)?.offline)))) return { error: 'Not waiting on your computer', code: 409 };
+  if (!s || !sdk || !b || !(b.held || (!b.running && (oldModOf(b) || bridgeInfo(sdk)?.offline || lacksOf(b).length)))) return { error: 'Not waiting on your computer', code: 409 };
   const who = holderEntry(sdk);
   if (who) {
     // The registry's pid, checked to still be a Claude Code (a pid can be reused once its process is gone).
