@@ -82,6 +82,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.relay.data.Command
 import app.relay.data.PromptRef
+import app.relay.data.DETACHED
 import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
 import app.relay.data.Step
@@ -466,13 +467,16 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
         // A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
         // Also an older mod there: taken over while idle, it loads the new one when opened there again.
-        session?.bridge?.takeIf { it.held != null || it.oldMod }?.let { b ->
+        // Or not answering there (the desktop app not connected): take it over while no turn runs there.
+        session?.bridge?.takeIf { it.held != null || it.oldMod || (it.offline && !it.running) }?.let { b ->
             var confirm by remember { mutableStateOf(false) }
             var taking by remember { mutableStateOf(false) }
             val where = b.where
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (b.held != null) "Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait."
+                Text(if (b.detached) DETACHED
+                    else if (b.offline && b.held == null && !b.oldMod) "Open in $where on your computer, which isn't answering right now. What you send waits for it, or take it over here."
+                    else if (b.held != null) "Stopped in $where on your computer. It takes no prompts from your phone until someone types there; yours wait."
                     else "Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one.",
                     style = Type.small.copy(fontSize = 13.sp, color = Relay.Amber, lineHeight = 18.sp))
                 if (b.held != null || !b.running) Text(if (taking) "Taking over…" else "Take over here", Modifier.clip(CircleShape).background(Relay.AmberTint)

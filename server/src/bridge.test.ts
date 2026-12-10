@@ -9,6 +9,8 @@ mkdirSync(projects);
 process.env.RELAY_CLAUDE_PROJECTS = projects;
 const registry = mkdtempSync(join(tmpdir(), 'relay-bridge-running-'));
 process.env.RELAY_CLAUDE_SESSIONS = registry;
+const proc = mkdtempSync(join(tmpdir(), 'relay-bridge-proc-')); // a /proc of our own: the desktop app's daemon and its ssh bridge
+process.env.RELAY_PROC = proc;
 process.env.RELAY_HOLD_MS = '300'; // a held poll ends fast
 process.env.CLAUDE_BIN = '/bin/false'; // a prompt Relay runs itself fails fast instead of starting Claude
 const { sessions, events } = await import('./db.ts');
@@ -298,6 +300,48 @@ test('Take over: closes the held Claude Code on the computer and runs the waitin
   assert.deepEqual(events.shownAfter('r6', 0).filter((e: any) => e.type === 'relay_unqueued').map((e: any) => e.data), [{ seq }]);
   assert.equal(bridge.bridgeInfo(SDK6), null, 'no longer on the computer');
   assert.equal(bridge.sendToBridge('r6', 'next'), false, 'and what comes next runs here too');
+});
+
+test('desktop app not connected (laptop offline): prompts wait with a note, go in when it is back, or Take over runs them here', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const SDK = '37373737-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r37', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't37' });
+  sessions.update('r37', { sdk_session_id: SDK });
+  const engine = spawn('sleep', ['60'], { argv0: 'claude' }); // the desktop app's Claude Code, child of its remote daemon
+  const gone = new Promise((r) => engine.on('exit', r));
+  const reg = join(registry, `${engine.pid}.json`);
+  writeFileSync(reg, JSON.stringify({ pid: engine.pid, sessionId: SDK, entrypoint: 'claude-desktop', status: 'idle' }));
+  const put = (pid: number, file: string, body: string) => { mkdirSync(join(proc, String(pid)), { recursive: true }); writeFileSync(join(proc, String(pid), file), body); };
+  put(engine.pid!, 'stat', `${engine.pid} (claude) S 4242 1 1`);
+  put(4242, 'cmdline', ['/h/.claude/remote/srv/abc/server', '--serve', '--socket', '/h/.claude/remote/run/x/rpc.sock', ''].join('\0'));
+  await bridge.poll({ session: SDK, surface: 'desktop', running: true }, never);
+  assert.equal(bridge.bridgeInfo(SDK)?.detached, true);
+  assert.equal((await bridge.takeOver('r37') as { code: number }).code, 409, 'never while a turn runs there');
+  await bridge.turn({ session: SDK, phase: 'end' });
+
+  assert.equal(bridge.sendToBridge('r37', 'hello'), true);
+  bridge.sendToBridge('r37', 'and this');
+  const notes = () => events.shownAfter('r37', 0).filter((e: any) => e.type === 'relay_held');
+  assert.deepEqual(notes().map((e: any) => e.data), [{ surface: 'desktop', detached: true }], 'told once, on the first prompt');
+  assert.ok(bridge.bridgeInfo(SDK)?.held && bridge.bridgeInfo(SDK)?.offline);
+  assert.deepEqual((await bridge.poll({ session: SDK, surface: 'desktop' }, never)).cmds, [], 'not handed to a Claude Code nobody sees');
+
+  put(5000, 'cmdline', ['/h/.claude/remote/srv/abc/server', '--bridge', '--socket', '/h/.claude/remote/run/x/rpc.sock', ''].join('\0')); // the app is back
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 5000 });
+  const back = await bridge.poll({ session: SDK, surface: 'desktop' }, never);
+  assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['hello'], 'one per turn, in order');
+  assert.equal(bridge.bridgeInfo(SDK)?.detached, undefined);
+
+  rmSync(join(proc, '5000'), { recursive: true }); // offline again
+  t.mock.timers.tick(5000);
+  bridge.sendToBridge('r37', 'third');
+  assert.deepEqual(await bridge.takeOver('r37'), { ok: true });
+  t.mock.timers.reset();
+  await gone;
+  rmSync(reg);
+  const shown = events.shownAfter('r37', 0);
+  assert.ok(shown.some((e: any) => e.type === 'relay_takeover'));
+  assert.equal(shown.filter((e: any) => e.type === 'relay_unqueued').length, 2, "'and this' and 'third' run here");
 });
 
 test('Take over runs every waiting prompt, in the order sent, after its note', async () => {

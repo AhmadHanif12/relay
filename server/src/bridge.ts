@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
-import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
+import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
 import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
@@ -24,7 +24,8 @@ type Bridge = {
   waiting?: Set<() => void>;
   // A Stop on the computer: its Claude Code takes no prompt from the mod until someone types there. The phone's prompts
   // wait here (queued in the apps) until then, or until the phone takes the session over.
-  held?: { since: number; prompts: { text: string; seq?: number }[] };
+  // Also the desktop app not connected (detached: see desktopDetached): its prompts wait here until the app is back.
+  held?: { since: number; prompts: { text: string; seq?: number }[]; detached?: true };
   // Sent mid-turn to a Claude Code that would only queue it out of sight until the turn ends: kept here instead (the
   // phone can still take it back), one handed over at each turn's end.
   later: { text: string; seq?: number }[];
@@ -105,10 +106,11 @@ export const bridgeInfo = (sdkId: string | null | undefined) => {
   if (!b) return null;
   const st = holderEntry(b.sdkId)?.status;
   if (st) b.inRegistry = true;
-  const offline = alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell';
+  const detached = desktopDetached(b.sdkId);
+  const offline = detached || (alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell');
   // oldMod: running an older copy of the mod than the installed one (a local release); a mod from before BUILD counts as 0.
   const oldMod = oldModOf(b);
-  return { surface: b.surface, running: b.running, away: b.away, ...(offline && { offline: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }) };
+  return { surface: b.surface, running: b.running, away: b.away, ...(offline && { offline: true }), ...(detached && { detached: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }) };
 };
 
 /**
@@ -157,6 +159,8 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
   const me = p.inst ?? '';
   const fresh = heard(b, me, p.turns, p.running);
+  // The desktop app is back: what waited for it goes in, in order, one per turn as any waiting prompt.
+  if (b.held?.detached && !desktopDetached(b.sdkId)) { b.later.unshift(...b.held.prompts); b.held = undefined; if (!busy(b)) next(b); }
   b.procs![me]!.surface = p.surface ?? b.procs![me]!.surface;
   const mine = target(b) === me;
   // Answered at once when new (so the computer knows it's connected) or when "away" or the mode changed (the mod reports
@@ -240,13 +244,17 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
     emit(sessionId, 'relay_error', { message: `The Relay mod on your computer is too old to run ${text.trim().split(/\s/)[0]} from the phone. Type /reload-plugins in that session on your computer once to update it.` });
     return true;
   }
+  // The desktop app isn't connected (laptop offline): its Claude Code would run this unseen, its desktop tools timing out.
+  // It waits here instead, and the phone is told why and offered Take over. Not mid-turn: that one waits for its end.
+  const detach = !b.held && !busy(b) && desktopDetached(b.sdkId);
+  if (detach) b.held = { since: Date.now(), prompts: [], detached: true };
   // Mid-turn: it waits for that turn to end (the desktop app's engine), or joins it (newer Claude Code) — the apps say
   // "Queued" until its copy shows up in the transcript.
   const queued = busy(b) || !!b.held || undefined;
   const e = emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), bridged: b.surface, ...(queued && { queued }) });
   expectEcho(sessionId, full.trim(), e?.seq, queued);
   // Held by a Stop there: the mod would only be turned down. It waits here for the computer, or a Take over.
-  if (b.held) { b.held.prompts.push({ text: full, seq: e?.seq }); return true; }
+  if (b.held) { b.held.prompts.push({ text: full, seq: e?.seq }); if (detach) emit(sessionId, 'relay_held', { surface: b.surface, detached: true }); return true; }
   // Mid-turn, and that Claude Code would hide it in its own queue: it waits here until the turn ends.
   if (busy(b) && !joinsMidTurn(b.sdkId)) { b.later.push({ text: full, seq: e?.seq }); return true; }
   b.queue.push({ id: randomUUID(), kind: 'prompt', text: full, seq: e?.seq, queued });
@@ -491,7 +499,8 @@ export function cancelQueued(sessionId: string, seq: number): boolean {
 export async function takeOver(sessionId: string): Promise<{ ok: true } | { error: string; code: number }> {
   const s = sessions.get(sessionId), sdk = s?.sdk_session_id;
   const b = sdk ? bridges.get(sdk) : undefined;
-  if (!s || !sdk || !b || !(b.held || (oldModOf(b) && !b.running))) return { error: 'Not waiting on your computer', code: 409 };
+  // Or one not answering there (the desktop app not connected, its mod gone quiet) while no turn runs there.
+  if (!s || !sdk || !b || !(b.held || (!b.running && (oldModOf(b) || bridgeInfo(sdk)?.offline)))) return { error: 'Not waiting on your computer', code: 409 };
   const who = holderEntry(sdk);
   if (who) {
     // The registry's pid, checked to still be a Claude Code (a pid can be reused once its process is gone).

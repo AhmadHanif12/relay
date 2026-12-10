@@ -89,7 +89,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
     } else if (type === 'relay_prompt') items.push(user(e, how === 'cancelled' ? { cancelled: true } : undefined));
-    else if (type === 'relay_held') items.push({ k: 'note', text: `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
+    else if (type === 'relay_held') items.push({ k: 'note', text: data.detached ? DETACHED : `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
     else if (type === 'relay_takeover') items.push({ k: 'note', text: 'Taken over from your computer: Claude runs it here now' });
     else if (type === 'relay_rewind') items.push({ k: 'note', text: `Rewound${data.on === 'computer' ? ' on your computer' : ''}${data.files ? ` · ${data.files.length} file${data.files.length === 1 ? '' : 's'} restored` : ''}` });
     else if (type === 'relay_child') {
@@ -378,7 +378,10 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {/* ponytail: Codex skills aren't listed yet, so no cwd = no Claude commands in its picker */}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
-      {session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
+      {session?.bridge?.detached && !session.bridge.running ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} text={DETACHED} />
+        : session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
+        : session?.bridge?.offline && !session.bridge.running ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)}
+          text={`Open in ${bridgeWhere(session.bridge)} on your computer, which isn't answering right now. What you send waits for it, or take it over here.`} />
         : session?.bridge?.oldMod && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
           text="Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one." />}
       <Composer key={id} base={base} id={id} cwd={session?.agent === 'codex' ? undefined : session?.cwd} home={home} running={running} suggestion={suggestion} onRewindList={session?.agent === 'codex' ? undefined : () => setRewindList(true)}>
@@ -607,6 +610,9 @@ function RewindSheet({ base, id, at, running, onClose }: { base: string; id: str
     </Sheet>
   );
 }
+
+/** The desktop app isn't connected to this computer: the session can't run there (see bridge.ts sendToBridge). */
+const DETACHED = "The desktop app isn't connected (your laptop is offline or the app is closed), so this session can't run there. What you send waits for it, or tap Take over to continue it here.";
 
 /** A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
  *  Also an older mod there (text): taken over while idle, it loads the new one when opened there again. */

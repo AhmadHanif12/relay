@@ -324,6 +324,32 @@ export function holderEntry(sdkId: string): { pid: number; entrypoint: string; v
   return null;
 }
 
+/**
+ * A desktop-app session run by the app's remote daemon (`…/remote/srv/…/server --serve --socket S`, the Claude Code's
+ * parent) while no app is attached to it (the app's ssh connection runs `server --bridge --socket S`): the laptop is
+ * offline or the app closed. Its Claude Code still runs, but its desktop tools hang and nobody sees it there.
+ * ponytail: Linux /proc only; elsewhere (or any other parent) false, as before.
+ */
+const PROC = process.env.RELAY_PROC ?? '/proc';
+let attached: { at: number; socks: Set<string> } | null = null;
+const argv = (pid: string | number) => { try { return readFileSync(join(PROC, String(pid), 'cmdline'), 'utf8').split('\0'); } catch { return []; } };
+const sockOf = (a: string[]) => a[a.indexOf('--socket') + 1];
+export function desktopDetached(sdkId: string): boolean {
+  const r = holderEntry(sdkId);
+  if (r?.entrypoint !== 'claude-desktop') return false;
+  let ppid = '';
+  try { ppid = readFileSync(join(PROC, String(r.pid), 'stat'), 'utf8').replace(/^.*\)\s+\S+\s+/, '').split(' ')[0]; } catch { return false; }
+  const daemon = argv(ppid);
+  if (!daemon.includes('--serve') || !daemon.includes('--socket')) return false;
+  if (!attached || Date.now() - attached.at > 3000) {
+    const socks = new Set<string>();
+    for (const p of readdirSafe(PROC)) if (/^\d+$/.test(p)) { const a = argv(p); if (a.includes('--bridge') && a.includes('--socket')) socks.add(sockOf(a)); }
+    attached = { at: Date.now(), socks };
+  }
+  return !attached.socks.has(sockOf(daemon));
+}
+const readdirSafe = (d: string) => { try { return readdirSync(d); } catch { return []; } };
+
 /** Relay's mod is installed for this user's Claude Code, so a session open on the computer has one to wait for.
  *  ponytail: the marketplace cache path only; a mod loaded with --plugin-dir isn't seen (its sessions fork as before). */
 export const modInstalled = () => existsSync(join(ROOT, '..', 'plugins', 'cache', 'relay', 'relay-bridge'));
