@@ -683,6 +683,8 @@ test('#41 a refusal names its prompt: the same words sent twice, the right one i
   bridge.dropped(S, 'ok', 'the session was stopped and nobody has sent input since', b.id);
   const sent = events.after('r41b', 0).filter((e: any) => e.type === 'relay_prompt');
   assert.deepEqual(bridge.waitingNow().find((w) => w.sdkId === S)?.held?.prompts.map((p) => p.seq), [sent[1].seq], 'the second is the one held, not the first');
+});
+
 test("the phone hears what the computer's Claude Code can't take from it (#38)", async () => {
   const SDK50 = '50505050-2222-3333-4444-555555555555';
   sessions.create({ id: 'r50', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't50' });
