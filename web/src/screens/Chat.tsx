@@ -89,7 +89,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       const m = data.text.match(REPORT);
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
     } else if (type === 'relay_prompt') items.push(user(e, how === 'cancelled' ? { cancelled: true } : undefined));
-    else if (type === 'relay_held') items.push({ k: 'note', text: `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
+    else if (type === 'relay_held') items.push({ k: 'note', text: data.detached ? DETACHED : `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
     else if (type === 'relay_takeover') items.push({ k: 'note', text: 'Taken over from your computer: Claude runs it here now' });
     else if (type === 'relay_rewind') items.push({ k: 'note', text: `Rewound${data.on === 'computer' ? ' on your computer' : ''}${data.files ? ` · ${data.files.length} file${data.files.length === 1 ? '' : 's'} restored` : ''}` });
     else if (type === 'relay_child') {
@@ -334,7 +334,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: (seq, text) => setRewinding({ seq, text }) }} tasks={byToolUse} openTask={openTask} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: (seq, text) => setRewinding({ seq, text }), later: !!session?.bridge?.running && !!session.bridge.lacks?.includes('midturn') }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -377,13 +377,17 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       {plan && <PlanBar steps={plan} />}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
-      {session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
+      {session?.bridge?.detached && !session.bridge.running ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} text={DETACHED} />
+        : session?.bridge?.held ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} />
+        : session?.bridge?.offline && !session.bridge.running ? <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)}
+          text={`Open in ${bridgeWhere(session.bridge)} on your computer, which isn't answering right now. What you send waits for it, or take it over here.`} />
         : session?.bridge?.oldMod && <HeldBanner base={base} id={id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
           text="Running an older Relay mod. Restart this session on the computer, or use Take over, to get the new one." />}
       <Composer key={id} base={base} id={id} cwd={session?.cwd} agent={session?.agent} home={home} running={running} suggestion={suggestion} onRewindList={() => setRewindList(true)}>
         {session && <ModeStrip base={base} session={session} onModes={() => setSettings(true)} />}
       </Composer>
-      <RewindSheet base={base} id={id} at={rewinding} running={running} codex={session?.agent === 'codex'} onClose={() => setRewinding(null)} />
+      <RewindSheet base={base} id={id} at={rewinding} running={running} codex={session?.agent === 'codex'} onClose={() => setRewinding(null)}
+        lacking={session?.bridge?.lacks?.includes('rewind') ? bridgeWhere(session.bridge) : undefined} />
       <PromptsSheet base={base} id={id} open={rewindList} onClose={() => setRewindList(false)} onPick={(p) => { setRewindList(false); setRewinding(p); }} />
       <TasksSheet base={base} sid={id} tasks={tasks} open={tasksOpen} onOpenChange={setTasksOpen} taskId={taskId} setTaskId={setTaskId} />
       {session && <SettingsSheet base={base} open={settings} onOpenChange={setSettings} session={session} onTool={(t) => { setSettings(false); setTool(t); }} />}
@@ -398,9 +402,10 @@ function BridgeTag({ b }: { b: NonNullable<Session['bridge']> }) {
   const where = b.surface === 'desktop' ? 'Desktop' : b.surface === 'vscode' ? 'VS Code' : 'Terminal';
   return (
     <span title={b.offline ? `Open in ${bridgeWhere(b)}, which isn't answering right now. What you send waits and runs there when it's back.`
+      : b.by === 'computer' ? `Claude in ${bridgeWhere(b)} is working on a prompt typed on your computer. What you send now waits for it, or joins it.`
       : `Live in ${bridgeWhere(b)} on your computer: what you send runs there.${b.away ? ' Away: its approvals come here.' : ''}`}
       className={cn('shrink-0 rounded-full px-1.5 py-px text-[10.5px] font-semibold', b.offline ? 'bg-amber-tint text-amber' : 'bg-ok-tint text-ok')}>
-      {b.offline ? 'Waiting' : 'Live'} · {where}
+      {b.offline ? 'Waiting' : b.by === 'computer' ? 'Busy' : 'Live'} · {where}
     </span>
   );
 }
@@ -458,14 +463,15 @@ const BubbleBody = ({ text, images, mid }: { text: string; images?: string[]; mi
   <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}{text && <div>{withChips(text, mid)}</div>}</>
 );
 
-type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string; rewind?: (seq: number, text: string) => void };
+// later: a turn runs on a computer whose Claude Code can't take a prompt mid-turn: what's queued goes when it ends.
+type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string; rewind?: (seq: number, text: string) => void; later?: boolean };
 
 function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
     return <motion.div {...enter} className={cn(BUBBLE, ac.rewind && it.seq && !it.queued && !it.cancelled && 'cursor-pointer')} onClick={() => it.seq && !it.queued && !it.cancelled && !window.getSelection()?.toString() && ac.rewind?.(it.seq, it.text)}><BubbleBody text={it.text} images={it.images} mid={mid} />{(it.queued || it.cancelled) && <div className="mt-1 text-right text-[12px] text-muted">
-      {it.cancelled ? 'Cancelled' : it.sent ? 'Queued' : <>Queued · <button className="font-medium text-ink" onClick={(e) => { e.stopPropagation(); relay(ac.base).cancelQueued(ac.sid, it.seq!).catch((x) => alert(x.message)); }}>Cancel</button></>}</div>}</motion.div>;
+      {it.cancelled ? 'Cancelled' : it.sent ? 'Queued' : <>{ac.later ? 'Will send when this turn ends' : 'Queued'} · <button className="font-medium text-ink" onClick={(e) => { e.stopPropagation(); relay(ac.base).cancelQueued(ac.sid, it.seq!).catch((x) => alert(x.message)); }}>Cancel</button></>}</div>}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
@@ -578,8 +584,9 @@ function PromptsSheet({ base, id, open, onClose, onPick }: { base: string; id: s
 }
 
 /** Tapped a prompt: take the conversation (and optionally the files Claude edited) back to just before it, as /rewind
- *  does on the computer. The prompt's text comes back in the composer to edit and resend. */
-function RewindSheet({ base, id, at, running, codex, onClose }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; codex?: boolean; onClose: () => void }) {
+ *  does on the computer. The prompt's text comes back in the composer to edit and resend. lacking: where the session is
+ *  open, when its Claude Code there is too old to rewind from the phone. */
+function RewindSheet({ base, id, at, running, codex, onClose, lacking }: { base: string; id: string; at: { seq: number; text: string } | null; running: boolean; codex?: boolean; onClose: () => void; lacking?: string }) {
   const go = useMutation({
     mutationFn: (code: boolean) => relay(base).rewind(id, at!.seq, code),
     onSuccess: (r) => {
@@ -596,7 +603,8 @@ function RewindSheet({ base, id, at, running, codex, onClose }: { base: string; 
   return (
     <Sheet open={!!at} onOpenChange={(o) => { if (!o) onClose(); }} title="Rewind to here">
       {at && <p className="mx-5 mb-3 line-clamp-3 text-[13.5px] whitespace-pre-wrap text-muted">{at.text}</p>}
-      {running ? <p className="mx-5 mb-6 text-[14px] text-body">{who} is working. Stop it first, then rewind.</p> : (
+      {running ? <p className="mx-5 mb-6 text-[14px] text-body">{who} is working. Stop it first, then rewind.</p>
+        : lacking ? <div className="mb-4"><HeldBanner base={base} id={id} where={lacking} text={`Claude Code in ${lacking} is too old to rewind from the phone. Rewind there (Relay follows), or take this session over.`} /></div> : (
         <div className="mx-5 mb-6 overflow-hidden rounded-2xl border border-line bg-surface [&>*:not(:last-child)]:border-b [&>*]:border-line-soft">
           {opts.map(([code, t, d]) => (
             <button key={t} disabled={go.isPending} onClick={() => go.mutate(code)} className="flex w-full flex-col gap-0.5 p-3.5 text-left active:bg-paper disabled:opacity-50">
@@ -608,6 +616,9 @@ function RewindSheet({ base, id, at, running, codex, onClose }: { base: string; 
     </Sheet>
   );
 }
+
+/** The desktop app isn't connected to this computer: the session can't run there (see bridge.ts sendToBridge). */
+const DETACHED = "The desktop app isn't connected (your laptop is offline or the app is closed), so this session can't run there. What you send waits for it, or tap Take over to continue it here.";
 
 /** A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
  *  Also an older mod there (text): taken over while idle, it loads the new one when opened there again. */
@@ -839,7 +850,9 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
               {view === 'rename' && <RenameForm title={session.title} onSave={(t) => (t === session.title ? setView('main') : set({ title: t }))} />}
               {view === 'model' && <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={session.model} onPick={pickModel} />}
               {view === 'effort' && <Options options={effortOptions(efforts)} value={session.effort ?? ''} onPick={(k) => set({ effort: k || null })} />}
-              {view === 'mode' && <Options options={MODES} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
+              {view === 'mode' && <Options options={MODES.map((m) => ({ ...m, off: session.bridge?.lacks?.includes(m.key) ? `Not from the phone in ${bridgeWhere(session.bridge)}` : undefined }))} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
+              {view === 'mode' && session.bridge?.lacks?.includes('plan') && <div className="mt-3"><HeldBanner base={base} id={session.id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
+                text={`Plan mode can't be set from the phone in ${bridgeWhere(session.bridge)}. Pick it there, or take this session over to use it here.`} /></div>}
               {view === 'window' && <Options options={WINDOWS} value={session.compact_window ?? 'auto'} onPick={(k) => set({ compact_window: k })} />}
             </>
           )}

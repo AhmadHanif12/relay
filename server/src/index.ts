@@ -214,7 +214,7 @@ const proc = (b: { inst?: unknown; turns?: unknown }) => ({ inst: typeof b.inst 
 app.post('/api/bridge/poll', async (req, reply) => {
   const b = (req.body ?? {}) as bridge.PollIn;
   if (!sdkId(b.session)) return reply.code(400).send({ error: 'session' });
-  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away, v: Number(b.v) || 1, build: Number(b.build) || 0, mode: MODES.has(String(b.mode)) || b.mode === 'dontAsk' ? String(b.mode) : undefined, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, now: b.now === true, ...proc(b) }, gone(reply));
+  return bridge.poll({ session: b.session, cwd: String(b.cwd ?? ''), surface: String(b.surface ?? 'terminal').slice(0, 20), running: typeof b.running === 'boolean' ? b.running : undefined, away: !!b.away, v: Number(b.v) || 1, build: Number(b.build) || 0, mode: MODES.has(String(b.mode)) || b.mode === 'dontAsk' ? String(b.mode) : undefined, fromPhone: typeof b.fromPhone === 'boolean' ? b.fromPhone : undefined, now: b.now === true, ...(Array.isArray(b.delivering) && { delivering: b.delivering.filter((x): x is string => typeof x === 'string').slice(0, 50) }), ...proc(b) }, gone(reply));
 });
 app.post('/api/bridge/turn', async (req, reply) => {
   const b = (req.body ?? {}) as { session?: string; phase?: string; fromPhone?: boolean; text?: string; failed?: boolean; inst?: unknown; turns?: unknown };
@@ -242,9 +242,15 @@ app.post('/api/bridge/mode-refused', async (req, reply) => {
   return { ok: true };
 });
 app.post('/api/bridge/dropped', async (req, reply) => {
-  const b = (req.body ?? {}) as { session?: string; text?: unknown; why?: unknown };
+  const b = (req.body ?? {}) as { session?: string; text?: unknown; why?: unknown; id?: unknown };
   if (!sdkId(b.session) || typeof b.text !== 'string') return reply.code(400).send({ error: 'session, text' });
-  bridge.dropped(b.session!, b.text, String(b.why ?? '').slice(0, 300));
+  bridge.dropped(b.session!, b.text, String(b.why ?? '').slice(0, 300), typeof b.id === 'string' ? b.id : undefined);
+  return { ok: true };
+});
+app.post('/api/bridge/taken', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; id?: unknown };
+  if (!sdkId(b.session) || typeof b.id !== 'string') return reply.code(400).send({ error: 'session, id' });
+  bridge.taken(b.session!, b.id);
   return { ok: true };
 });
 app.post('/api/bridge/rewound', async (req) => {

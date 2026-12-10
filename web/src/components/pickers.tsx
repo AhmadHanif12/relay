@@ -22,18 +22,18 @@ export function PickerRow({ label, value, hint, onClick }: { label: string; valu
   );
 }
 
-export type Option = { key: string; label: string; desc?: string };
+export type Option = { key: string; label: string; desc?: string; off?: string }; // off: why it can't be picked
 
 export function Options({ options, value, onPick }: { options: Option[]; value: string; onPick: (k: string) => void }) {
   return (
     <div className="no-scrollbar mx-5 min-h-0 overflow-y-auto rounded-2xl border border-line bg-surface">
       {options.map((o, i) => (
-        <motion.button key={o.key} {...press} onClick={() => onPick(o.key)}
+        <motion.button key={o.key} {...press} onClick={() => onPick(o.key)} disabled={!!o.off}
           initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0, transition: { ...spring, delay: 0.05 + Math.min(i, 8) * 0.04 } }}
-          className="flex min-h-14 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left text-ink last:border-0">
+          className="flex min-h-14 w-full items-center gap-3 border-b border-line-soft px-3.5 py-2 text-left text-ink last:border-0 disabled:opacity-50">
           <span className="flex flex-1 flex-col gap-0.5">
             <span className="text-[14.5px] font-semibold">{o.label}</span>
-            {o.desc && <span className="text-[12.5px] text-muted">{o.desc}</span>}
+            {(o.off ?? o.desc) && <span className="text-[12.5px] text-muted">{o.off ?? o.desc}</span>}
           </span>
           <Radio on={o.key === value} />
         </motion.button>

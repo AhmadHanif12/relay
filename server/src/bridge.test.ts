@@ -9,6 +9,8 @@ mkdirSync(projects);
 process.env.RELAY_CLAUDE_PROJECTS = projects;
 const registry = mkdtempSync(join(tmpdir(), 'relay-bridge-running-'));
 process.env.RELAY_CLAUDE_SESSIONS = registry;
+const proc = mkdtempSync(join(tmpdir(), 'relay-bridge-proc-')); // a /proc of our own: the desktop app's daemon and its ssh bridge
+process.env.RELAY_PROC = proc;
 process.env.RELAY_HOLD_MS = '300'; // a held poll ends fast
 process.env.CLAUDE_BIN = '/bin/false'; // a prompt Relay runs itself fails fast instead of starting Claude
 const { sessions, events } = await import('./db.ts');
@@ -31,7 +33,7 @@ test('the phone prompt goes to the connected computer, shown at once', async () 
   assert.deepEqual(cmds.map((c) => c.kind === 'prompt' && c.text), ['fix the test']);
   const shown = events.page('r1', Number.MAX_SAFE_INTEGER, 50).events.filter((e: any) => e.type === 'relay_prompt');
   assert.equal(shown.length, 1);
-  assert.deepEqual(bridge.bridgeInfo(SDK), { surface: 'terminal', running: false, away: false });
+  assert.deepEqual(bridge.bridgeInfo(SDK), { surface: 'terminal', running: false, away: false, lacks: ['midturn'] });
   await bridge.turn({ session: SDK, phase: 'start' }); // its turn, as the mod reports it
   await bridge.turn({ session: SDK, phase: 'end' });
 });
@@ -132,7 +134,7 @@ test('a computer gone quiet keeps its session: prompts wait for it; once it quit
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 }); // its mod hasn't polled for a minute
   assert.equal(bridge.sendToBridge('r2', 'still there?'), true, 'waits for the computer, no second copy');
   assert.equal(isLive('r2'), false);
-  assert.deepEqual(bridge.bridgeInfo(SDK2), { surface: 'desktop', running: false, away: false, offline: true });
+  assert.deepEqual(bridge.bridgeInfo(SDK2), { surface: 'desktop', running: false, away: false, offline: true, lacks: ['plan', 'midturn'] });
   bridge.runOrphaned();
   const back = await bridge.poll({ session: SDK2 }, never); // it's back: answered at once, with the prompt
   assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['still there?']);
@@ -162,7 +164,7 @@ test('after a restart, a session the computer holds waits for its mod: no second
   // Relay never heard from this session's mod (it restarted, the mod stalled).
   assert.equal(bridge.sendToBridge('r3', 'hello'), true, 'waits for the mod');
   assert.equal(isLive('r3'), false);
-  assert.deepEqual(bridge.bridgeInfo(SDK3), { surface: 'desktop', running: false, away: false, offline: true });
+  assert.deepEqual(bridge.bridgeInfo(SDK3), { surface: 'desktop', running: false, away: false, offline: true, lacks: ['plan', 'midturn'] });
   const back = await bridge.poll({ session: SDK3, surface: 'desktop' }, never);
   assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['hello']);
   rmSync(holder); rmSync(mod, { recursive: true });
@@ -298,6 +300,48 @@ test('Take over: closes the held Claude Code on the computer and runs the waitin
   assert.deepEqual(events.shownAfter('r6', 0).filter((e: any) => e.type === 'relay_unqueued').map((e: any) => e.data), [{ seq }]);
   assert.equal(bridge.bridgeInfo(SDK6), null, 'no longer on the computer');
   assert.equal(bridge.sendToBridge('r6', 'next'), false, 'and what comes next runs here too');
+});
+
+test('desktop app not connected (laptop offline): prompts wait with a note, go in when it is back, or Take over runs them here', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const SDK = '37373737-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r37', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't37' });
+  sessions.update('r37', { sdk_session_id: SDK });
+  const engine = spawn('sleep', ['60'], { argv0: 'claude' }); // the desktop app's Claude Code, child of its remote daemon
+  const gone = new Promise((r) => engine.on('exit', r));
+  const reg = join(registry, `${engine.pid}.json`);
+  writeFileSync(reg, JSON.stringify({ pid: engine.pid, sessionId: SDK, entrypoint: 'claude-desktop', status: 'idle' }));
+  const put = (pid: number, file: string, body: string) => { mkdirSync(join(proc, String(pid)), { recursive: true }); writeFileSync(join(proc, String(pid), file), body); };
+  put(engine.pid!, 'stat', `${engine.pid} (claude) S 4242 1 1`);
+  put(4242, 'cmdline', ['/h/.claude/remote/srv/abc/server', '--serve', '--socket', '/h/.claude/remote/run/x/rpc.sock', ''].join('\0'));
+  await bridge.poll({ session: SDK, surface: 'desktop', running: true }, never);
+  assert.equal(bridge.bridgeInfo(SDK)?.detached, true);
+  assert.equal((await bridge.takeOver('r37') as { code: number }).code, 409, 'never while a turn runs there');
+  await bridge.turn({ session: SDK, phase: 'end' });
+
+  assert.equal(bridge.sendToBridge('r37', 'hello'), true);
+  bridge.sendToBridge('r37', 'and this');
+  const notes = () => events.shownAfter('r37', 0).filter((e: any) => e.type === 'relay_held');
+  assert.deepEqual(notes().map((e: any) => e.data), [{ surface: 'desktop', detached: true }], 'told once, on the first prompt');
+  assert.ok(bridge.bridgeInfo(SDK)?.held && bridge.bridgeInfo(SDK)?.offline);
+  assert.deepEqual((await bridge.poll({ session: SDK, surface: 'desktop' }, never)).cmds, [], 'not handed to a Claude Code nobody sees');
+
+  put(5000, 'cmdline', ['/h/.claude/remote/srv/abc/server', '--bridge', '--socket', '/h/.claude/remote/run/x/rpc.sock', ''].join('\0')); // the app is back
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 5000 });
+  const back = await bridge.poll({ session: SDK, surface: 'desktop' }, never);
+  assert.deepEqual(back.cmds.map((c) => c.kind === 'prompt' && c.text), ['hello'], 'one per turn, in order');
+  assert.equal(bridge.bridgeInfo(SDK)?.detached, undefined);
+
+  rmSync(join(proc, '5000'), { recursive: true }); // offline again
+  t.mock.timers.tick(5000);
+  bridge.sendToBridge('r37', 'third');
+  assert.deepEqual(await bridge.takeOver('r37'), { ok: true });
+  t.mock.timers.reset();
+  await gone;
+  rmSync(reg);
+  const shown = events.shownAfter('r37', 0);
+  assert.ok(shown.some((e: any) => e.type === 'relay_takeover'));
+  assert.equal(shown.filter((e: any) => e.type === 'relay_unqueued').length, 2, "'and this' and 'third' run here");
 });
 
 test('Take over runs every waiting prompt, in the order sent, after its note', async () => {
@@ -592,4 +636,69 @@ test("sessions archived in the desktop app leave Relay's list, and come back whe
   l = listed();
   assert.ok(l.has('arch-a'), 'back');
   assert.ok(!l.has('arch-mine'), "one archived in Relay stays archived");
+});
+
+test('#41 a v7 mod says how each phone prompt went: busy until it does, however long; the next waits, then goes in', async () => {
+  const S = '41414141-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r41', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't41' });
+  sessions.update('r41', { sdk_session_id: S });
+  const mod = async (delivering: string[]) => (await bridge.poll({ session: S, surface: 'desktop', v: 7, delivering }, never)).cmds as any[];
+  const prompts = () => events.after('r41', 0).filter((e: any) => e.type === 'relay_prompt');
+  await mod([]);
+  bridge.sendToBridge('r41', 'yes');
+  const [one] = await mod([]);
+  const real = Date.now;
+  Date.now = () => real() + 31_000; // past the 30 s older mods get: this one hasn't said, so it's still going in
+  try {
+    bridge.sendToBridge('r41', 'yes');
+    assert.equal(prompts()[1].data.queued, true, 'mid-hand-over: queued');
+    assert.deepEqual(await mod([one.id]), [], 'waits here, not in the engine beside the first');
+  } finally { Date.now = real; }
+  bridge.taken(S, one.id); // it went in: no turn running, so the next goes now
+  const [two] = await mod([]);
+  assert.equal(two.text, 'yes');
+  assert.equal(two.seq, prompts()[1].seq);
+  // That copy of the mod no longer lists it (reloaded, or done without a word): not in hand any more.
+  await mod([]);
+  bridge.sendToBridge('r41', 'three');
+  assert.equal(prompts()[2].data.queued, undefined, 'idle: straight in');
+  // A turn typed on the computer: the phone sees whose it is.
+  await bridge.turn({ session: S, phase: 'start', fromPhone: false });
+  assert.equal(bridge.bridgeInfo(S)?.by, 'computer');
+  await bridge.turn({ session: S, phase: 'end' });
+  assert.equal(bridge.bridgeInfo(S)?.by, undefined);
+});
+
+test('#41 a refusal names its prompt: the same words sent twice, the right one is held', async () => {
+  const S = '41414141-3333-3333-4444-555555555555';
+  sessions.create({ id: 'r41b', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't41b' });
+  sessions.update('r41b', { sdk_session_id: S });
+  const mod = async (delivering: string[]) => (await bridge.poll({ session: S, surface: 'terminal', v: 7, delivering }, never)).cmds as any[];
+  await mod([]);
+  bridge.sendToBridge('r41b', 'ok');
+  const [a] = await mod([]);
+  bridge.sendToBridge('r41b', 'ok'); // waits for the first to go in
+  bridge.taken(S, a.id);
+  const [b] = await mod([a.id]);
+  bridge.dropped(S, 'ok', 'the session was stopped and nobody has sent input since', b.id);
+  const sent = events.after('r41b', 0).filter((e: any) => e.type === 'relay_prompt');
+  assert.deepEqual(bridge.waitingNow().find((w) => w.sdkId === S)?.held?.prompts.map((p) => p.seq), [sent[1].seq], 'the second is the one held, not the first');
+});
+
+test("the phone hears what the computer's Claude Code can't take from it (#38)", async () => {
+  const SDK50 = '50505050-2222-3333-4444-555555555555';
+  sessions.create({ id: 'r50', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 't50' });
+  sessions.update('r50', { sdk_session_id: SDK50 });
+  const holder = join(registry, '50.json');
+  const lacks = async (version: string, surface: string) => {
+    writeFileSync(holder, JSON.stringify({ pid: process.pid, sessionId: SDK50, entrypoint: surface === 'desktop' ? 'claude-desktop' : 'cli', version, status: 'idle' }));
+    await bridge.poll({ session: SDK50, surface }, never);
+    return bridge.bridgeInfo(SDK50)?.lacks;
+  };
+  assert.deepEqual(await lacks('2.1.325', 'desktop'), ['plan', 'rewind', 'midturn'], "the desktop app's old engine");
+  assert.deepEqual(await lacks('2.1.333', 'desktop'), ['plan', 'midturn'], 'rewinds from 2.1.333');
+  assert.deepEqual(await lacks('2.1.335', 'desktop'), ['plan'], 'joins a turn from 2.1.335; the app still has no /plan');
+  assert.equal(await lacks('2.1.340', 'terminal'), undefined, 'a current terminal takes everything');
+  assert.equal((await bridge.takeOver('r50') as { code: number }).code, 409, 'so no Take over for it');
+  rmSync(holder);
 });

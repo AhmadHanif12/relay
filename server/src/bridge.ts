@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
-import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
+import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
 import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
@@ -24,12 +24,15 @@ type Bridge = {
   waiting?: Set<() => void>;
   // A Stop on the computer: its Claude Code takes no prompt from the mod until someone types there. The phone's prompts
   // wait here (queued in the apps) until then, or until the phone takes the session over.
-  held?: { since: number; prompts: { text: string; seq?: number }[] };
+  // Also the desktop app not connected (detached: see desktopDetached): its prompts wait here until the app is back.
+  held?: { since: number; prompts: { text: string; seq?: number }[]; detached?: true };
   // Sent mid-turn to a Claude Code that would only queue it out of sight until the turn ends: kept here instead (the
   // phone can still take it back), one handed over at each turn's end.
   later: { text: string; seq?: number }[];
-  handed?: number; // when the mod took a prompt whose turn start hasn't come yet: mid-turn already, for the phone's next
-  v: number; // the mod's protocol: 2 = runs "rename", 3 = "rewind", 4 = "mode", 5 = "reload" and slash commands
+  // Prompts the mod took and hasn't put in yet: mid-turn already, for the phone's next. Ended by the mod's word: (v7) it
+  // went in (taken) or was turned down (dropped), or a poll no longer lists it; older mods: the next turn start or end.
+  handed?: { at: number; to: string; cmds: { id: string; text: string; seq?: number }[] };
+  v: number; // the mod's protocol: 2 = runs "rename", 3 = "rewind", 4 = "mode", 5 = "reload" and slash commands, 7 = says which prompts it's still putting in
   build?: number; reloadAsked?: number; // the mod's BUILD, and the installed BUILD it was last told to reload for
   // Each Claude Code process on this session (the desktop app and a terminal's `claude --resume` can both hold it), by
   // the id its mod picked: running = any of them mid-turn. turns: its count of turn events, last heard. at: when it was
@@ -66,9 +69,18 @@ const HOLD_MS = Number(process.env.RELAY_HOLD_MS) || 25_000; // tests: short, el
 // How often a desktop session's mod is asked for the desktop app's archive list (one session per ask).
 const ARCHIVES_MS = 60_000;
 let archivesAsked = 0;
-// ponytail: a hand-over that never reports back (its turn start, or a refusal) stops counting after 30 s.
-const busy = (b: Bridge) => b.running || Date.now() - (b.handed ?? 0) < 30_000;
+// A hand-over lasts until the mod says how it went; one gone quiet (crashed, closed) has nothing in hand.
+// ponytail: mods before v7 never say they're done putting one in: theirs stops counting after 30 s.
+const busy = (b: Bridge) => b.running || (!!b.handed && (b.v >= 7 ? !!alive(b) : Date.now() - b.handed.at < 30_000));
 const SLASH = /^\/[\w:-]+(\s|$)/; // a slash command, run as such (no turn of its own to wait for)
+/** Keeps the hand-over's prompts that pass; none left, and no turn running: the phone's next waiting one goes in. */
+function settle(b: Bridge, keep: (c: { id: string }) => boolean) {
+  if (!b.handed) return;
+  b.handed.cmds = b.handed.cmds.filter(keep);
+  if (b.handed.cmds.length) return;
+  b.handed = undefined;
+  if (!b.running) next(b);
+}
 /** The turn is over: the next prompt the phone sent during it goes in now; the rest stay cancellable until theirs. */
 function next(b: Bridge) {
   const n = b.later.shift();
@@ -97,18 +109,26 @@ const holder = (sdkId: string | null | undefined) => {
   return alive(b) ?? (b && heldOnComputer(b.sdkId) ? b : null);
 };
 const oldModOf = (b: Bridge) => (b.build ?? 0) < installedModBuild();
+/** What its Claude Code can't take from the phone: the apps grey it out and offer Take over (Relay's own has it all).
+ *  plan: the desktop app's engine has no /plan (terminal-only, still so in 2.1.335). rewind: no $.session.load before
+ *  2.1.333. midturn: a prompt sent mid-turn waits here for the turn's end (sendToBridge). */
+const lacksOf = (b: Bridge, version = holderEntry(b.sdkId)?.version) =>
+  [b.surface === 'desktop' && 'plan', atLeast(version, 333) === false && 'rewind', !atLeast(version, 335) && 'midturn'].filter((x): x is string => !!x);
 /** For the app: where the session is open and what it's doing; offline = its mod isn't answering right now.
  *  The registry too: a mod quiet through a long engine call is still Live while its Claude Code says busy or waiting;
  *  one whose Claude Code quit (no goodbye from the mod) isn't, though it polled a moment ago. */
 export const bridgeInfo = (sdkId: string | null | undefined) => {
   const b = holder(sdkId);
   if (!b) return null;
-  const st = holderEntry(b.sdkId)?.status;
+  const h = holderEntry(b.sdkId), st = h?.status;
   if (st) b.inRegistry = true;
-  const offline = alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell';
+  const detached = desktopDetached(b.sdkId);
+  const offline = detached || (alive(b) ? !st && b.inRegistry : !st || st === 'idle' || st === 'shell');
   // oldMod: running an older copy of the mod than the installed one (a local release); a mod from before BUILD counts as 0.
   const oldMod = oldModOf(b);
-  return { surface: b.surface, running: b.running, away: b.away, ...(offline && { offline: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }) };
+  // by: whose prompt the running turn is (the mod says: typed there, or sent from the phone).
+  const lacks = lacksOf(b, h?.version);
+  return { surface: b.surface, running: b.running, ...(b.running && { by: b.fromPhone ? 'phone' as const : 'computer' as const }), away: b.away, ...(offline && { offline: true }), ...(detached && { detached: true }), ...(b.held && { held: b.held.since }), ...(oldMod && { oldMod: true }), ...(lacks.length && { lacks }) };
 };
 
 /**
@@ -148,7 +168,8 @@ async function load(sdkId: string, mode: string) {
 export { relaySession as bringIn };
 
 // mode: the computer's permission mode, sent when it changed there (and on the mod's first poll). inst, turns: see heard.
-export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean; v?: number; build?: number; mode?: string; inst?: string; turns?: number; fromPhone?: boolean; now?: boolean };
+// delivering (v7, the loop's polls only): the ids of the prompts that mod is still putting in.
+export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean; v?: number; build?: number; mode?: string; inst?: string; turns?: number; fromPhone?: boolean; now?: boolean; delivering?: string[] };
 
 /** Heartbeat + long poll: answers queued commands at once, else waits up to HOLD_MS for one. */
 export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null; archives?: true }> {
@@ -157,6 +178,8 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
   const me = p.inst ?? '';
   const fresh = heard(b, me, p.turns, p.running);
+  // The desktop app is back: what waited for it goes in, in order, one per turn as any waiting prompt.
+  if (b.held?.detached && !desktopDetached(b.sdkId)) { b.later.unshift(...b.held.prompts); b.held = undefined; if (!busy(b)) next(b); }
   b.procs![me]!.surface = p.surface ?? b.procs![me]!.surface;
   const mine = target(b) === me;
   // Answered at once when new (so the computer knows it's connected) or when "away" or the mode changed (the mod reports
@@ -166,6 +189,9 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   // Another process on this session: it counts for running (above), the rest is the target's.
   pin(b);
   if (mine) Object.assign(b, { cwd: p.cwd ?? b.cwd, away: !!p.away, v: p.v ?? 1, build: p.build });
+  // The loop's polls go one at a time, each after the last one's commands were taken in hand: a prompt it no longer
+  // lists went in (its turn tells the rest) or was turned down (dropped said so), or that copy of the mod is gone.
+  if (b.handed?.to === me && p.delivering && !p.now) settle(b, (c) => p.delivering!.includes(c.id));
   // A newer copy of the mod is installed (a local release): an idle session loads it, once per installed build.
   // ponytail: asked once per bridge, so a second process on it with the old build waits for the next build.
   // Not in the desktop app: it runs Claude Code as a non-interactive session, where /reload-plugins runs only when
@@ -210,7 +236,8 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   // Queued prompts the computer now has: out of the phone's reach (it can't take them back from there).
   if (s) for (const c of cmds) if (c.kind === 'prompt' && c.queued && c.seq) emit(s.id, 'relay_delivered', { seq: c.seq });
   // A prompt the computer is about to run: the phone's next waits as if mid-turn (the desktop app's engine would merge them).
-  if (cmds.some((c) => c.kind === 'prompt' && !SLASH.test(c.text.trim()))) b.handed = Date.now();
+  const took = cmds.flatMap((c) => (c.kind === 'prompt' && !SLASH.test(c.text.trim()) ? [{ id: c.id, text: c.text, seq: c.seq }] : []));
+  if (took.length) b.handed = { at: Date.now(), to: me, cmds: [...(b.handed?.to === me ? b.handed.cmds : []), ...took] };
   // The desktop app's archive list lives on the computer the app's window runs on, which Relay can't read: a desktop
   // session's mod (v6) fetches it for Relay through the app's own session tool, see mirrorArchives.
   const archives = p.surface === 'desktop' && (p.v ?? 1) >= 6 && Date.now() - archivesAsked > ARCHIVES_MS;
@@ -240,13 +267,17 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
     emit(sessionId, 'relay_error', { message: `The Relay mod on your computer is too old to run ${text.trim().split(/\s/)[0]} from the phone. Type /reload-plugins in that session on your computer once to update it.` });
     return true;
   }
+  // The desktop app isn't connected (laptop offline): its Claude Code would run this unseen, its desktop tools timing out.
+  // It waits here instead, and the phone is told why and offered Take over. Not mid-turn: that one waits for its end.
+  const detach = !b.held && !busy(b) && desktopDetached(b.sdkId);
+  if (detach) b.held = { since: Date.now(), prompts: [], detached: true };
   // Mid-turn: it waits for that turn to end (the desktop app's engine), or joins it (newer Claude Code) — the apps say
   // "Queued" until its copy shows up in the transcript.
   const queued = busy(b) || !!b.held || undefined;
   const e = emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), bridged: b.surface, ...(queued && { queued }) });
   expectEcho(sessionId, full.trim(), e?.seq, queued);
   // Held by a Stop there: the mod would only be turned down. It waits here for the computer, or a Take over.
-  if (b.held) { b.held.prompts.push({ text: full, seq: e?.seq }); return true; }
+  if (b.held) { b.held.prompts.push({ text: full, seq: e?.seq }); if (detach) emit(sessionId, 'relay_held', { surface: b.surface, detached: true }); return true; }
   // Mid-turn, and that Claude Code would hide it in its own queue: it waits here until the turn ends.
   if (busy(b) && !joinsMidTurn(b.sdkId)) { b.later.push({ text: full, seq: e?.seq }); return true; }
   b.queue.push({ id: randomUUID(), kind: 'prompt', text: full, seq: e?.seq, queued });
@@ -399,11 +430,13 @@ export async function turn(p: { session: string; phase: 'start' | 'end'; fromPho
   const was = b?.running;
   if (b) {
     if (!heard(b, p.inst, p.turns, p.phase === 'start')) return; // its poll already told of a later one
-    b.running = procsRunning(b); b.seen = Date.now(); b.handed = undefined;
+    b.running = procsRunning(b); b.seen = Date.now();
+    if (b.v < 7) b.handed = undefined; // newer mods say when each one went in
     pin(b);
   }
-  // The turn is over (reported once: the mod's call and its poll may both say so).
-  if (b && was && !b.running) next(b);
+  // The turn is over (reported once: the mod's call and its poll may both say so). Not while the mod still puts one in:
+  // the engine would get two at once.
+  if (b && was && !b.running && !busy(b)) next(b);
   const s = await relaySession(p.session).catch(() => null);
   if (!s) return;
   if (p.phase === 'start') {
@@ -447,25 +480,34 @@ export async function beat(p: { session: string; inst?: string; turns?: number }
 
 /** The computer's Claude Code wouldn't take a phone prompt. */
 export const STOP_HOLD = /stopped and nobody has sent input/;
-export function dropped(sdkId: string, text: string, why: string) {
+export function dropped(sdkId: string, text: string, why: string, id?: string) {
   const s = sessions.bySdk(sdkId);
   if (!s) return;
   const b = bridges.get(sdkId);
-  if (b) b.handed = undefined;
+  // Which prompt (v7 names it): matched by its seq, not its words ("yes" sent twice is two prompts).
+  const seq = id ? b?.handed?.cmds.find((c) => c.id === id)?.seq : undefined;
+  if (b?.handed && id) b.handed.cmds = b.handed.cmds.filter((c) => c.id !== id);
+  if (b && (!id || !b.handed?.cmds.length)) b.handed = undefined;
   // A Stop there holds every mod's prompt until someone types in that session (Claude Code's own rule, no time limit):
   // keep it, and say so, rather than lose it.
   if (b && STOP_HOLD.test(why)) {
     const fresh = !b.held;
     b.held ??= { since: Date.now(), prompts: [] };
-    if (!b.held.prompts.some((h) => h.text === text)) b.held.prompts.push({ text, seq: holdEcho(s.id, text.trim()) });
+    if (!b.held.prompts.some((h) => (seq ? h.seq === seq : h.text === text))) b.held.prompts.push({ text, seq: holdEcho(s.id, text.trim(), seq) ?? seq });
     // Those still waiting for a turn's end wait behind it (no turn end is coming), before anything sent from now on.
-    for (const l of b.later.splice(0)) { holdEcho(s.id, l.text.trim()); b.held.prompts.push(l); }
+    for (const l of b.later.splice(0)) { holdEcho(s.id, l.text.trim(), l.seq); b.held.prompts.push(l); }
     if (fresh) emit(s.id, 'relay_held', { surface: b.surface });
     return;
   }
-  forgetEcho(s.id, text.trim());
-  if (b && !b.running) next(b); // no turn coming for it: the phone's next goes in instead
+  forgetEcho(s.id, text.trim(), seq);
+  if (b && !busy(b)) next(b); // no turn coming for it: the phone's next goes in instead
   emit(s.id, 'relay_error', { message: `Your computer didn't take "${text.length > 60 ? `${text.slice(0, 60)}…` : text}"${why ? ` (${why})` : ''}.${/no command named|takes \{|cannot be submitted/.test(why) ? '' : ' Send it again, or type anything there first.'}` });
+}
+
+/** The mod put the phone's prompt in (v7): its turn started, or it joined the running one. */
+export function taken(sdkId: string, id: string) {
+  const b = bridges.get(sdkId);
+  if (b) settle(b, (c) => c.id !== id);
 }
 
 /** A prompt still waiting for the computer (held, or not picked up yet): taken back. False = it's already there. */
@@ -487,11 +529,13 @@ export function cancelQueued(sessionId: string, seq: number): boolean {
  * (as closing the session there would) and Relay runs what the phone sent, in the same conversation. The desktop app
  * reopens it from the transcript, Relay's turns included. Only on the person's own tap in the app.
  * Also one idle on an older mod than the one installed (the desktop app can't reload it): opened there again, it loads the new one.
+ * Also one idle whose Claude Code lacks something the phone offers (lacksOf): Relay's own runs it with everything.
  */
 export async function takeOver(sessionId: string): Promise<{ ok: true } | { error: string; code: number }> {
   const s = sessions.get(sessionId), sdk = s?.sdk_session_id;
   const b = sdk ? bridges.get(sdk) : undefined;
-  if (!s || !sdk || !b || !(b.held || (oldModOf(b) && !b.running))) return { error: 'Not waiting on your computer', code: 409 };
+  // Or one not answering there (the desktop app not connected, its mod gone quiet) while no turn runs there.
+  if (!s || !sdk || !b || !(b.held || (!b.running && (oldModOf(b) || bridgeInfo(sdk)?.offline || lacksOf(b).length)))) return { error: 'Not waiting on your computer', code: 409 };
   const who = holderEntry(sdk);
   if (who) {
     // The registry's pid, checked to still be a Claude Code (a pid can be reused once its process is gone).

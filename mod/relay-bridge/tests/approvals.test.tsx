@@ -136,5 +136,5 @@ test("desktop app archives: asked by Relay, the app's own list goes to Relay, ar
   for (let i = 0; i < 5 && !bodies['/api/bridge/archives']; i++) await clock.advance(1)
   expect(asked[0]).toMatchObject({ server: 'ccd_session_mgmt', tool: 'list_sessions', args: { include_archived: true } })
   expect(bodies['/api/bridge/archives']?.[0]).toEqual({ archived: ['local_a'], open: ['local_b'] })
-  expect(bodies['/api/bridge/poll']![0].v).toBe(6)
+  expect(bodies['/api/bridge/poll']![0].v).toBe(7)
 })

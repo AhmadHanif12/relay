@@ -34,7 +34,7 @@ type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; 
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 5
+const BUILD = 6
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
@@ -55,9 +55,10 @@ const PERSON = new Set(['AskUserQuestion', 'ExitPlanMode'])
 // (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
 // stops: the phone's Stops so far (a prompt still being retried gives up when it changes). beat: the turn running here, as
 // beat() tells it; beating: its timer is set; ended: the count of the last turn end here (a poll built before it is late).
+// delivering: the phone's prompts (by command id) being put in now; Relay counts the session busy until each is in or refused.
 type Beat = { session: string; inst: string; turns: number }
-const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number; beat?: Beat; beating?: boolean; ended?: number } =
-  { conf: null, fromPhone: false, started: false, asks: new Map(), stops: 0 }
+const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number; beat?: Beat; beating?: boolean; ended?: number; delivering: Set<string> } =
+  { conf: null, fromPhone: false, started: false, asks: new Map(), stops: 0, delivering: new Set() }
 
 
 async function config($: EngineInterface): Promise<Conf | null> {
@@ -142,9 +143,9 @@ async function report($: EngineInterface, where: string, side = false) {
     away: await read($, away),
     ...(tell && { mode }),
     fromPhone: my.fromPhone, // a Relay restarted mid-turn learns who started it from here
-    v: 6, // runs "rename", "rewind", "mode", "reload" and slash commands; sends the desktop app's archive list
+    v: 7, // runs "rename", "rewind", "mode", "reload" and slash commands; sends the desktop app's archive list; says how each prompt went
     build: BUILD,
-    ...(side && { now: true }),
+    ...(side ? { now: true } : { delivering: [...my.delivering] }), // the loop's polls only: one at a time, in order
   })
   if (tell && !r?.relay) my.mode = undefined
   if ((await read($, connected)) !== !!r) await update($, connected, () => !!r)
@@ -261,7 +262,8 @@ async function run($: EngineInterface, cmd: Cmd) {
   }
   my.fromPhone = true
   $.ui.toast('Prompt from your phone')
-  void deliver($, cmd.text)
+  my.delivering.add(cmd.id)
+  void deliver($, cmd.id, cmd.text).finally(() => my.delivering.delete(cmd.id))
 }
 
 /** An organization's settings that turn bypass off here hold for the phone too. */
@@ -309,13 +311,13 @@ async function rewind($: EngineInterface, at: { uuid: string; raw: string; dup: 
  *  prompt typed here mid-turn does). A refusal may pass in a moment: try again; if it won't, Relay hears why. After a
  *  Stop here the session takes no mod's prompt until someone types in it (no time limit): Relay keeps the prompt then. */
 const STOP_HOLD = /stopped and nobody has sent input/
-async function deliver($: EngineInterface, text: string) {
+async function deliver($: EngineInterface, id: string, text: string) {
   let why = ''
   // A slash command: run as if typed here (the engine takes no "/" text as a prompt from a mod). Its refusal won't pass.
   const slash = text.trim().match(/^\/([\w:-]+)(?:\s+([\s\S]*))?$/) // "/tmp/x is broken" is a prompt
   if (slash) {
     try { await $.command.run({ command: slash[1]!, args: (slash[2] ?? '').trim() }); return } catch (e) { why = String((e as Error)?.message ?? e) }
-    await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why })
+    await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why, id })
     return
   }
   const stops = my.stops
@@ -325,11 +327,12 @@ async function deliver($: EngineInterface, text: string) {
     if (my.stops !== stops) return // stopped on the phone before it went in
     const r = await $.prompt.submit({ text, asUser: true, ...(busy && { wait: false }) })
       .catch((e: unknown) => ({ drop: String((e as Error)?.message ?? e) }))
-    if (!r || !('drop' in r)) return
+    // In: its turn started, or it joined the running one. Relay hears so now, not at the next turn's start or end.
+    if (!r || !('drop' in r)) { await call($, '/api/bridge/taken', { session: await $.session.id(), id }); return }
     why = String(r.drop)
     if (STOP_HOLD.test(why)) break // waiting won't lift it
   }
-  await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why })
+  await call($, '/api/bridge/dropped', { session: await $.session.id(), text, why, id })
 }
 
 export const register: Register = on => {

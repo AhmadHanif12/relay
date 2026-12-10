@@ -55,11 +55,17 @@ data class MachineInfo(val name: String, val host: String? = null, val home: Str
 /** A computer session with Relay's mod connected. surface: terminal | desktop | vscode; away: its approvals come to the phone. */
 @Serializable
 /** [offline]: open on the computer, its mod not answering right now; prompts wait and run there.
+ *  [detached]: the desktop app isn't connected (laptop offline, app closed): prompts wait for it, or Take over.
  *  [held]: since when a Stop there holds the phone's prompts (Claude Code takes none until someone types there).
- *  [oldMod]: it runs an older Relay mod than the one installed (restarted or taken over, it gets the new one). */
-data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false, val held: Long? = null, val oldMod: Boolean = false) {
+ *  [oldMod]: it runs an older Relay mod than the one installed (restarted or taken over, it gets the new one).
+ *  [lacks]: what its Claude Code can't take from the phone: "plan", "rewind", "midturn" (a prompt waits for the turn's end).
+ *  [by]: whose prompt the running turn is: "computer" (typed there) or "phone". */
+data class Bridge(val surface: String = "terminal", val running: Boolean = false, val away: Boolean = false, val offline: Boolean = false, val held: Long? = null, val oldMod: Boolean = false, val detached: Boolean = false, val by: String? = null,
+                  val lacks: List<String> = emptyList()) {
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
+/** The permission modes, those the computer's Claude Code can't take from the phone greyed out. */
+fun modesFor(b: Bridge?) = MODES.map { if (b != null && it.key in b.lacks) it.copy(off = "Not from the phone in ${b.where}") else it }
 
 /** Relay's own updates on one machine (GET /api/update). staged = downloaded, switches over once nothing is running;
  *  managed = false for a source checkout (updated with git, not by Relay). */
@@ -122,7 +128,7 @@ data class Table(val title: String, val header: List<String>, val rows: List<Lis
 /** Parsed /context output: the summary plus its detail tables. */
 data class ContextReport(val usage: ContextUsage, val details: List<Table>)
 
-data class Option(val key: String, val label: String, val desc: String)
+data class Option(val key: String, val label: String, val desc: String, val off: String? = null) // off: why it can't be picked
 
 private val ALL_EFFORTS = listOf("low", "medium", "high", "xhigh", "max")
 /** Used until /api/models answers (or if it fails). */

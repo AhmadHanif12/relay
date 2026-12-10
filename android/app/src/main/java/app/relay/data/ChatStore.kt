@@ -422,6 +422,8 @@ private val REPORT_TITLE = Regex("^\\[Sub-session \"(.*)\" \\(")
 // (relay_plan events); it's pinned above the composer, not drawn as tool rows.
 private val PLAN_TOOLS = setOf("mcp__ccd_turn__update_plan", "TodoWrite", "TaskCreate", "TaskUpdate")
 private const val WRAP_UP = "mcp__ccd_turn__wrap_up"
+/** The desktop app isn't connected to this computer: the session can't run there (see bridge.ts sendToBridge). */
+const val DETACHED = "The desktop app isn't connected (your laptop is offline or the app is closed), so this session can't run there. What you send waits for it, or tap Take over to continue it here."
 // wrap_up buttons that are desktop-app actions carry no label; these read as a reply. archive/new_session have no chat meaning.
 private val APP_ACTIONS = mapOf("commit" to "Commit", "create_pr" to "Create a PR", "merge" to "Merge", "fix_ci" to "Fix CI",
     "address_comments" to "Address the comments", "resolve_conflicts" to "Resolve the conflicts", "verify" to "Verify")
@@ -488,7 +490,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
         if (ran != null) items += prompt(ran)
         when (e.type) {
             "relay_prompt" -> items += prompt(e, cancelled = how == "cancelled")
-            "relay_held" -> items += ChatItem.Note("Stopped in the ${if (d.str("surface") == "desktop") "desktop app" else "terminal"} on your computer. " +
+            "relay_held" -> items += if (d.bool("detached") == true) ChatItem.Note(DETACHED) else ChatItem.Note("Stopped in the ${if (d.str("surface") == "desktop") "desktop app" else "terminal"} on your computer. " +
                 "Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.")
             "relay_takeover" -> items += ChatItem.Note("Taken over from your computer: Claude runs it here now")
             "relay_rewind" -> {
