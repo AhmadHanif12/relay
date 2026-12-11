@@ -357,7 +357,7 @@ const readdirSafe = (d: string) => { try { return readdirSync(d); } catch { retu
 export const modInstalled = () => existsSync(join(ROOT, '..', 'plugins', 'cache', 'relay', 'relay-bridge'));
 /** The newest BUILD of the mod's installed copies (0 = none, or older than BUILD): a session running an older load reloads. */
 export function installedModBuild(): number {
-  const dir = join(ROOT, '..', 'plugins', 'cache', 'relay', 'relay-bridge');
+  const dir = process.env.RELAY_MOD_CACHE ?? join(ROOT, '..', 'plugins', 'cache', 'relay', 'relay-bridge'); // env: the e2e's own copy
   let best = 0;
   for (const v of (() => { try { return readdirSync(dir); } catch { return []; } })()) {
     try { best = Math.max(best, Number(readFileSync(join(dir, v, 'hooks', 'register.tsx'), 'utf8').match(/^const BUILD = (\d+)/m)?.[1] ?? 0)); } catch { /* no hooks file */ }
