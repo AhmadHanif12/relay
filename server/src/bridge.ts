@@ -5,6 +5,7 @@ import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
+import { withFiles, type Upload } from './attach.js';
 import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
@@ -254,14 +255,14 @@ export function mirrorArchives(archived: string[], open: string[]) {
 export const askArchivesNow = () => { archivesAsked = 0; };
 
 /** The phone's prompt, for a session a computer holds: queued for its mod. False = no bridge (Relay runs it). */
-export function sendToBridge(sessionId: string, text: string, images: Image[] = [], from: 'user' | 'child' = 'user'): boolean {
+export function sendToBridge(sessionId: string, text: string, images: Image[] = [], from: 'user' | 'child' = 'user', files: Upload[] = []): boolean {
   const s = sessions.get(sessionId);
   const b = holder(s?.sdk_session_id) ?? awaitMod(s?.sdk_session_id);
   // One conversation, one writer: Relay's own idle copy steps aside; only one mid-turn keeps the prompt here.
   if (!s || !b || (isLive(sessionId) && !release(sessionId, b.running))) return false;
   b.relay = sessionId;
-  // Claude Code takes no images in a mod's prompt: name the files instead, Claude reads them.
-  const full = [text, ...images.map((i) => `[Image from my phone: ${uploadPath(i)}]`)].filter(Boolean).join('\n\n');
+  // Claude Code takes no images in a mod's prompt: name the files instead, Claude reads them (attached files too).
+  const full = withFiles([text, ...images.map((i) => `[Image from my phone: ${uploadPath(i)}]`)].filter(Boolean).join('\n\n'), files);
   // Older mods hand "/compact" to the engine as a prompt, which it refuses: say why now rather than after its retries.
   if (b.v < 5 && SLASH.test(text.trim())) {
     emit(sessionId, 'relay_error', { message: `The Relay mod on your computer is too old to run ${text.trim().split(/\s/)[0]} from the phone. Type /reload-plugins in that session on your computer once to update it.` });
@@ -274,7 +275,7 @@ export function sendToBridge(sessionId: string, text: string, images: Image[] = 
   // Mid-turn: it waits for that turn to end (the desktop app's engine), or joins it (newer Claude Code) — the apps say
   // "Queued" until its copy shows up in the transcript.
   const queued = busy(b) || !!b.held || undefined;
-  const e = emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), bridged: b.surface, ...(queued && { queued }) });
+  const e = emit(sessionId, 'relay_prompt', { text, from, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), bridged: b.surface, ...(queued && { queued }) });
   expectEcho(sessionId, full.trim(), e?.seq, queued);
   // Held by a Stop there: the mod would only be turned down. It waits here for the computer, or a Take over.
   if (b.held) { b.held.prompts.push({ text: full, seq: e?.seq }); if (detach) emit(sessionId, 'relay_held', { surface: b.surface, detached: true }); return true; }

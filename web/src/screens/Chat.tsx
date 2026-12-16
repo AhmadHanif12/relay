@@ -27,7 +27,8 @@ type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: 
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
-type Item = { k: 'user'; text: string; images?: string[]; seq?: number; queued?: boolean; cancelled?: boolean; sent?: boolean } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
+type Sent = { path: string; name: string; size: number };
+type Item = { k: 'user'; text: string; images?: string[]; files?: Sent[]; seq?: number; queued?: boolean; cancelled?: boolean; sent?: boolean } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
   | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
 
 // Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
@@ -72,7 +73,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const isQueued = (e: RelayEvent) => e.type === 'relay_prompt' && (!!e.data.queued || requeued.has(e.seq));
   const prompts = new Map(events.filter((e) => e.type === 'relay_prompt').map((e) => [e.seq, e]));
   const waiting: Item[] = [];
-  const user = (e: RelayEvent, mark?: { queued?: boolean; cancelled?: boolean; sent?: boolean }): Item => ({ k: 'user', seq: e.seq, text: e.data.text, images: e.data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)), ...mark });
+  const user = (e: RelayEvent, mark?: { queued?: boolean; cancelled?: boolean; sent?: boolean }): Item => ({ k: 'user', seq: e.seq, text: e.data.text, images: e.data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)), files: e.data.files, ...mark });
   for (const [n, e] of events.entries()) {
     const { type, data, seq } = e;
     const ran = type === 'relay_unqueued' && unqueued.get(data.seq) === 'ran' ? prompts.get(data.seq) : undefined;
@@ -459,8 +460,11 @@ function Streaming({ chunks }: { chunks: string[] }) {
 
 
 const BUBBLE = 'flex max-w-[82%] origin-bottom-right flex-col gap-2 self-end rounded-[18px_18px_4px_18px] bg-bubble px-3.5 py-2.5 text-[14.5px] leading-[1.45] break-words whitespace-pre-wrap';
-const BubbleBody = ({ text, images, mid }: { text: string; images?: string[]; mid: string }) => (
-  <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}{text && <div>{withChips(text, mid)}</div>}</>
+const BubbleBody = ({ text, images, files, base, mid }: { text: string; images?: string[]; files?: Sent[]; base?: string; mid: string }) => (
+  <>{images?.length ? <div className="-mx-1.5 -mt-1"><ImageGrid urls={images} /></div> : null}
+    {files?.map((f) => <div key={f.path} onClick={(e) => e.stopPropagation()}>{/* a tap downloads, not rewind */}
+      <FileRow url={fileUrl(base ?? '', f.path)} name={f.name} size={f.size} className="-mx-1 rounded-xl bg-surface/60 px-2 py-1.5 whitespace-normal" /></div>)}
+    {text && <div>{withChips(text, mid)}</div>}</>
 );
 
 // later: a turn runs on a computer whose Claude Code can't take a prompt mid-turn: what's queued goes when it ends.
@@ -470,7 +474,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
   const enter = fresh && it.k !== 'text' && it.k !== 'user' ? { initial: { opacity: 0, y: 12, scale: 0.98 }, animate: { opacity: 1, y: 0, scale: 1 }, transition: spring } : {};
   if (it.k === 'user')
-    return <motion.div {...enter} className={cn(BUBBLE, ac.rewind && it.seq && !it.queued && !it.cancelled && 'cursor-pointer')} onClick={() => it.seq && !it.queued && !it.cancelled && !window.getSelection()?.toString() && ac.rewind?.(it.seq, it.text)}><BubbleBody text={it.text} images={it.images} mid={mid} />{(it.queued || it.cancelled) && <div className="mt-1 text-right text-[12px] text-muted">
+    return <motion.div {...enter} className={cn(BUBBLE, ac.rewind && it.seq && !it.queued && !it.cancelled && 'cursor-pointer')} onClick={() => it.seq && !it.queued && !it.cancelled && !window.getSelection()?.toString() && ac.rewind?.(it.seq, it.text)}><BubbleBody text={it.text} images={it.images} files={it.files} base={ac.base} mid={mid} />{(it.queued || it.cancelled) && <div className="mt-1 text-right text-[12px] text-muted">
       {it.cancelled ? 'Cancelled' : it.sent ? 'Queued' : <>{ac.later ? 'Will send when this turn ends' : 'Queued'} · <button className="font-medium text-ink" onClick={(e) => { e.stopPropagation(); relay(ac.base).cancelQueued(ac.sid, it.seq!).catch((x) => alert(x.message)); }}>Cancel</button></>}</div>}</motion.div>;
   if (it.k === 'text') return <Markdown text={it.text} />;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
@@ -685,10 +689,11 @@ function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindLis
     setSending(true); setErr('');
     let undo = () => {};
     try {
-      const images = await att.encode(files); // send stays disabled while encoding
+      const images = await att.encode(files); // send stays disabled while encoding and uploading
+      const paths = await att.upload(base, files);
       setText(''); att.clear(false);
-      undo = addPending(wire, files.map((a) => a.url)); // bubble shows instantly; the server echo replaces it
-      await api.prompt(id, wire, images); at.clear();
+      undo = addPending(wire, files.filter((a) => a.url).map((a) => a.url)); // bubble shows instantly; the server echo replaces it
+      await api.prompt(id, wire, images, paths); at.clear();
     } catch (e) {
       undo(); setText(t); att.restore(files); setErr((e as Error).message);
       if (files.length) toast.error(`Couldn't send: ${(e as Error).message}`);

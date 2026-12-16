@@ -38,6 +38,19 @@ test('the phone prompt goes to the connected computer, shown at once', async () 
   await bridge.turn({ session: SDK, phase: 'end' });
 });
 
+test('files attached on the phone reach the computer by path; the bubble lists them', async () => {
+  const held = bridge.poll({ session: SDK, surface: 'terminal' }, never);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bridge.sendToBridge('r1', 'read this', [], 'user', [{ path: '/data/uploads/files/x/notes.txt', name: 'notes.txt', size: 3 }]), true);
+  const { cmds } = await held;
+  assert.deepEqual(cmds.map((c) => c.kind === 'prompt' && c.text), ['read this\n\n[Files from my phone, saved on this computer; open them with your tools:\n/data/uploads/files/x/notes.txt]']);
+  const shown = events.page('r1', Number.MAX_SAFE_INTEGER, 50).events.filter((e: any) => e.type === 'relay_prompt').at(-1) as any;
+  assert.equal(shown.data.text, 'read this');
+  assert.deepEqual(shown.data.files, [{ path: '/data/uploads/files/x/notes.txt', name: 'notes.txt', size: 3 }]);
+  await bridge.turn({ session: SDK, phase: 'start' });
+  await bridge.turn({ session: SDK, phase: 'end' });
+});
+
 test('interrupt is queued for the computer and drops waiting prompts', async () => {
   bridge.sendToBridge('r1', 'later');
   assert.equal(bridge.interruptBridge('r1'), true);

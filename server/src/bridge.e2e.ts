@@ -129,6 +129,18 @@ test('a real terminal session, driven from the phone', { skip: !ON && 'set RELAY
   ws.close();
   assert.deepEqual(notices.slice(heard), [], 'nothing on the phone for it');
 
+  // A file attached on the phone: uploaded, named by path in the prompt, and read by Claude there (Read asks: outside
+  // the folder, so the phone approves it).
+  const up = await fetch(`http://127.0.0.1:${port}/api/uploads?name=note.txt`, { method: 'POST', headers: { 'tailscale-user-login': OWNER, 'content-type': 'application/octet-stream' }, body: 'The secret word is: quokka\n' });
+  assert.equal(up.status, 200);
+  const { path: notePath } = await up.json() as { path: string };
+  assert.equal((await api('POST', `/api/sessions/${id}/prompt`, { text: 'Read the attached file and reply with only its secret word.', files: [notePath] })).json.bridged, true);
+  await until('quokka', async () => {
+    const s = await session(id);
+    if (s.waiting?.[0]) await api('POST', `/api/sessions/${id}/approvals/${s.waiting[0]}`, { decision: 'allow' });
+    return (await said(id)).includes('quokka') && s.status === 'idle' && !s.bridge?.running;
+  }, 120_000);
+
   // Approval on the phone, then a prompt sent mid-turn joins it.
   await api('POST', `/api/sessions/${id}/prompt`, { text: 'Use the Bash tool to run exactly `sleep 6 && touch done.txt`, then reply with only the word: cherry' });
   await approve(id);

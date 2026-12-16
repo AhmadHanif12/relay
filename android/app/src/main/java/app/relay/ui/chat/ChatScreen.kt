@@ -526,11 +526,11 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             onModes = { modesOpen = true },
             model = session?.let { s -> models.find { it.value == s.model }?.displayName ?: modelLabel(s.model) },
             onModels = { modelsOpen = true },
-            onSend = { t, imgs ->
+            onSend = { t, imgs, files ->
                 // `/btw question` goes to the side chat, not the session.
-                val q = t.trim().takeIf { imgs.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
-                if (imgs.isEmpty() && t.trim() == "/rewind") rewindList = true
-                else if (q.isNullOrEmpty()) store.send(t, imgs) else { btw(q); btwOpen = true }
+                val q = t.trim().takeIf { imgs.isEmpty() && files.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
+                if (imgs.isEmpty() && files.isEmpty() && t.trim() == "/rewind") rewindList = true
+                else if (q.isNullOrEmpty()) store.send(t, imgs, files) else { btw(q); btwOpen = true }
             },
             onStop = { store.interrupt() },
             prefill = prefill,
@@ -791,7 +791,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
                      session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onCancel: (Long) -> Unit = {}) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
-        is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
+        is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, files = it.files, onRewind = onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
             it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } },
             later = it.queued && !it.sent && session?.bridge?.let { b -> b.running && "midturn" in b.lacks } == true)
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
@@ -932,7 +932,7 @@ private fun Thinking(text: String, modifier: Modifier) {
 private val BubbleShape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)
 
 @Composable
-private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier, onRewind: (() -> Unit)? = null,
+private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier = Modifier, files: List<ChatItem.File> = emptyList(), onRewind: (() -> Unit)? = null,
                        queued: Boolean = false, cancelled: Boolean = false, onCancel: (() -> Unit)? = null, later: Boolean = false) { // later: goes when the computer's turn ends
     val open by rememberUpdatedState(onOpen)
     val mark = app.relay.ui.chat.LocalFindMark.current
@@ -940,6 +940,7 @@ private fun UserBubble(api: RelayApi, text: String, images: List<String>, onOpen
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Column(Modifier.fillMaxWidth(0.82f), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (images.isNotEmpty()) BubbleImages(api, images, onImage)
+            files.forEach { f -> app.relay.ui.FileRow(api, f.path, f.name, f.size, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 12.dp, vertical = 10.dp)) }
             if (text.isNotEmpty()) {
                 SelectionContainer { Text(shown, Modifier.clip(BubbleShape).background(Relay.Bubble).padding(horizontal = 14.dp, vertical = 10.dp), style = Type.bubble) }
                 Row(Modifier.offset(x = 8.dp, y = (-4).dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1120,7 +1121,7 @@ private fun Composer(
     api: RelayApi, sessionId: String,
     running: Boolean, suggestion: String?, commands: List<Command>?, onRewindList: (() -> Unit)? = null, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     model: String?, onModels: () -> Unit,
-    onSend: suspend (String, List<OutImage>) -> Unit, onStop: suspend () -> Unit,
+    onSend: suspend (String, List<OutImage>, List<String>) -> Unit, onStop: suspend () -> Unit,
     prefill: MutableState<String?> = mutableStateOf(null),
 ) {
     val att = rememberAttachments()
@@ -1152,7 +1153,7 @@ private fun Composer(
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
-    val empty = text.isBlank() && att.items.isEmpty()
+    val empty = text.isBlank() && att.items.isEmpty() && att.files.isEmpty()
     var sending by remember { mutableStateOf(false) } // posting images (text-only sends stay instant)
     val blocked = empty || att.busy || sending
     // Voice input, in-app: words stream into the box; the mic sits in the send slot while the box is empty.
@@ -1183,13 +1184,14 @@ private fun Composer(
         if (blocked) return
         val m = mentions.toMap()
         val imgs = att.take()
+        val fs = att.files.toList().also { att.files.clear() }
         setText(""); err = null; mentions.clear()
         haptic(HapticFeedbackType.TextHandleMove)
-        sending = imgs.isNotEmpty()
+        sending = imgs.isNotEmpty() || fs.isNotEmpty()
         scope.launch {
-            try { onSend(encodeMentions(t, m), imgs.map { it.out }) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            try { onSend(encodeMentions(t, m), imgs.map { it.out }, att.upload(api, fs)) } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 if (tf.text.isEmpty()) { setText(t); mentions.putAll(m) }
-                att.restore(imgs)
+                att.restore(imgs); att.files.addAll(0, fs)
                 err = e.message ?: "Couldn't send"
             } finally { sending = false }
         }
@@ -1273,9 +1275,9 @@ private fun Composer(
                 ) { Text("/", style = Type.code.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium, color = if (picking) Relay.Rust else Relay.Muted)) }
                 Box(
                     Modifier.pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
-                        .size(40.dp).clip(CircleShape).background(Relay.Paper).semantics { contentDescription = "Attach images" },
+                        .size(40.dp).clip(CircleShape).background(Relay.Paper).semantics { contentDescription = "Attach files" },
                     contentAlignment = Alignment.Center,
-                ) { app.relay.ui.Glyph(app.relay.ui.G.IMAGE, Relay.Muted, 19.dp) }
+                ) { app.relay.ui.Glyph(app.relay.ui.G.CLIP, Relay.Muted, 19.dp) }
             }
             BasicTextField(
                 state = tf,

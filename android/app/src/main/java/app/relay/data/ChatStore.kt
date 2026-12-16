@@ -83,11 +83,11 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     }
 
     /** Optimistic: adds a Pending bubble immediately, POSTs the prompt, removes the bubble on failure and rethrows. */
-    suspend fun send(text: String, images: List<OutImage> = emptyList()) {
+    suspend fun send(text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList()) {
         val p = Pending(nextPending.getAndIncrement(), text, images)
         _state.update { it.copy(pending = it.pending + p) }
         try {
-            api.prompt(sessionId, text, images)
+            api.prompt(sessionId, text, images, files)
         } catch (e: Throwable) {
             _state.update { s -> s.copy(pending = s.pending.filter { it.id != p.id }) }
             throw e
@@ -473,7 +473,9 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
         return if (d.str("from") == "child") ChatItem.Report(REPORT_TITLE.find(t)?.groupValues?.get(1) ?: "sub-session", t)
         else ChatItem.User(t, (d?.get("images") as? JsonArray).orEmpty().mapNotNull { i ->
             i.obj.str("id")?.let { uploadPath(it, i.obj.str("media_type")) }
-        }, e.seq, queued, cancelled, queued && e.seq in delivered)
+        }, e.seq, queued, cancelled, queued && e.seq in delivered, (d?.get("files") as? JsonArray).orEmpty().mapNotNull { f ->
+            f.obj.str("path")?.let { ChatItem.File(it, f.obj.str("name").orEmpty(), f.obj?.get("size")?.jsonPrimitive?.longOrNull ?: 0) }
+        })
     }
     for ((n, e) in events.withIndex()) {
         val d = e.data.obj

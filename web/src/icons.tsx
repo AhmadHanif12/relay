@@ -21,6 +21,7 @@ export const Check = () => <I d="M5 12.5l4.5 4.5L19 7.5" size={18} w={2.25} />;
 export const Server = () => <I d="M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01" size={21} />;
 export const Copy = () => <I d="M9 9h10v10H9zM5 15V5h10" size={17} />;
 export const Image = () => <I d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 18M15.5 9.5h.01" size={20} />;
+export const Clip = () => <I d="M20 11.5l-8.1 8.1a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4L15 7" size={20} />;
 export const Pencil = () => <I d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4" size={18} />;
 export const Mic = () => <I d="M9 6a3 3 0 016 0v5a3 3 0 01-6 0zM5 11a7 7 0 0014 0M12 18v3" size={20} w={2} />;
 export const Download = () => <I d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14" size={18} w={2} />;

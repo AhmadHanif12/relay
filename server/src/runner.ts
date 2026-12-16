@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { insideRoot, fileAt } from './fsguard.js';
 import { modelList, knownSkills } from './commands.js';
+import { withFiles, type Upload } from './attach.js';
 import { sessions, events, unsettledQueued, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
@@ -398,25 +399,26 @@ function takeNotes(sessionId: string) {
   return n ? `[Relay: ${n.join(' ')}]\n\n` : '';
 }
 
-// shown: the chat already has this prompt (it waited for a computer that went away).
-export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = [], shown = false) {
+// shown: the chat already has this prompt (it waited for a computer that went away). files: attached on the phone (attach.ts).
+export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = [], shown = false, files: Upload[] = []) {
   // Open in a terminal or the desktop app with the Relay mod: it runs there. Starting our own CLI on it would make a
   // second copy of the session that drifts from the one on the computer.
-  if (!shown && bridge.sendToBridge(sessionId, text, images, from)) return;
+  if (!shown && bridge.sendToBridge(sessionId, text, images, from, files)) return;
   turnStarting(sessionId);
   const note = takeNotes(sessionId);
+  const shownAs = { text, from, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) };
   if (sessions.get(sessionId)?.agent === 'codex') {
-    if (!shown) emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+    if (!shown) emit(sessionId, 'relay_prompt', shownAs);
     setStatus(sessionId, 'running');
-    void codex.send(sessionId, note + (from === 'user' ? withMentions(text, sessionId) : text), images);
+    void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images);
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
   clearTimeout(r.idleTimer);
-  if (!shown) emit(sessionId, 'relay_prompt', images.length ? { text, from, images } : { text, from });
+  if (!shown) emit(sessionId, 'relay_prompt', shownAs);
   setStatus(sessionId, 'running');
   // Only text the user typed may pull other sessions' transcripts in; reports from sub-sessions stay as written.
-  const body = note + (from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text);
+  const body = note + withFiles(from === 'user' ? withSkills(withMentions(text, sessionId), text, sessions.get(sessionId)?.cwd ?? '') : text, files);
   const content = images.length
     ? [...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type as 'image/png', data: readFileSync(uploadPath(i)).toString('base64') } })),
        ...(body ? [{ type: 'text' as const, text: body }] : [])]

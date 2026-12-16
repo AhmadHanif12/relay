@@ -191,7 +191,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     val folders = (listOfNotNull(browsed) + recent + listOfNotNull(home)).distinct()
     val att = app.relay.ui.chat.rememberAttachments()
     LaunchedEffect(att.error) { att.error?.let { error = it; att.error = null } }
-    val canStart = folder != null && models.any { it.value == model } && (prompt.isNotBlank() || att.items.isNotEmpty()) && !att.busy && !busy
+    val canStart = folder != null && models.any { it.value == model } && (prompt.isNotBlank() || att.items.isNotEmpty() || att.files.isNotEmpty()) && !att.busy && !busy
     val modelInfo = models.find { it.value == model }
     // Drop an effort the newly picked model doesn't support.
     LaunchedEffect(modelInfo) { if (effort != null && modelInfo != null && effort !in modelInfo.efforts) effort = null }
@@ -295,9 +295,9 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 )
                 Row(Modifier.padding(top = 8.dp).clip(CircleShape).pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
                     .padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Glyph(G.IMAGE, Relay.Rust, 18.dp)
+                    Glyph(G.CLIP, Relay.Rust, 18.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("Add images", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
+                    Text("Add files", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
                 }
                 }
             }
@@ -333,7 +333,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent).id)
+                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList())).id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false

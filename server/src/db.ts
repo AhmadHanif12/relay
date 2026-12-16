@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
-import { mkdirSync, existsSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, rmSync, statSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
 mkdirSync(dir, { recursive: true });
@@ -10,6 +10,7 @@ mkdirSync(dir, { recursive: true });
 export const db = new DatabaseSync(join(dir, 'relay.db'), { timeout: 5000 });
 export const UPLOADS = join(dir, 'uploads');
 export const IMAGE_TYPES: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+const realFiles = () => { try { return realpathSync(join(UPLOADS, 'files')); } catch { return null; } };
 export const uploadPath = (img: { id: string; media_type: string }) => join(UPLOADS, `${img.id}.${IMAGE_TYPES[img.media_type]}`);
 db.exec('PRAGMA journal_mode = WAL');
 // The WAL file keeps its biggest size otherwise (a VACUUM writes the whole database through it).
@@ -92,7 +93,7 @@ const q = {
   tasks: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type = 'system' AND (json_extract(json, '$.subtype') GLOB 'task_*' OR json_extract(json, '$.subtype') = 'background_tasks_changed') ORDER BY seq`),
   removeEvents: db.prepare(`DELETE FROM events WHERE session_id = ?`),
   remove: db.prepare(`DELETE FROM sessions WHERE id = ?`),
-  imageEvents: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type IN ('relay_prompt', 'user') AND (json LIKE '%"images"%' OR json LIKE '%"image"%')`),
+  imageEvents: db.prepare(`SELECT seq, type, json FROM events WHERE session_id = ? AND type IN ('relay_prompt', 'user') AND (json LIKE '%"images"%' OR json LIKE '%"image"%' OR json LIKE '%"files"%')`),
   usedElsewhere: db.prepare(`SELECT 1 FROM events WHERE session_id <> ? AND instr(json, ?) > 0 LIMIT 1`),
   // Candidate rows only: instr on raw JSON also hits tool inputs and keys, so search() re-checks the extracted text.
   searchHits: db.prepare(`SELECT e.session_id AS id, e.type, e.json FROM events e WHERE e.type IN ('relay_prompt', 'assistant')
@@ -197,6 +198,8 @@ export function removeSession(id: string, keepRow = false): number {
   for (const e of (q.imageEvents.all(id) as Row[]).map(row)) {
     const d = e.data as any;
     if (e.type === 'relay_prompt') for (const i of d.images ?? []) if (IMAGE_TYPES[i?.media_type]) files.add(uploadPath(i)); // pasted: unique per prompt
+    // Attached files: each in its own folder under uploads/files (attach.ts); the folder goes with it.
+    if (e.type === 'relay_prompt') for (const f of d.files ?? []) if (typeof f?.path === 'string' && dirname(dirname(f.path)) === realFiles()) files.add(dirname(f.path));
     for (const b of Array.isArray(d.message?.content) ? d.message.content : []) for (const c of b?.type === 'tool_result' && Array.isArray(b.content) ? b.content : []) {
       const src = c?.type === 'image' && c.source;
       // Tool-result files are named by content hash, so another chat may show the same file: keep it if so.
@@ -208,7 +211,7 @@ export function removeSession(id: string, keepRow = false): number {
   db.exec('BEGIN');
   try { q.removeEvents.run(id); if (!keepRow) q.remove.run(id); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
   let n = 0;
-  for (const f of files) if (existsSync(f)) { rmSync(f, { force: true }); n++; }
+  for (const f of files) if (existsSync(f)) { rmSync(f, { force: true, recursive: true }); n++; }
   return n;
 }
 

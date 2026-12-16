@@ -65,6 +65,10 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import android.provider.OpenableColumns
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.widthIn
 import java.io.InputStream
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.content.MediaType
@@ -184,6 +188,10 @@ fun ImageViewer(api: RelayApi, src: String, onDismiss: () -> Unit) {
 // ---------------------------------------------------------------- composer attachments
 
 class Attached(val out: OutImage, val thumb: ImageBitmap)
+/** Any other picked file: uploaded on send, then named to the agent by its path on the computer. [size] -1 = unknown. */
+class PickedFile(val uri: Uri, val name: String, val size: Long)
+private const val MAX_FILES = 20 // server attach.ts has the same caps
+private const val MAX_FILE = 50L * 1024 * 1024
 
 /** Images queued in a composer, encoded as they're added. */
 class Attachments(private val ctx: Context, private val scope: CoroutineScope) {
@@ -211,6 +219,24 @@ class Attachments(private val ctx: Context, private val scope: CoroutineScope) {
             }
         }
     }
+    val files = mutableStateListOf<PickedFile>()
+    /** Picker result: images go as images (encoded, shown), anything else as a file. */
+    fun addAny(uris: List<Uri>) {
+        val (imgs, rest) = uris.partition { u -> ctx.contentResolver.getType(u)?.let { it.startsWith("image/") && it != "image/svg+xml" } == true }
+        if (imgs.isNotEmpty()) add(imgs)
+        rest.forEach { u ->
+            if (files.size >= MAX_FILES) { error = "Up to $MAX_FILES files"; return@forEach }
+            val (name, size) = runCatching {
+                ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) (c.getString(0) ?: "file") to (if (c.isNull(1)) -1L else c.getLong(1)) else null
+                }
+            }.getOrNull() ?: ("file" to -1L)
+            if (size > MAX_FILE) error = "$name is over 50 MB" else files += PickedFile(u, name, size)
+        }
+    }
+    /** Stores [list] on the computer; their paths there. */
+    suspend fun upload(api: RelayApi, list: List<PickedFile>): List<String> =
+        list.map { f -> api.upload(f.name) { ctx.contentResolver.openInputStream(f.uri) ?: throw IOException("Couldn't read ${f.name}") } }
     /** Clear and return what was queued (put it back with [restore] if the send fails). */
     fun take(): List<Attached> = items.toList().also { items.clear() }
     fun restore(a: List<Attached>) { items.addAll(0, a) }
@@ -221,15 +247,16 @@ fun rememberAttachments(): Attachments {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val a = remember { Attachments(ctx.applicationContext, scope) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { a.add(it) }
-    a.pick = { launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+    // Any file (the picker's drawer reaches Photos too): images keep going as images, the rest as files.
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { a.addAny(it) }
+    a.pick = { launcher.launch(arrayOf("*/*")) }
     return a
 }
 
 /** 56dp thumbnails with an x, plus shimmer slots for images still encoding. */
 @Composable
 fun AttachmentStrip(a: Attachments, modifier: Modifier = Modifier) {
-    AnimatedVisibility(a.items.isNotEmpty() || a.busy, modifier,
+    AnimatedVisibility(a.items.isNotEmpty() || a.files.isNotEmpty() || a.busy, modifier,
         enter = expandVertically(Motion.snappy(), expandFrom = Alignment.Bottom) + fadeIn(Motion.snappy()),
         exit = shrinkVertically(Motion.snappy(), shrinkTowards = Alignment.Bottom) + fadeOut(Motion.snappy())) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -240,6 +267,25 @@ fun AttachmentStrip(a: Attachments, modifier: Modifier = Modifier) {
                             .border(1.dp, Relay.Line, RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
                         Box(Modifier.align(Alignment.TopEnd).pressable { a.items.remove(at) }.size(22.dp).clip(CircleShape).background(Relay.Ink)
                             .border(1.5.dp, Relay.Ivory, CircleShape).semantics { contentDescription = "Remove image" }, contentAlignment = Alignment.Center) {
+                            Glyph(G.X, Relay.Ivory, 12.dp, 2.4f)
+                        }
+                    }
+                }
+            }
+            a.files.forEach { f ->
+                key(f.uri) {
+                    Box(Modifier.height(62.dp)) {
+                        Row(Modifier.align(Alignment.BottomStart).padding(end = 6.dp).height(56.dp).widthIn(max = 200.dp).clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, Relay.Line, RoundedCornerShape(12.dp)).background(Relay.Paper).padding(start = 10.dp, end = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Glyph(G.DOC, Relay.RustText, 18.dp)
+                            Column {
+                                Text(f.name, style = Type.small.copy(color = Relay.Ink, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (f.size >= 0) Text(app.relay.ui.sizeLabel(f.size), style = Type.small.copy(fontSize = 11.sp))
+                            }
+                        }
+                        Box(Modifier.align(Alignment.TopEnd).pressable { a.files.remove(f) }.size(22.dp).clip(CircleShape).background(Relay.Ink)
+                            .border(1.5.dp, Relay.Ivory, CircleShape).semantics { contentDescription = "Remove ${f.name}" }, contentAlignment = Alignment.Center) {
                             Glyph(G.X, Relay.Ivory, 12.dp, 2.4f)
                         }
                     }

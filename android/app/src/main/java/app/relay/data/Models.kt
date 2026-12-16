@@ -184,7 +184,8 @@ fun tilde(path: String, home: String?) = if (home != null && path.startsWith(hom
 sealed interface ChatItem {
     /** [images] = upload paths ("/api/uploads/<id>.<ext>"). */
     /** [queued]: sent mid-turn, waiting on the computer until that turn ends (or it joins it). */
-    data class User(val text: String, val images: List<String> = emptyList(), val seq: Long? = null, val queued: Boolean = false, val cancelled: Boolean = false, val sent: Boolean = false) : ChatItem
+    /** [files]: attached on the phone, stored on the computer (path there, name, size). */
+    data class User(val text: String, val images: List<String> = emptyList(), val seq: Long? = null, val queued: Boolean = false, val cancelled: Boolean = false, val sent: Boolean = false, val files: List<File> = emptyList()) : ChatItem
     data class Text(val text: String) : ChatItem
     /** Claude's thinking (signature stripped by the server); drawn collapsed. */
     data class Thinking(val text: String) : ChatItem

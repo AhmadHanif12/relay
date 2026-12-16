@@ -60,7 +60,7 @@ export default function NewSession() {
   };
 
   const start = useMutation({
-    mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), effort, compact_window: claude ? win : null }),
+    mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), files: await att.upload(base, att.items), effort, compact_window: claude ? win : null }),
     onSuccess: (s) => { att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
   });
 

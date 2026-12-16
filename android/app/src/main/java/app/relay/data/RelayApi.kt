@@ -20,6 +20,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.source
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -28,7 +29,7 @@ import java.util.concurrent.TimeUnit
  * [RelayException] with the server's `error` message on non-2xx.
  *
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
- * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text, images?}, GET /api/uploads/<id>.<ext>,
+ * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text, images?, files?}, POST /api/uploads?name= (raw bytes) -> {path}, GET /api/uploads/<id>.<ext>,
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=&agent=, GET /api/models,
  * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
@@ -78,10 +79,10 @@ class RelayApi private constructor(val base: String) {
     /** URL to download one file from this machine. */
     fun fileUrl(path: String) = "$base/api/file?path=" + URLEncoder.encode(path, "UTF-8").replace("+", "%20")
     suspend fun recentFolders(): List<String> = get("/api/recent-folders")
-    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList(), agent: String = "claude"): Session =
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList(), agent: String = "claude", files: List<String> = emptyList()): Session =
         json.decodeFromString(call("/api/sessions", buildJsonObject {
             put("cwd", cwd); put("agent", agent); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
-            put("effort", effort); put("compact_window", compactWindow); images(images)
+            put("effort", effort); put("compact_window", compactWindow); images(images); files(files)
         }))
     /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
     suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
@@ -94,8 +95,24 @@ class RelayApi private constructor(val base: String) {
     suspend fun usage(agent: String = "claude"): PlanUsage = get("/api/usage?agent=$agent")
     suspend fun models(agent: String = "claude"): List<ModelInfo> = modelCache[agent]
         ?: get<List<ModelInfo>>("/api/models?agent=$agent").also { modelCache[agent] = it; if (agent == "claude") lastModels = it }
-    suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList()) {
-        call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images) })
+    suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList()) {
+        call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images); files(files) })
+    }
+    private fun JsonObjectBuilder.files(files: List<String>) {
+        if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+    }
+    /** Stores a file on the computer (any type, <= 50 MB), streamed from [open]; its path there, for a prompt's files. */
+    suspend fun upload(name: String, open: () -> java.io.InputStream): String = withContext(Dispatchers.IO) {
+        val body = object : okhttp3.RequestBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun writeTo(sink: okio.BufferedSink) { open().use { sink.writeAll(it.source()) } }
+        }
+        val req = Request.Builder().url("$base/api/uploads?name=" + URLEncoder.encode(name, "UTF-8").replace("+", "%20")).post(body).build()
+        slowHttp.newCall(req).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            if (!r.isSuccessful) throw RelayException(if (r.code == 413) "$name is over 50 MB" else runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull() ?: "HTTP ${r.code}", r.code)
+            json.parseToJsonElement(text).jsonObject["path"]!!.jsonPrimitive.content
+        }
     }
     private fun JsonObjectBuilder.images(images: List<OutImage>) {
         if (images.isNotEmpty()) put("images", buildJsonArray {

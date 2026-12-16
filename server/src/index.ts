@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, prune, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { goodSignature, signedFileUrl } from './signed.js';
+import { saveUpload, attached, MAX_FILE, MAX_FILES, MAX_TOTAL } from './attach.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
@@ -49,6 +50,7 @@ const MAGIC: Record<string, (b: Buffer) => boolean> = {
 const validImages = (l: unknown): l is InImage[] | undefined => l === undefined || (Array.isArray(l) && l.length <= MAX_IMAGES &&
   l.every((i) => i && typeof i.data === 'string' && i.data.length < 14_000_000 && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES &&
     !!MAGIC[i.media_type]?.(Buffer.from(i.data.slice(0, 16), 'base64'))));
+const FILES_ERR = `up to ${MAX_FILES} uploaded files, ${MAX_TOTAL / 1048576} MB in all`;
 const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 'string' && /^\d+$/.test(w) && Number(w) >= 100_000);
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
@@ -393,6 +395,14 @@ app.post('/api/sessions/:id/tasks/:tid/stop', async (req, reply) => {
   return (await stopTask(id, tid)) ? { ok: true } : reply.code(409).send({ error: 'session not running' });
 });
 
+// A file attached on the phone, raw bytes (any type: it's the owner's own computer). Stored under uploads/files; the
+// prompt then carries its path (attach.ts). ?name= is only a suggestion, cleaned.
+app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: MAX_FILE }, (_req, body, done) => done(null, body));
+app.post('/api/uploads', { bodyLimit: MAX_FILE }, async (req, reply) => {
+  if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: 'send the file as application/octet-stream' });
+  return saveUpload(String((req.query as { name?: unknown }).name ?? ''), req.body);
+});
+
 app.get('/api/uploads/:file', async (req, reply) => {
   const m = /^([0-9a-f-]{36})\.(png|jpg|gif|webp)$/.exec((req.params as { file: string }).file);
   const type = m && Object.keys(IMAGE_TYPES).find((t) => IMAGE_TYPES[t] === m[2]);
@@ -458,7 +468,7 @@ app.post('/api/sessions/:id/copy-resume', async (req, reply) => {
 });
 
 app.post('/api/sessions', async (req, reply) => {
-  const b = req.body as { cwd?: string; agent?: Agent; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[] };
+  const b = req.body as { cwd?: string; agent?: Agent; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[]; files?: string[] };
   const agent = b.agent ?? 'claude';
   if (!AGENTS.has(agent)) return reply.code(400).send({ error: 'unknown agent' });
   const effort = b.effort ?? null, compact_window = agent === 'codex' ? null : b.compact_window ?? null;
@@ -470,25 +480,29 @@ app.post('/api/sessions', async (req, reply) => {
   model ??= 'opus';
   const permission_mode = b.permission_mode ?? 'acceptEdits';
   const prompt = b.prompt?.trim() ?? '';
-  if (!cwd || !(await validModel(model, agent)) || !MODES.has(permission_mode) || !(await validEffort(effort, agent, model)) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length))
+  const files = attached(b.files);
+  if (!files) return reply.code(400).send({ error: FILES_ERR });
+  if (!cwd || !(await validModel(model, agent)) || !MODES.has(permission_mode) || !(await validEffort(effort, agent, model)) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length || files.length))
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, agent, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || 'Image' });
-  sendPrompt(id, prompt, 'user', saveImages(b.images ?? []));
+  sessions.create({ id, cwd, agent, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || files[0]?.name || 'Image' });
+  sendPrompt(id, prompt, 'user', saveImages(b.images ?? []), false, files);
   return sessions.get(id);
 });
 
 app.post('/api/sessions/:id/prompt', async (req, reply) => {
   const { id } = req.params as { id: string };
-  const b = (req.body ?? {}) as { text?: string; images?: InImage[] };
+  const b = (req.body ?? {}) as { text?: string; images?: InImage[]; files?: string[] };
   const text = b.text?.trim() ?? '';
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
   if (!validImages(b.images)) return reply.code(400).send({ error: `up to ${MAX_IMAGES} png/jpeg/gif/webp images` });
-  if (!text && !b.images?.length) return reply.code(400).send({ error: 'empty prompt' });
+  const files = attached(b.files);
+  if (!files) return reply.code(400).send({ error: FILES_ERR });
+  if (!text && !b.images?.length && !files.length) return reply.code(400).send({ error: 'empty prompt' });
   await syncOutside(id); // so Claude continues from what was said on the computer too
   const images = saveImages(b.images ?? []);
-  if (bridge.sendToBridge(id, text, images)) return { ok: true, bridged: true }; // open on the computer: runs there
-  sendPrompt(id, text, 'user', images);
+  if (bridge.sendToBridge(id, text, images, 'user', files)) return { ok: true, bridged: true }; // open on the computer: runs there
+  sendPrompt(id, text, 'user', images, false, files);
   return { ok: true };
 });
 

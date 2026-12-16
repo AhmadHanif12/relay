@@ -81,14 +81,21 @@ export const relay = (base: string) => {
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string, files = false) => r<Dir>(`/api/fs?${[path && `path=${encodeURIComponent(path)}`, files && 'files=1'].filter(Boolean).join('&')}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),
-    create: (b: { cwd: string; agent: Agent; model: string; permission_mode: string; prompt: string; images?: InImage[] } & Settings) => r<Session>('/api/sessions', b),
+    create: (b: { cwd: string; agent: Agent; model: string; permission_mode: string; prompt: string; images?: InImage[]; files?: string[] } & Settings) => r<Session>('/api/sessions', b),
     patch: (id: string, b: Settings & { title?: string }) => r<Session>(`/api/sessions/${id}`, b, 'PATCH'),
     context: (id: string) => r<Context>(`/api/sessions/${id}/context`),
     commands: (cwd: string, agent: Agent = 'claude') => r<Command[]>(`/api/commands?cwd=${encodeURIComponent(cwd)}&agent=${agent}`),
     models: (agent: Agent = 'claude') => r<Model[]>(`/api/models?agent=${agent}`),
     /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
     usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
-    prompt: (id: string, text: string, images?: InImage[]) => r(`/api/sessions/${id}/prompt`, images?.length ? { text, images } : { text }),
+    prompt: (id: string, text: string, images?: InImage[], files?: string[]) => r(`/api/sessions/${id}/prompt`, { text, ...(images?.length && { images }), ...(files?.length && { files }) }),
+    /** Stores a file on the machine (any type, <= 50 MB); its path there goes in a prompt's files. */
+    upload: async (f: File) => {
+      const res = await fetch(`${base}/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(res.status === 413 ? `${f.name} is over 50 MB` : j.error ?? res.statusText);
+      return j as { path: string; name: string; size: number };
+    },
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),
     /** Held by a Stop on the computer: close Claude Code there and run the waiting prompts here. */
     takeOver: (id: string) => r(`/api/sessions/${id}/takeover`, {}),

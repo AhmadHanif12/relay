@@ -2,12 +2,17 @@ import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
-import type { InImage } from '@/api';
+import { relay, type InImage } from '@/api';
+import { sizeLabel } from '@/components/files';
 import { press, spring } from '@/motion';
 import { cn } from '@/lib/utils';
 import * as Icon from '@/icons';
 
 export const MAX_IMAGES = 8;
+// Other files are uploaded as they are and named to the agent by path (server attach.ts has the same caps).
+const MAX_FILES = 20, MAX_FILE = 50 * 1024 * 1024;
+// Images go as images (thumbnail, re-encoded); anything else, SVG included, is a file.
+const isImage = (f: File) => f.type.startsWith('image/') && f.type !== 'image/svg+xml';
 const TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 export const uploadUrl = (base: string, i: { id: string; media_type: string }) => `${base}/api/uploads/${i.id}.${EXT[i.media_type]}`;
@@ -40,21 +45,29 @@ export const freeWhenLoaded = (blobs: string[], urls: string[]) =>
 
 const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files');
 
+/** url: object URL of an image; '' for any other file. */
 export type Attachment = { id: number; file: File; url: string };
 let nextId = 1;
 
-/** Picked/pasted images for a composer: thumbnails via object URLs, encoded only on send. */
+/** Picked/pasted files for a composer: images as thumbnails (object URLs, encoded only on send), others as chips
+ *  (uploaded only on send). */
 export function useAttachments() {
   const [items, setItems] = useState<Attachment[]>([]);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const add = (files: Iterable<File>) => {
-    const imgs = [...files].filter((f) => f.type.startsWith('image/'));
-    if (!imgs.length) return false;
+    const all = [...files];
+    if (!all.length) return false;
+    const big = all.filter((f) => !isImage(f) && f.size > MAX_FILE);
+    if (big.length) toast(`Over 50 MB: ${big.map((f) => f.name).join(', ')}`);
     setItems((cur) => {
-      const room = MAX_IMAGES - cur.length;
-      if (imgs.length > room) toast(`Up to ${MAX_IMAGES} images per message`);
-      return [...cur, ...imgs.slice(0, Math.max(0, room)).map((file) => ({ id: nextId++, file, url: URL.createObjectURL(file) }))];
+      const imgs = all.filter(isImage), rest = all.filter((f) => !isImage(f) && f.size <= MAX_FILE);
+      const imgRoom = MAX_IMAGES - cur.filter((a) => a.url).length, fileRoom = MAX_FILES - cur.filter((a) => !a.url).length;
+      if (imgs.length > imgRoom) toast(`Up to ${MAX_IMAGES} images per message`);
+      if (rest.length > fileRoom) toast(`Up to ${MAX_FILES} files per message`);
+      return [...cur,
+        ...imgs.slice(0, Math.max(0, imgRoom)).map((file) => ({ id: nextId++, file, url: URL.createObjectURL(file) })),
+        ...rest.slice(0, Math.max(0, fileRoom)).map((file) => ({ id: nextId++, file, url: '' }))];
     });
     return true;
   };
@@ -65,7 +78,9 @@ export function useAttachments() {
     /** Pass revoke=false when the URLs live on in an optimistic bubble (freed later by freeWhenLoaded). */
     clear: (revoke = true) => setItems((cur) => { if (revoke) cur.forEach((a) => URL.revokeObjectURL(a.url)); return []; }),
     restore: (prev: Attachment[]) => setItems(prev),
-    encode: (list: Attachment[]) => Promise.all(list.map((a) => encode(a.file))),
+    encode: (list: Attachment[]) => Promise.all(list.filter((a) => a.url).map((a) => encode(a.file))),
+    /** Stores the non-image files on the machine; their paths there, for the prompt. */
+    upload: async (base: string, list: Attachment[]) => { const out: string[] = []; for (const a of list) if (!a.url) out.push((await relay(base).upload(a.file)).path); return out; },
     onPaste: (e: React.ClipboardEvent) => { if (add(e.clipboardData.files)) e.preventDefault(); },
     pick: () => input.current?.click(),
     /** Spread on a drop target; `over` is true while files hover it. */
@@ -76,15 +91,15 @@ export function useAttachments() {
       onDrop: (e: DragEvent) => { setOver(false); if (hasFiles(e)) { e.preventDefault(); add(e.dataTransfer.files); } },
     },
     input: (
-      <input ref={input} type="file" accept="image/*" multiple hidden
+      <input ref={input} type="file" multiple hidden
         onChange={(e) => { add(e.target.files ?? []); e.target.value = ''; }} />
     ),
   };
 }
 
 export const AttachButton = ({ onClick }: { onClick: () => void }) => (
-  <motion.button {...press} type="button" onMouseDown={(e) => e.preventDefault()} onClick={onClick} aria-label="Attach images"
-    className="flex size-10 shrink-0 items-center justify-center rounded-full text-muted"><Icon.Image /></motion.button>
+  <motion.button {...press} type="button" onMouseDown={(e) => e.preventDefault()} onClick={onClick} aria-label="Attach files"
+    className="flex size-10 shrink-0 items-center justify-center rounded-full text-muted"><Icon.Clip /></motion.button>
 );
 
 /** Thumbnail strip above an input. */
@@ -97,8 +112,12 @@ export function Thumbs({ items, onRemove, className }: { items: Attachment[]; on
             <AnimatePresence initial={false}>
               {items.map((a) => (
                 <motion.div key={a.id} layout initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }} transition={spring}
-                  className="relative size-14 shrink-0">
-                  <img src={a.url} alt={a.file.name} className="size-14 rounded-xl border border-line object-cover" />
+                  className={cn('relative h-14 shrink-0', a.url ? 'w-14' : 'max-w-52')}>
+                  {a.url ? <img src={a.url} alt={a.file.name} className="size-14 rounded-xl border border-line object-cover" />
+                    : <div className="flex h-14 items-center gap-2 rounded-xl border border-line bg-surface pr-4 pl-2.5 text-ink">
+                        <span className="shrink-0 text-rust-ink"><Icon.Doc /></span>
+                        <span className="flex min-w-0 flex-col"><span className="truncate text-[13px] font-medium">{a.file.name}</span><span className="text-[11.5px] text-muted">{sizeLabel(a.file.size)}</span></span>
+                      </div>}
                   <button type="button" onClick={() => onRemove(a.id)} aria-label={`Remove ${a.file.name}`}
                     className="absolute -top-1.5 -right-1.5 flex size-6 items-center justify-center rounded-full border-2 border-surface bg-ink text-ivory">
                     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
