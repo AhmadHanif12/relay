@@ -6,9 +6,9 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
 import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
-import { ApprovalCard, toolLabel, summary, type Approval } from '@/components/approval';
+import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
-import { ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type Changes } from '@/components/changes';
+import { CallFiles, ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type CallChanges, type Changes } from '@/components/changes';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
 import { effortOptions } from '@/screens/NewSession';
@@ -23,7 +23,7 @@ import { cn, tilde } from '@/lib/utils';
 import { press, spring, soft, Skeleton, Sheet, buzz } from '@/motion';
 import * as Icon from '@/icons';
 
-type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] } };
+type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: string; error: boolean; images?: string[] }; changes?: CallChanges };
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
@@ -101,6 +101,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
     }
     else if (type === 'relay_changes') { const c: Changes = { k: 'changes', seq, ...data }; changes.set(seq, c); items.push(c); }
     else if (type === 'relay_changes_done') { const c = changes.get(data.seq); if (c) c.done = data; }
+    else if (type === 'relay_tool_changes') { const t = tools.get(data.id); if (t) t.changes = data; }
     else if (type === 'relay_file') items.push({ k: 'file', path: data.path, name: data.name, size: data.size ?? 0 });
     else if (type === 'relay_approval') { const a: Approval = { k: 'approval', ...data }; approvals.set(data.id, a); items.push(a); }
     else if (type === 'relay_approval_result') { const a = approvals.get(data.id); if (a) a.result = data; }
@@ -488,24 +489,34 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
   if (it.k === 'note') return <motion.div {...enter} className={cn('text-center text-[12.5px]', it.bad ? 'text-bad' : 'text-muted')}>{it.text}</motion.div>;
-  return <motion.div {...enter}><ToolCard t={it} task={tasks.get(it.id)} openTask={openTask} /></motion.div>;
+  return <motion.div {...enter}><ToolCard t={it} task={tasks.get(it.id)} openTask={openTask} base={ac.base} home={ac.home} /></motion.div>;
 }
 
-function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: string) => void }) {
+// A command that looks like it writes files: a redirect to a file, sed/perl -i, tee, a script's open(…, 'w'), a patch.
+// ponytail: a fallback label only (no repo, an older event log); it names no files. Relay's per-call snapshot is the evidence.
+const WRITES = /(^|[^\d&>])>>?\s*(?!&|\/dev\/null)[\w.~/"'$]|\b(sed|perl)\s+(-\w+\s+)*-\w*i|\btee\s|\bopen\([^)]*,\s*['"][wax]|\.write_(text|bytes)\(|\b(git\s+apply|patch\s+-|apply_patch)\b/;
+const filesLine = (files: { path: string }[]) => {
+  const names = files.map((f) => f.path.split('/').pop());
+  return names.length > 3 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ');
+};
+
+function ToolCard({ t, task, openTask, base, home }: { t: Tool; task?: Task; openTask: (id: string) => void; base: string; home?: string }) {
   const [open, setOpen] = useState(false);
   // A background Bash or Agent/Task call: the card mirrors its task and opens the task's detail.
   const shell = t.name === 'Bash';
   const linked = task && (shell ? !!t.input?.run_in_background : /^(Task|Agent)$/.test(t.name)) ? task : undefined;
   const state = linked ? taskState(linked) : !t.result ? 'running' : t.result.error ? 'error' : 'done';
-  const isEdit = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(t.name);
+  // A command that changed files reads as the edit it was (relay_tool_changes), else by the look of it.
+  const ch = shell ? t.changes : undefined;
+  const isEdit = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(t.name) || !!ch || (shell && WRITES.test(t.input?.command ?? ''));
   return (
     <div className="overflow-hidden rounded-[14px] border border-line bg-surface">
       <motion.button whileTap={{ scale: 0.985 }} onClick={() => (linked ? openTask(linked.id) : setOpen(!open))} aria-expanded={linked ? undefined : open} className="flex min-h-11 w-full items-center gap-2.5 px-3 py-2 text-left text-ink">
         <span className="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-paper text-muted">{isEdit ? <Icon.File /> : linked && !shell ? <Icon.Spark size={15} /> : <Icon.Terminal />}</span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-2.5">
-            <span className="shrink-0 text-[13px] font-semibold">{toolLabel(t.name)}</span>
-            <span className={cn('min-w-0 flex-1 truncate text-muted', t.name === 'Bash' && t.input?.description ? 'text-[13px]' : 'font-mono text-xs')}>{summary(t.input, t.name)}</span>
+            <span className="shrink-0 text-[13px] font-semibold">{ch ? `Changed ${ch.files.length}${ch.truncated ? '+' : ''} file${ch.files.length === 1 ? '' : 's'}` : shell && isEdit ? 'Edit' : toolLabel(t.name)}</span>
+            <span className={cn('min-w-0 flex-1 truncate text-muted', !ch && t.name === 'Bash' && t.input?.description ? 'text-[13px]' : 'font-mono text-xs')}>{ch ? filesLine(ch.files) : summary(t.input, t.name)}</span>
           </span>
           {linked && (
             <AnimatePresence mode="popLayout" initial={false}>
@@ -530,7 +541,8 @@ function ToolCard({ t, task, openTask }: { t: Tool; task?: Task; openTask: (id: 
           // Height spring is the one non-transform animation here; it's a single short card at a time.
           <motion.div key="body" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={soft}
             className="overflow-hidden border-t border-sand">
-            <pre className="m-0 max-h-60 overflow-auto bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body">{JSON.stringify(t.input, null, 2)}</pre>
+            {ch && <div className="max-h-72 overflow-y-auto border-b border-sand"><CallFiles c={ch} base={base} /></div>}
+            <div className="flex flex-col gap-2 px-3 py-2.5"><ToolInput tool={t.name} input={t.input} home={home} /></div>
             {t.result && <pre className="m-0 max-h-96 overflow-auto bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-code-ink">{t.result.text || '(no output)'}</pre>}
           </motion.div>
         )}

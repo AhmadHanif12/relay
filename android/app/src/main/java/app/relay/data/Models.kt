@@ -189,8 +189,10 @@ sealed interface ChatItem {
     data class Text(val text: String) : ChatItem
     /** Claude's thinking (signature stripped by the server); drawn collapsed. */
     data class Thinking(val text: String) : ChatItem
-    data class Tool(val id: String, val name: String, val summary: String, val inputJson: String, val result: ToolResult?) : ChatItem {
-        val isEdit get() = name in setOf("Edit", "Write", "MultiEdit", "NotebookEdit")
+    /** [changes]: files a Bash call changed (relay_tool_changes); [writes]: its command looks like it writes files. */
+    data class Tool(val id: String, val name: String, val summary: String, val inputJson: String, val result: ToolResult?,
+                    val changes: TurnChanges? = null, val writes: Boolean = false) : ChatItem {
+        val isEdit get() = name in setOf("Edit", "Write", "MultiEdit", "NotebookEdit") || changes != null || writes
     }
     data class Note(val text: String, val bad: Boolean = false, val mono: Boolean = false) : ChatItem
     data class Context(val report: ContextReport) : ChatItem

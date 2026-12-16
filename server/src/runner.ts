@@ -2,8 +2,8 @@ import { pendingRewind, seeComputerRewind } from './rewind.js';
 import { nextPlan, planOf, touchesPlan, track as trackPlan } from './plan.js';
 import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
 import { transcriptExists, transcriptFile, transcriptEvents, heldOnComputer, type TranscriptEvent } from './terminal.js';
 import { tasksOf } from './tasks.js';
@@ -40,6 +40,7 @@ export function emit(sessionId: string, type: string, data: unknown) {
   if (type === 'assistant') trackPlan(data);
   const plan = type === 'user' && touchesPlan(data) ? nextPlan(planOf(sessionId), data) : null;
   const e = events.append(sessionId, type, data);
+  if (type === 'assistant' || type === 'user') trackCalls(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
   if (plan) emit(sessionId, 'relay_plan', { steps: plan.steps, n: plan.n });
   return e;
@@ -217,6 +218,7 @@ const settledBase = new Map<string, Snap>();
 const keptBase = new Set<string>();
 function baseIs(sessionId: string, p: Promise<Snap>) {
   turnBase.set(sessionId, p);
+  calls.delete(sessionId);
   void p.then((v) => { if (turnBase.get(sessionId) === p) settledBase.set(sessionId, v); }, () => {});
 }
 
@@ -230,6 +232,59 @@ export function turnChanges(sessionId: string) {
     if (!a || !b || a.tree === b.tree) return;
     const c = await treeDiff(a.root, a.tree, b.tree);
     if (c.files.length) emit(sessionId, 'relay_changes', { root: a.root, from: a.tree, to: b.tree, ...c });
+  }).catch(() => {});
+}
+
+// ---------------------------------------------------------------- per-call changes
+// A Bash call (Codex commands arrive as Bash too) that changed files gets a relay_tool_changes event, so the chat shows
+// it as an edit. Evidence, not guesswork: the repo is snapshotted when its result comes in and diffed against the
+// snapshot before it (the turn's base or the previous Bash call's), minus files the edit tools wrote meanwhile.
+// ponytail: the window is "since the last snapshot", so a change made meanwhile by someone else (the user's editor,
+// another session in the same repo) lands on the call too. Calls are skipped, never guessed, when the window held
+// a tool that may write elsewhere (Agent, MCP...) or a later call started before the snapshot was taken.
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
+  'TaskOutput', 'KillShell', 'TaskList', 'TaskGet', 'TaskCreate', 'TaskUpdate', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', ...EDIT_TOOLS]);
+const SLOW_SNAPSHOT_MS = 1500;
+type Calls = { last: Promise<Snap>; bash: Set<string>; edited: string[]; uses: number; unknown: boolean };
+const calls = new Map<string, Calls>();
+const slowRepo = new Set<string>(); // sessions whose repo snapshots too slowly to take one per call
+
+function trackCalls(sessionId: string, type: string, data: any) {
+  const content = data?.message?.content;
+  const base = turnBase.get(sessionId);
+  if (!Array.isArray(content) || !base || slowRepo.has(sessionId)) return;
+  let c = calls.get(sessionId);
+  if (!c) calls.set(sessionId, (c = { last: base, bash: new Set(), edited: [], uses: 0, unknown: false }));
+  for (const b of content) {
+    if (type === 'assistant' && b?.type === 'tool_use') {
+      c.uses++;
+      if (b.name === 'Bash' && !data.parent_tool_use_id) c.bash.add(b.id);
+      else if (!QUIET_TOOLS.has(b.name) || b.name === 'Bash') c.unknown = true; // a subagent's command: not ours to show
+      const p = EDIT_TOOLS.has(b.name) ? b.input?.file_path ?? b.input?.notebook_path : undefined;
+      if (typeof p === 'string') c.edited.push(p);
+    } else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
+  }
+}
+
+function callDone(sessionId: string, c: Calls, id: string) {
+  const { uses, unknown } = c, edited = c.edited.splice(0);
+  c.unknown = false;
+  const prev = c.last;
+  const next: Promise<Snap> = prev.then((b) => {
+    if (!b) return null;
+    const t0 = Date.now();
+    return snapshot(b.root).then((tree) => { if (Date.now() - t0 > SLOW_SNAPSHOT_MS) slowRepo.add(sessionId); return { root: b.root, tree }; });
+  }).catch(() => null);
+  c.last = next;
+  void Promise.all([prev, next]).then(async ([a, b]) => {
+    if (!a || !b || a.tree === b.tree || unknown || c.uses !== uses) return;
+    const cwd = sessions.get(sessionId)?.cwd ?? a.root;
+    const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    const skip = new Set(edited.map((p) => relative(a.root, real(resolve(cwd, p))).split('\\').join('/')));
+    const d = await treeDiff(a.root, a.tree, b.tree);
+    const files = d.files.filter((f) => !skip.has(f.path) && !(f.old && skip.has(f.old)));
+    if (files.length) emit(sessionId, 'relay_tool_changes', { id, root: a.root, from: a.tree, to: b.tree, files, ...(d.truncated && { truncated: true }) });
   }).catch(() => {});
 }
 

@@ -105,6 +105,9 @@ import androidx.compose.ui.platform.LocalContext
 import android.os.VibrationEffect
 import android.os.Vibrator
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import app.relay.data.ChangedFile
+import app.relay.data.baseName
 import app.relay.ui.OptionSheet
 import app.relay.ui.PickerRow
 import app.relay.ui.PrimaryButton
@@ -795,7 +798,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
             it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } },
             later = it.queued && !it.sent && session?.bridge?.let { b -> b.running && "midturn" in b.lacks } == true)
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
-        is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, modifier.entrance(fresh))
+        is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, onDiff, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
             it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -1028,10 +1031,20 @@ private fun ChatSkeleton() {
 // ---------------------------------------------------------------- tool card
 
 private val prettyJson = Json { prettyPrint = true }
-private fun pretty(s: String) = runCatching { prettyJson.encodeToString(JsonElement.serializer(), Json.parseToJsonElement(s)) }.getOrDefault(s)
+/** A tool's input as a person reads it: a command as written, other tools field by field, strings with their real newlines. */
+private fun readable(s: String): String {
+    val o = runCatching { Json.parseToJsonElement(s) }.getOrNull() as? JsonObject ?: return s
+    fun text(v: JsonElement) = (v as? JsonPrimitive)?.takeIf { it.isString }?.content ?: prettyJson.encodeToString(JsonElement.serializer(), v)
+    o["command"]?.let { c -> return text(c) + (o["description"]?.let { "\n\n# " + text(it) } ?: "") }
+    return o.entries.joinToString("\n") { (k, v) -> "$k: ${text(v)}" }
+}
+private fun filesLine(files: List<ChangedFile>) = files.map { baseName(it.path) }.let { n -> if (n.size > 3) n.take(3).joinToString(", ") + " +${n.size - 3}" else n.joinToString(", ") }
 
 @Composable
-private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, onImage: (String) -> Unit, modifier: Modifier) {
+private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, onImage: (String) -> Unit, onDiff: (DiffTarget) -> Unit, modifier: Modifier) {
+    // A command that changed files reads as the edit it was (relay_tool_changes), else by the look of it.
+    val ch = t.changes
+    val label = if (ch != null) "Changed ${ch.files.size}${if (ch.truncated) "+" else ""} file${if (ch.files.size == 1) "" else "s"}" else if (t.writes) "Edit" else t.name
     var open by rememberSaveable { mutableStateOf(false) }
     // A background task's tool_result lands at launch; its real state is the task's.
     val status = when {
@@ -1048,9 +1061,9 @@ private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (St
                 if (task?.isAgent == true) Spark(15.dp) else Glyph(if (t.isEdit) FILE else TERMINAL, 15.dp, Relay.Muted)
             }
             Spacer(Modifier.width(10.dp))
-            Text(t.name, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink, maxLines = 1)
+            Text(label, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink, maxLines = 1)
             Spacer(Modifier.width(8.dp))
-            Text(t.summary, Modifier.weight(1f), style = Type.code.copy(fontSize = 12.sp, color = Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(ch?.let { filesLine(it.files) } ?: t.summary, Modifier.weight(1f), style = Type.code.copy(fontSize = 12.sp, color = Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.width(8.dp))
             StatusPill(status)
             Spacer(Modifier.width(6.dp))
@@ -1068,7 +1081,8 @@ private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (St
             exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy()),
         ) {
             Column(Modifier.fillMaxWidth().drawBehind { drawLine(Relay.Sand, Offset.Zero, Offset(size.width, 0f), 1.dp.toPx()) }) {
-                val input = remember(t.inputJson) { pretty(t.inputJson) }
+                ch?.let { c -> FileRows(c.files) { f -> onDiff(DiffTarget(c.root, f.path, c.from, c.to)) }; HorizontalDivider(color = Relay.Sand) }
+                val input = remember(t.inputJson) { readable(t.inputJson) }
                 Text(
                     input, Modifier.fillMaxWidth().heightIn(max = 240.dp).background(Relay.Paper)
                         .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),

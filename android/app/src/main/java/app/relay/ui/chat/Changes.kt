@@ -155,7 +155,7 @@ private fun changesText(line: String) = buildAnnotatedString {
 
 /** Status badge, name, folder and +/− per file; tap for its diff. */
 @Composable
-private fun FileRows(files: List<ChangedFile>, onFile: (ChangedFile) -> Unit) {
+internal fun FileRows(files: List<ChangedFile>, onFile: (ChangedFile) -> Unit) {
     files.forEachIndexed { i, f ->
         if (i > 0) HorizontalDivider(color = Relay.LineSoft)
         Row(Modifier.fillMaxWidth().pressable { onFile(f) }.heightIn(min = 46.dp).padding(horizontal = 12.dp, vertical = 7.dp),
