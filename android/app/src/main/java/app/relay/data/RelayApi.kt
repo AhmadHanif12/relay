@@ -50,6 +50,8 @@ class RelayApi private constructor(val base: String) {
         private val probeHttp = http.newBuilder().callTimeout(3, TimeUnit.SECONDS).build()
         /** Side-chat answers can take a while; the default 10s read timeout is too short. */
         private val slowHttp = http.newBuilder().readTimeout(3, TimeUnit.MINUTES).build()
+        /** Uploads run as long as they take (no call timeout); only a connection stalled for minutes fails one. */
+        private val uploadHttp = slowHttp.newBuilder().writeTimeout(3, TimeUnit.MINUTES).build()
         private val jsonType = "application/json".toMediaType()
         private val empty = JsonObject(emptyMap())
         private val apis = java.util.concurrent.ConcurrentHashMap<String, RelayApi>()
@@ -101,16 +103,23 @@ class RelayApi private constructor(val base: String) {
     private fun JsonObjectBuilder.files(files: List<String>) {
         if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
     }
-    /** Stores a file on the computer (any type, <= 50 MB), streamed from [open]; its path there, for a prompt's files. */
-    suspend fun upload(name: String, open: () -> java.io.InputStream): String = withContext(Dispatchers.IO) {
+    /** Stores a file on the computer (any type, <= 2 GB), streamed from [open] (never all in memory); its path there,
+     *  for a prompt's files. [size] (-1 = unknown) lets the server refuse up front; [progress] gets bytes sent so far. */
+    suspend fun upload(name: String, size: Long, progress: (Long) -> Unit = {}, open: () -> java.io.InputStream): String = withContext(Dispatchers.IO) {
         val body = object : okhttp3.RequestBody() {
             override fun contentType() = "application/octet-stream".toMediaType()
-            override fun writeTo(sink: okio.BufferedSink) { open().use { sink.writeAll(it.source()) } }
+            override fun writeTo(sink: okio.BufferedSink) {
+                open().use { input ->
+                    val buf = ByteArray(256 * 1024)
+                    var sent = 0L
+                    while (true) { val n = input.read(buf); if (n < 0) break; sink.write(buf, 0, n); sent += n; progress(sent) }
+                }
+            }
         }
-        val req = Request.Builder().url("$base/api/uploads?name=" + URLEncoder.encode(name, "UTF-8").replace("+", "%20")).post(body).build()
-        slowHttp.newCall(req).execute().use { r ->
+        val url = "$base/api/uploads?name=" + URLEncoder.encode(name, "UTF-8").replace("+", "%20") + (if (size >= 0) "&size=$size" else "")
+        uploadHttp.newCall(Request.Builder().url(url).post(body).build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
-            if (!r.isSuccessful) throw RelayException(if (r.code == 413) "$name is over 50 MB" else runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull() ?: "HTTP ${r.code}", r.code)
+            if (!r.isSuccessful) throw RelayException(if (r.code == 413) "$name is over 2 GB" else runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull() ?: "HTTP ${r.code}", r.code)
             json.parseToJsonElement(text).jsonObject["path"]!!.jsonPrimitive.content
         }
     }

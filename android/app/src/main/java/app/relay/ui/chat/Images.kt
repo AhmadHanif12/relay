@@ -81,9 +81,10 @@ import kotlin.math.max
 
 // ---------------------------------------------------------------- decode / encode
 
-const val MAX_IMAGES = 8
+// 20: the Claude API's per-message count before its stricter 2000x2000 rule; encodeImage keeps each <= 2000 px.
+const val MAX_IMAGES = 20
 private const val MAX_SIDE = 2000
-private const val MAX_BYTES = 10_000_000
+private const val MAX_BYTES = 5 * 1024 * 1024 // a GIF goes as-is: the API takes <= 5 MB per image
 private val SENDABLE = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
 const val THUMB_PX = 360
 const val FULL_PX = 2048
@@ -111,7 +112,7 @@ suspend fun encodeImage(input: InputStream): OutImage = withContext(Dispatchers.
     val mime = o.outMimeType ?: throw IOException("Not an image")
     val rot = if (mime == "image/jpeg") exifRotation(bytes) else 0
     when {
-        mime == "image/gif" -> if (bytes.size > MAX_BYTES) throw IOException("GIF is over 10 MB") else OutImage(mime, bytes)
+        mime == "image/gif" -> if (bytes.size > MAX_BYTES) throw IOException("GIF is over 5 MB") else OutImage(mime, bytes)
         mime in SENDABLE && bytes.size < 1_000_000 && max(o.outWidth, o.outHeight) <= MAX_SIDE && rot == 0 -> OutImage(mime, bytes)
         else -> {
             var bmp = decodeSampled(bytes, MAX_SIDE) ?: throw IOException("Couldn't decode image")
@@ -189,9 +190,12 @@ fun ImageViewer(api: RelayApi, src: String, onDismiss: () -> Unit) {
 
 class Attached(val out: OutImage, val thumb: ImageBitmap)
 /** Any other picked file: uploaded on send, then named to the agent by its path on the computer. [size] -1 = unknown. */
-class PickedFile(val uri: Uri, val name: String, val size: Long)
-private const val MAX_FILES = 20 // server attach.ts has the same caps
-private const val MAX_FILE = 50L * 1024 * 1024
+class PickedFile(val uri: Uri, val name: String, val size: Long) {
+    /** Bytes uploaded so far; -1 = not uploading. */
+    var sent by mutableLongStateOf(-1L)
+}
+private const val MAX_FILES = 100 // server attach.ts has the same caps
+private const val MAX_FILE = 2L * 1024 * 1024 * 1024
 
 /** Images queued in a composer, encoded as they're added. */
 class Attachments(private val ctx: Context, private val scope: CoroutineScope) {
@@ -231,12 +235,15 @@ class Attachments(private val ctx: Context, private val scope: CoroutineScope) {
                     if (c.moveToFirst()) (c.getString(0) ?: "file") to (if (c.isNull(1)) -1L else c.getLong(1)) else null
                 }
             }.getOrNull() ?: ("file" to -1L)
-            if (size > MAX_FILE) error = "$name is over 50 MB" else files += PickedFile(u, name, size)
+            if (size > MAX_FILE) error = "$name is over 2 GB" else files += PickedFile(u, name, size)
         }
     }
     /** Stores [list] on the computer; their paths there. */
     suspend fun upload(api: RelayApi, list: List<PickedFile>): List<String> =
-        list.map { f -> api.upload(f.name) { ctx.contentResolver.openInputStream(f.uri) ?: throw IOException("Couldn't read ${f.name}") } }
+        list.map { f ->
+            try { api.upload(f.name, f.size, { f.sent = it }) { ctx.contentResolver.openInputStream(f.uri) ?: throw IOException("Couldn't read ${f.name}") } }
+            finally { f.sent = -1 }
+        }
     /** Clear and return what was queued (put it back with [restore] if the send fails). */
     fun take(): List<Attached> = items.toList().also { items.clear() }
     fun restore(a: List<Attached>) { items.addAll(0, a) }
@@ -281,7 +288,9 @@ fun AttachmentStrip(a: Attachments, modifier: Modifier = Modifier) {
                             Glyph(G.DOC, Relay.RustText, 18.dp)
                             Column {
                                 Text(f.name, style = Type.small.copy(color = Relay.Ink, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (f.size >= 0) Text(app.relay.ui.sizeLabel(f.size), style = Type.small.copy(fontSize = 11.sp))
+                                val sub = if (f.sent >= 0) (if (f.size > 0) "Uploading ${f.sent * 100 / f.size}%" else "Uploading ${app.relay.ui.sizeLabel(f.sent)}")
+                                    else if (f.size >= 0) app.relay.ui.sizeLabel(f.size) else null
+                                if (sub != null) Text(sub, style = Type.small.copy(fontSize = 11.sp))
                             }
                         }
                         Box(Modifier.align(Alignment.TopEnd).pressable { a.files.remove(f) }.size(22.dp).clip(CircleShape).background(Relay.Ink)

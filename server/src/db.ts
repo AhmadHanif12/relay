@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
-import { mkdirSync, existsSync, writeFileSync, rmSync, statSync, realpathSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, rmSync, statSync, realpathSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
@@ -279,11 +279,12 @@ const VACUUMED = join(dir, 'vacuumed'); // its mtime: the last VACUUM
  * gone. Then a VACUUM at most weekly: deleted rows only leave free pages, the file shrinks only then.
  * ponytail: VACUUM blocks the event loop (~1 s per 100 MB); go incremental_vacuum if databases get much bigger.
  */
-export function prune(now = Date.now(), days = 30): { sessions: number; orphans: number; vacuumed: boolean } {
+export function prune(now = Date.now(), days = 30): { sessions: number; orphans: number; unsent: number; vacuumed: boolean } {
   const old = db.prepare(`SELECT id FROM sessions s WHERE archived = 1 AND updated_at < ? AND EXISTS (SELECT 1 FROM events WHERE session_id = s.id)`)
     .all(now - days * DAY) as { id: string }[];
   for (const { id } of old) removeSession(id, true);
   const orphans = Number(db.prepare(`DELETE FROM events WHERE session_id NOT IN (SELECT id FROM sessions)`).run().changes);
+  const unsent = pruneUnsent(now);
   let vacuumed = false;
   if (!existsSync(VACUUMED) || now - statSync(VACUUMED).mtimeMs > 7 * DAY) {
     db.exec('VACUUM');
@@ -291,5 +292,21 @@ export function prune(now = Date.now(), days = 30): { sessions: number; orphans:
     writeFileSync(VACUUMED, new Date(now).toISOString());
     vacuumed = true;
   }
-  return { sessions: old.length, orphans, vacuumed };
+  return { sessions: old.length, orphans, unsent, vacuumed };
+}
+
+/** Attached files uploaded but never sent (send failed, chip removed, app closed): their folders, once a day old. */
+export function pruneUnsent(now = Date.now()): number {
+  const root = realFiles();
+  if (!root) return 0;
+  const used = new Set<string>(); // as removeSession reads them
+  for (const r of db.prepare(`SELECT json FROM events WHERE type = 'relay_prompt' AND json LIKE '%"files"%'`).all() as { json: string }[])
+    for (const f of JSON.parse(r.json).files ?? []) if (typeof f?.path === 'string') used.add(dirname(f.path));
+  let n = 0;
+  for (const id of readdirSync(root)) {
+    const p = join(root, id);
+    if (used.has(p) || now - statSync(p).mtimeMs < DAY) continue;
+    rmSync(p, { recursive: true, force: true }); n++;
+  }
+  return n;
 }

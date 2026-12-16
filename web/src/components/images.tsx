@@ -8,9 +8,10 @@ import { press, spring } from '@/motion';
 import { cn } from '@/lib/utils';
 import * as Icon from '@/icons';
 
-export const MAX_IMAGES = 8;
-// Other files are uploaded as they are and named to the agent by path (server attach.ts has the same caps).
-const MAX_FILES = 20, MAX_FILE = 50 * 1024 * 1024;
+// 20: the Claude API's per-message count before its stricter 2000x2000 rule; encode() keeps each <= 2000 px.
+export const MAX_IMAGES = 20;
+// Other files are uploaded as they are (streamed) and named to the agent by path (server attach.ts has the same caps).
+const MAX_FILES = 100, MAX_FILE = 2 * 1024 ** 3, MAX_GIF = 5 * 1024 * 1024; // GIF: sent as-is, the API takes <= 5 MB
 // Images go as images (thumbnail, re-encoded); anything else, SVG included, is a file.
 const isImage = (f: File) => f.type.startsWith('image/') && f.type !== 'image/svg+xml';
 const TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -24,8 +25,9 @@ const b64 = (blob: Blob) => new Promise<string>((ok, bad) => {
   r.readAsDataURL(blob);
 });
 
-/** Longest side <= 2000px, re-encoded JPEG q.85; GIFs and small in-bounds files go as-is. */
+/** Longest side <= 2000px, re-encoded JPEG q.85; GIFs (<= 5 MB) and small in-bounds files go as-is. */
 async function encode(f: File): Promise<InImage> {
+  if (f.type === 'image/gif' && f.size > MAX_GIF) throw new Error(`${f.name}: GIFs go as they are, up to 5 MB`);
   const bmp = f.type === 'image/gif' ? null : await createImageBitmap(f);
   const scale = bmp ? Math.min(1, 2000 / Math.max(bmp.width, bmp.height)) : 1;
   if (!bmp || (scale === 1 && f.size < 1_000_000 && TYPES.includes(f.type))) { bmp?.close(); return { media_type: f.type, data: await b64(f) }; }
@@ -59,7 +61,7 @@ export function useAttachments() {
     const all = [...files];
     if (!all.length) return false;
     const big = all.filter((f) => !isImage(f) && f.size > MAX_FILE);
-    if (big.length) toast(`Over 50 MB: ${big.map((f) => f.name).join(', ')}`);
+    if (big.length) toast(`Over 2 GB: ${big.map((f) => f.name).join(', ')}`);
     setItems((cur) => {
       const imgs = all.filter(isImage), rest = all.filter((f) => !isImage(f) && f.size <= MAX_FILE);
       const imgRoom = MAX_IMAGES - cur.filter((a) => a.url).length, fileRoom = MAX_FILES - cur.filter((a) => !a.url).length;

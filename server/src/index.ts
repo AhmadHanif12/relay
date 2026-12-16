@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, prune, dir as dataDir } from './db.js';
 import { HOME, insideRoot, listDirs, fileAt, mimeOf } from './fsguard.js';
 import { goodSignature, signedFileUrl } from './signed.js';
-import { saveUpload, attached, MAX_FILE, MAX_FILES, MAX_TOTAL } from './attach.js';
+import { saveUpload, attached, MAX_FILES, MAX_TOTAL } from './attach.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
@@ -39,7 +39,8 @@ const validModel = async (m: string, agent: Agent = 'claude') => (await models(a
 const validEffort = async (e: unknown, agent: Agent = 'claude', model = '') => e === null ||
   (typeof e === 'string' && (agent === 'codex' ? !!(await codex.modelList()).find((x) => x.value === model)?.efforts.includes(e) : EFFORTS.has(e)));
 type InImage = { media_type: string; data: string };
-const MAX_IMAGES = 8;
+// 20 = the most the Claude API takes per message before its stricter 2000x2000 rule; clients re-encode to <= 2000 px, <= 5 MB.
+const MAX_IMAGES = 20;
 // The bytes must really be the declared image type (checked by magic number), not just claim to be.
 const MAGIC: Record<string, (b: Buffer) => boolean> = {
   'image/png': (b) => b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])),
@@ -48,9 +49,9 @@ const MAGIC: Record<string, (b: Buffer) => boolean> = {
   'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
 };
 const validImages = (l: unknown): l is InImage[] | undefined => l === undefined || (Array.isArray(l) && l.length <= MAX_IMAGES &&
-  l.every((i) => i && typeof i.data === 'string' && i.data.length < 14_000_000 && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES &&
+  l.every((i) => i && typeof i.data === 'string' && i.data.length <= 7_000_000 /* 5 MB as base64: the API's per-image cap */ && typeof i.media_type === 'string' && i.media_type in IMAGE_TYPES &&
     !!MAGIC[i.media_type]?.(Buffer.from(i.data.slice(0, 16), 'base64'))));
-const FILES_ERR = `up to ${MAX_FILES} uploaded files, ${MAX_TOTAL / 1048576} MB in all`;
+const FILES_ERR = `up to ${MAX_FILES} uploaded files, ${MAX_TOTAL / 1024 ** 3} GB in all`;
 const validWindow = (w: unknown) => w === null || w === 'auto' || (typeof w === 'string' && /^\d+$/.test(w) && Number(w) >= 100_000);
 
 // Only the tailnet identity that owns this machine may use Relay. `tailscale serve` sets this header
@@ -75,7 +76,7 @@ async function waitOwner(): Promise<string> {
 }
 const OWNER = await waitOwner();
 
-export const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 40 * 1024 * 1024 });
+export const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 150 * 1024 * 1024 } /* 20 images at 5 MB as base64, plus text */);
 await app.register(websocket);
 
 // This machine's tailnet name ("box.tailXXXX.ts.net") and the tailnet suffix shared by the owner's machines.
@@ -397,10 +398,20 @@ app.post('/api/sessions/:id/tasks/:tid/stop', async (req, reply) => {
 
 // A file attached on the phone, raw bytes (any type: it's the owner's own computer). Stored under uploads/files; the
 // prompt then carries its path (attach.ts). ?name= is only a suggestion, cleaned.
-app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: MAX_FILE }, (_req, body, done) => done(null, body));
-app.post('/api/uploads', { bodyLimit: MAX_FILE }, async (req, reply) => {
-  if (!Buffer.isBuffer(req.body)) return reply.code(415).send({ error: 'send the file as application/octet-stream' });
-  return saveUpload(String((req.query as { name?: unknown }).name ?? ''), req.body);
+// The body is left unread here (no buffering): saveUpload streams req.raw to disk. ?size= stands in for a missing
+// Content-Length (Android streams chunked) for the up-front size and disk checks.
+app.addContentTypeParser('application/octet-stream', (_req, _body, done) => done(null));
+app.post('/api/uploads', async (req, reply) => {
+  if (!String(req.headers['content-type']).startsWith('application/octet-stream')) return reply.code(415).send({ error: 'send the file as application/octet-stream' });
+  const q = req.query as { name?: unknown; size?: unknown };
+  const size = Number(req.headers['content-length'] ?? q.size);
+  try {
+    return await saveUpload(String(q.name ?? ''), req.raw, Number.isSafeInteger(size) && size >= 0 ? size : undefined);
+  } catch (err) {
+    const code = (err as { statusCode?: number }).statusCode;
+    if (code === 413 || code === 507) return reply.code(code).header('connection', 'close').send({ error: (err as Error).message }); // rest of the body unread: drop the connection after
+    throw err;
+  }
 });
 
 app.get('/api/uploads/:file', async (req, reply) => {
@@ -783,7 +794,7 @@ void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after res
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 // Old archived history out, and a weekly VACUUM (db.ts prune): a minute after start, then daily.
-const pruneDb = () => { try { const r = prune(); if (r.sessions || r.orphans || r.vacuumed) app.log.info(r, 'database pruned'); } catch (err) { app.log.warn({ err }, 'database prune'); } };
+const pruneDb = () => { try { const r = prune(); if (r.sessions || r.orphans || r.unsent || r.vacuumed) app.log.info(r, 'database pruned'); } catch (err) { app.log.warn({ err }, 'database prune'); } };
 setTimeout(pruneDb, 60_000).unref();
 setInterval(pruneDb, 86_400_000).unref();
 app.log.info({ owner: OWNER }, 'relay up');

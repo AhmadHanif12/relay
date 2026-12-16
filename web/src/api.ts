@@ -89,11 +89,11 @@ export const relay = (base: string) => {
     /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
     usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
     prompt: (id: string, text: string, images?: InImage[], files?: string[]) => r(`/api/sessions/${id}/prompt`, { text, ...(images?.length && { images }), ...(files?.length && { files }) }),
-    /** Stores a file on the machine (any type, <= 50 MB); its path there goes in a prompt's files. */
+    /** Stores a file on the machine (any type, <= 2 GB, the File streamed as the body); its path there goes in a prompt's files. */
     upload: async (f: File) => {
       const res = await fetch(`${base}/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f });
       const j = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(res.status === 413 ? `${f.name} is over 50 MB` : j.error ?? res.statusText);
+      if (!res.ok) throw new Error(res.status === 413 ? `${f.name} is over 2 GB` : j.error ?? res.statusText);
       return j as { path: string; name: string; size: number };
     },
     interrupt: (id: string) => r(`/api/sessions/${id}/interrupt`, {}),

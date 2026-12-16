@@ -48,6 +48,6 @@ test('prune: history of chats archived here and idle 30 days goes (row kept); de
   for (const id of ['p-new', 'p-desktop', 'p-open']) assert.equal(events.after(id, 0).length, 1, id);
   assert.equal(events.after('p-gone', 0).length, 0);
 
-  assert.deepEqual(prune(now + DAY), { sessions: 0, orphans: 0, vacuumed: false }); // nothing left, VACUUM not due
+  assert.deepEqual(prune(now + DAY), { sessions: 0, orphans: 0, unsent: 0, vacuumed: false }); // nothing left, VACUUM not due
   assert.equal(prune(now + 8 * DAY).vacuumed, true);
 });

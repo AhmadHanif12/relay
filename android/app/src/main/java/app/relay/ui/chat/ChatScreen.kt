@@ -1198,14 +1198,14 @@ private fun Composer(
         if (blocked) return
         val m = mentions.toMap()
         val imgs = att.take()
-        val fs = att.files.toList().also { att.files.clear() }
+        val fs = att.files.toList() // stay up while uploading, showing progress
         setText(""); err = null; mentions.clear()
         haptic(HapticFeedbackType.TextHandleMove)
         sending = imgs.isNotEmpty() || fs.isNotEmpty()
         scope.launch {
-            try { onSend(encodeMentions(t, m), imgs.map { it.out }, att.upload(api, fs)) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            try { onSend(encodeMentions(t, m), imgs.map { it.out }, att.upload(api, fs)); att.files.removeAll(fs) } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 if (tf.text.isEmpty()) { setText(t); mentions.putAll(m) }
-                att.restore(imgs); att.files.addAll(0, fs)
+                att.restore(imgs)
                 err = e.message ?: "Couldn't send"
             } finally { sending = false }
         }
