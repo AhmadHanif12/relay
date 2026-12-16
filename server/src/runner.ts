@@ -966,4 +966,18 @@ export function closeOwn(sessionId: string) {
   return true;
 }
 
+/** Another Claude Code took the conversation over (issue 58: continued in a background session from the agents view):
+ *  Relay's own copy ends, mid-turn too (interrupted first, so its tool call stops), background tasks with it. Two
+ *  copies would both act on one conversation. False = it had none. */
+export function handOver(sessionId: string) {
+  const r = runners.get(sessionId);
+  if (!r) return false;
+  runners.delete(sessionId);
+  clearTimeout(r.idleTimer);
+  if (sessions.get(sessionId)?.status !== 'running') { r.q.close(); return true; }
+  // ponytail: an interrupt that never answers (a stuck CLI) is cut short after 3 s; the close kills it either way.
+  void Promise.race([r.q.interrupt(), new Promise((ok) => setTimeout(ok, 3000))]).catch(() => {}).finally(() => r.q.close());
+  return true;
+}
+
 export const isLive = (sessionId: string) => runners.has(sessionId) || codex.isLive(sessionId);

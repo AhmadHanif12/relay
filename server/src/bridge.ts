@@ -6,7 +6,7 @@ import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
 import { withFiles, type Upload } from './attach.js';
-import { turnStarting, turnChanges, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
+import { turnStarting, turnChanges, handOver, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
 // The bridge: Relay's mod (mod/relay-bridge) runs inside Claude Code in a terminal or the desktop app and connects here.
 // A prompt sent from the phone for a session open on the computer then runs in that session itself: one process, one
@@ -153,6 +153,10 @@ async function load(sdkId: string, mode: string) {
   const was = await followFork(sdkId, o.cwd, emit).catch((e) => { console.error('followFork', e); return null; });
   if (was) {
     console.log(JSON.stringify({ msg: 'followed a fork', relay: was, sdk: sdkId }));
+    // Another process holds the fork (continued in a background session, issue 58) while Relay's own Claude still runs
+    // the old id: that copy stops, so one conversation has one writer. The phone's prompts go to the new holder now.
+    if ((holder(sdkId) || heldOnComputer(sdkId)) && handOver(was))
+      emit(was, 'relay_error', { message: 'Continued in another Claude Code session on your computer: Relay stopped its own copy, and what you send goes there now.' });
     // What the phone sent that was still waiting under the old id goes to the fork now, not at the next orphan check.
     for (const ob of [...bridges.values()]) if (ob.sdkId !== sdkId && (ob.relay === was || leftFor(ob.sdkId) === was)) toFork(ob, sessions.get(was)!);
     void syncOutside(was);
