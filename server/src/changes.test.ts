@@ -13,7 +13,7 @@ delete process.env.RELAY_SOCKET; delete process.env.RELAY_PREVIEW_SOCKET; // a s
 delete process.env.XDG_CONFIG_HOME;
 writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
 const { app } = await import('./index.ts');
-const { sendPrompt, turnEnded, setStatus, transcriptOf, forgetDeleted } = await import('./runner.ts');
+const { sendPrompt, turnEnded, setStatus, transcriptOf, forgetDeleted, emit } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 after(() => app.close());
 
@@ -178,4 +178,43 @@ test('delete from the phone waits while the computer has the session open; a tra
   forgetDeleted(id); // nothing to forget twice
   assert.equal(events.after(id, 0).filter((e) => e.type === 'relay_error').length, 1);
   assert.equal((await api('DELETE', `/api/sessions/${id}`)).statusCode, 200);
+});
+
+test('a Bash call that changed files gets relay_tool_changes: what it wrote, not what the edit tools did', async () => {
+  const dir = join(HOME, 'calls');
+  mkdirSync(dir);
+  sh(dir, 'init', '-q');
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  sh(dir, 'add', '-A');
+  sh(dir, 'commit', '-qm', 'init');
+  const id = randomUUID();
+  sessions.create({ id, cwd: dir, title: 't', agent: 'codex', model: 'gpt-5', permission_mode: 'acceptEdits', effort: null, compact_window: null });
+  const call = async (tid: string, name: string, input: object, work?: () => void) => {
+    emit(id, 'assistant', { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'tool_use', id: tid, name, input }] } });
+    work?.();
+    emit(id, 'user', { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tid, content: '', is_error: false }] } });
+    await sleep(300);
+  };
+  sendPrompt(id, 'go');
+  await sleep(500);
+  await call('e1', 'Edit', { file_path: join(dir, 'a.txt') }, () => writeFileSync(join(dir, 'a.txt'), 'edited\n'));
+  await call('b1', 'Bash', { command: "python3 - <<'EOF'\nopen('b.txt','w').write('b')\nEOF" }, () => writeFileSync(join(dir, 'b.txt'), 'b\n'));
+  const e = await next(id, 'relay_tool_changes', 0);
+  assert.equal((e.data as any).id, 'b1');
+  assert.deepEqual((e.data as any).files, [{ path: 'b.txt', status: 'A', add: 1, del: 0 }]);
+  const diff = await api('GET', `/api/git/diff?dir=${encodeURIComponent(dir)}&path=b.txt&from=${(e.data as any).from}&to=${(e.data as any).to}`);
+  assert.match(diff.body, /\+b/);
+  assert.ok(events.shownAfter(id, 0).some((x) => x.type === 'relay_tool_changes')); // kept in history
+
+  await call('b2', 'Bash', { command: 'ls' });                                           // changed nothing
+  await call('m1', 'mcp__x__write', {}, () => writeFileSync(join(dir, 'c.txt'), 'c\n')); // may write: can't tell who did
+  await call('b3', 'Bash', { command: 'git status' });
+  await sleep(500);
+  assert.deepEqual(events.after(id, 0).filter((x) => x.type === 'relay_tool_changes').map((x) => (x.data as any).id), ['b1']);
+
+  await call('b4', 'Bash', { command: 'sed -i s/b/B/ b.txt' }, () => writeFileSync(join(dir, 'b.txt'), 'B\n'));
+  const e4 = await next(id, 'relay_tool_changes', e.seq);
+  assert.equal((e4.data as any).id, 'b4');
+  assert.deepEqual((e4.data as any).files.map((f: any) => f.path), ['b.txt']); // c.txt was the MCP call's window
+  turnEnded(id, 'done', false);
 });

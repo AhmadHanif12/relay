@@ -377,6 +377,10 @@ internal fun parseContext(md: String): ContextReport? {
     )
 }
 
+// A command that looks like it writes files: a redirect to a file, sed/perl -i, tee, a script's open(…, 'w'), a patch.
+// ponytail: a fallback label only (no repo, an older event log); it names no files. The server's per-call snapshot
+// (relay_tool_changes) is the evidence. Same pattern as web/src/screens/Chat.tsx WRITES.
+private val WRITES = Regex("""(^|[^\d&>])>>?\s*(?!&|/dev/null)[\w.~/"'$]|\b(sed|perl)\s+(-\w+\s+)*-\w*i|\btee\s|\bopen\([^)]*,\s*['"][wax]|\.write_(text|bytes)\(|\b(git\s+apply|patch\s+-|apply_patch)\b""")
 private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message session",
     "mcp__relay__read_session" to "Read session")
 private val MCP_NAME = Regex("^mcp__(.+?)__(.+)$")
@@ -531,6 +535,11 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                 val i = (d?.get("seq") as? JsonPrimitive)?.longOrNull?.let { changes[it] } ?: continue
                 items[i] = (items[i] as ChatItem.Changes).copy(done = ChangesDone(d.str("action") ?: continue, d.str("commit")))
             }
+            "relay_tool_changes" -> {
+                val i = d.str("id")?.let { tools[it] } ?: continue
+                val c = runCatching { RelayApi.json.decodeFromJsonElement(TurnChanges.serializer(), d!!) }.getOrNull() ?: continue
+                items[i] = (items[i] as ChatItem.Tool).copy(changes = c)
+            }
             "relay_partial_text" -> items += ChatItem.Text(d.str("text").orEmpty())
             "assistant" -> {
                 if (!d.str("parent_tool_use_id").isNullOrEmpty()) continue
@@ -557,7 +566,8 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
                             }
                             if (name == "Write" && "/.claude/plans/" in input.obj.str("file_path").orEmpty()) planFile = input.obj.str("content")
                             tools[id] = items.size
-                            items += ChatItem.Tool(id, toolLabel(name), toolSummary(name, input), pretty.encodeToString(JsonElement.serializer(), input), null)
+                            items += ChatItem.Tool(id, toolLabel(name), toolSummary(name, input), pretty.encodeToString(JsonElement.serializer(), input), null,
+                                writes = name == "Bash" && WRITES.containsMatchIn(input.obj.str("command").orEmpty()))
                         }
                     }
                 }

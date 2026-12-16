@@ -167,6 +167,20 @@ export function ChangesCard({ c, base, sid, cwd, title }: { c: Changes; base: st
   );
 }
 
+/** Files one Bash call changed (relay_tool_changes), inside its tool card: tap one for its diff. */
+export type CallChanges = { root: string; from: string; to: string; files: GitFile[]; truncated?: boolean };
+export function CallFiles({ c, base }: { c: CallChanges; base: string }) {
+  const [file, setFile] = useState<GitFile | null>(null);
+  return (
+    <>
+      <FileList files={c.files} onOpen={setFile} />
+      <Sheet open={!!file} onOpenChange={(o) => !o && setFile(null)} tall title={baseName(file?.path ?? '')}>
+        {file && <DiffView base={base} dir={c.root} path={file.path} from={c.from} to={c.to} />}
+      </Sheet>
+    </>
+  );
+}
+
 /** Uncommitted changes of the session's repo, or of a worktree / folder the user points it at (remembered per session). */
 export function ChangesSheet({ base, session, open, onOpenChange }: { base: string; session: Session; open: boolean; onOpenChange: (o: boolean) => void }) {
   const api = relay(base);

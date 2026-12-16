@@ -40,10 +40,11 @@ function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
   );
 }
 
-function Body({ a, home }: { a: Approval; home?: string }) {
-  const i = a.input ?? {};
+/** A tool call's input as a person reads it: the command, the diff, the path; other tools field by field. */
+export function ToolInput({ tool, input, home }: { tool: string; input: any; home?: string }) {
+  const i = input ?? {};
   const path = (p?: string) => p && <div className="truncate font-mono text-[12px] text-ink">{tilde(p, home)}</div>;
-  switch (a.tool) {
+  switch (tool) {
     case 'Bash': return <><pre className={pre}>{i.command}</pre>{i.description && <p className="text-[13px] text-body">{i.description}</p>}</>;
     case 'Edit': return <>{path(i.file_path)}<Diff old={i.old_string} next={i.new_string} /></>;
     case 'MultiEdit': return <>{path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <Diff key={n} old={e.old_string} next={e.new_string} />)}</>;
@@ -54,7 +55,8 @@ function Body({ a, home }: { a: Approval; home?: string }) {
     case 'Read': case 'Glob': case 'Grep':
       return <>{path(i.file_path ?? i.path)}{i.pattern && <pre className={pre}>{i.pattern}</pre>}</>;
     case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}</div>;
-    default: return <pre className={pre}>{JSON.stringify(i)}</pre>;
+    // Each field on its own line, strings as written (real newlines), the rest as JSON.
+    default: return <pre className={pre}>{Object.entries(i).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`).join('\n')}</pre>;
   }
 }
 
@@ -133,7 +135,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
 
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
         : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
-          : <Body a={a} home={home} />}
+          : <ToolInput tool={a.tool} input={a.input} home={home} />}
 
       {(a.blockedPath || a.reason) && (
         <p className="text-[12.5px] text-muted">
