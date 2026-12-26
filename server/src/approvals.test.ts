@@ -13,7 +13,7 @@ test('a notification offers Allow only when it shows all that would be allowed',
   sessions.create({ id: 'n1', cwd: '/tmp', title: 't', model: 'm', permission_mode: 'default', agent: 'codex', effort: null, compact_window: null });
   let last: Extract<Notice, { kind: 'approval' }> | undefined;
   const off = subscribeNotices((n) => { if (n.kind === 'approval') last = n; });
-  const seen = (tool: string, input: Record<string, unknown>) => { cancelAsk(ask('n1', tool, input, true, () => {})); return last!; };
+  const seen = (tool: string, input: Record<string, unknown>, reason?: string) => { cancelAsk(ask('n1', tool, input, true, () => {}, reason)); return last!; };
 
   const short = seen('Bash', { command: 'npm  test' });
   assert.equal(short.summary, 'Bash: npm test');
@@ -28,5 +28,10 @@ test('a notification offers Allow only when it shows all that would be allowed',
   assert.match(mcp.summary, /me\/site/);
   assert.equal(mcp.simple, true);
   assert.equal(seen('Permissions', { fileSystem: { write: ['/'.padEnd(200, 'x')] } }).simple, false);
+
+  const why = seen('Edit', { file_path: 'a.ts' }, 'This will delete a.ts');
+  assert.match(why.summary, /delete a\.ts/);
+  assert.equal(why.simple, true);
+  assert.equal(seen('MultiEdit', { file_path: 'a, b' }, `9 files: ${'delete x; '.repeat(40)}`).simple, false, 'a cut reason too');
   off();
 });

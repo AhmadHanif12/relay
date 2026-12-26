@@ -7,11 +7,12 @@
 //   codex --remote unix:///tmp/relay-codex.sock
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
-import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
+import { db, sessions, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
+import { mimeOf } from './fsguard.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
@@ -23,13 +24,14 @@ const TOKEN_FILE = join(dataDir, 'codex.token');
 const LISTEN = UNIX ? ['--listen', `unix://${SOCKET}`] : ['--listen', `ws://127.0.0.1:${PORT}`, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE];
 
 // Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a mode change applies to the next one.
+// approvalsReviewer is always stated: left out, the user's Codex config could let Codex's own reviewer approve without asking the phone.
 const WRITE = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
-const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string }> = {
-  plan: { sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'on-request' },
-  default: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'untrusted' },
-  acceptEdits: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request' },
-  auto: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request' },
-  bypassPermissions: { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' },
+const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string; approvalsReviewer: string }> = {
+  plan: { sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  default: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'untrusted', approvalsReviewer: 'user' },
+  acceptEdits: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  auto: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
+  bypassPermissions: { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
 const policy = (mode: string) => POLICY[mode] ?? POLICY.default;
 
@@ -102,11 +104,13 @@ async function open(): Promise<Rpc> {
 }
 
 // ---------------------------------------------------------------- threads
-type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
+type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string>;
+  effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
+const kids = new Map<string, Thread>();             // threadId -> a sub-agent's thread; its `agent` is the tool_use that started it
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
 const asks = new Map<unknown, string>();             // JSON-RPC request id -> Relay approval id
-const planAsks = new Map<string, string>();          // sessionId -> the "plan ready" card waiting after a plan-mode turn
+const cards = new Map<string, string>();             // Relay approval id -> sessionId: cards answered with a message (a plan, an async question)
 
 const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk_session_id; return t ? threads.get(t) : undefined; };
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
@@ -117,14 +121,16 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
   let p = loading.get(s.id);
   if (!p) {
     const { sandbox, approvalPolicy } = policy(s.permission_mode);
-    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy };
+    // The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can fall back if that's refused.
+    // update_plan: Codex's to-do list, off by default for some models; the apps pin it (turn/plan/updated).
+    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
     p = (s.sdk_session_id
       ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
       : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then((r) => {
       if (!s.sdk_session_id) sessions.update(s.id, { sdk_session_id: r.thread.id });
-      return track(s.id, r.thread.id);
+      return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort });
     }).finally(() => loading.delete(s.id));
     loading.set(s.id, p);
   }
@@ -142,10 +148,7 @@ export function track(sessionId: string, threadId: string): Thread {
 export const follow = async (s: Session) => { await load(await connect(), s); };
 
 /** Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown. */
-export async function send(sessionId: string, text: string, images: Image[]) {
-  // A new message answers a waiting "plan ready" card by moving on: it expires.
-  const plan = planAsks.get(sessionId);
-  if (plan) { planAsks.delete(sessionId); cancelAsk(plan); }
+export async function send(sessionId: string, text: string, images: Image[], clientUserMessageId: string = randomUUID()) {
   try {
     const s = sessions.get(sessionId);
     if (!s) return;
@@ -161,14 +164,22 @@ export async function send(sessionId: string, text: string, images: Image[]) {
       ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
       ...picked.map((k) => ({ type: 'skill', name: k.name, path: k.path })),
     ];
-    const clientUserMessageId = randomUUID();
     t.mine.add(clientUserMessageId);
     if (t.turnId) {
       try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: t.turnId, clientUserMessageId }); return; }
       catch { /* the turn ended meanwhile: start a new one */ }
     }
-    const { sandboxPolicy, approvalPolicy } = policy(s.permission_mode);
-    const r = await rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, ...(s.effort ? { effort: s.effort } : {}) });
+    const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(s.permission_mode);
+    // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
+    // mode it is; its settings win over model and effort (null there would drop the effort set in the user's Codex config).
+    const collaborationMode = { mode: s.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: s.model, reasoning_effort: s.effort ?? t.effort ?? null, developer_instructions: null } };
+    const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, collaborationMode,
+      approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(s.effort ? { effort: s.effort } : {}) });
+    const r = await start().catch((e: Error) => {
+      if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
+      noReviewer(t, e.message); // not allowed for this account, or a Codex without it
+      return start();
+    });
     t.turnId ??= r.turn?.id;
   } catch (e) {
     emit(sessionId, 'relay_error', { message: (e as Error).message });
@@ -185,6 +196,7 @@ export async function interrupt(sessionId: string) {
 export async function remove(s: Session) {
   if (!s.sdk_session_id) return;
   threads.delete(s.sdk_session_id);
+  for (const [id, k] of kids) if (k.sessionId === s.id) kids.delete(id);
   await connect().then((rpc) => rpc.call('thread/delete', { threadId: s.sdk_session_id })).catch(() => {});
 }
 
@@ -206,31 +218,37 @@ export async function commands(cwd: string): Promise<Command[]> {
 }
 
 /**
- * Takes the thread back to just before the turn that `text` started (`later`: how many later prompts say the same, so
- * a repeated prompt is counted from the end). Relay's prompts reach Codex with notes around them: containing is enough.
+ * Takes the thread back to just before the turn that a prompt started, found by the id it was sent with (`cid`). Prompts
+ * from before Relay kept that id go by their exact text: `alike` = prompts in the chat saying the same, `later` = those
+ * after this one. Then every one of them must have started a turn, else one was steered and counting could cut the wrong turn.
  * false = no turn starts with it (sent mid-turn, steered into another). Codex keeps no file backups: history only.
  */
-export async function rewindTo(sessionId: string, text: string, later: number): Promise<boolean> {
+export async function rewindTo(sessionId: string, p: { cid?: string; text: string; later: number; alike: number }): Promise<boolean> {
   const s = sessions.get(sessionId);
   if (!s) return false;
   const rpc = await connect();
   const t = await load(rpc, s);
-  const want = text.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1'); // tagged sessions reach Codex as @title
-  let cursor: string | null = null, skip = later;
+  const want = p.text.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').trim(); // tagged sessions reach Codex as @title
+  // Without what Relay puts around a prompt (runner.ts takeNotes, withMentions; attach.ts withFiles).
+  const bare = (x: string) => x.replace(/^\[Relay: [^]*?\]\n\n/, '').replace(/(^|\n\n)(\[Files from my phone, |<relay_context>\n)[^]*$/, '').trim();
+  const found: string[] = []; // turn ids, newest first
+  let cursor: string | null = null;
   do {
     const page: any = await rpc.call('thread/turns/list', { threadId: t.threadId, cursor, limit: 50, sortDirection: 'desc', itemsView: 'summary' });
     for (const turn of page.data ?? []) {
       const first = turn.items?.find((i: any) => i.type === 'userMessage');
       if (!first) continue;
       const said = (first.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n').trim();
-      if (!(said === want || (want && said.includes(want))) || skip-- > 0) continue;
-      // ponytail: thread/revert only (current Codex); threads from before paginated history can't be rewound.
-      await rpc.call('thread/revert', { threadId: t.threadId, beforeTurnId: turn.id });
-      return true;
+      if (p.cid ? first.clientId === p.cid || first.id === p.cid : said === want || bare(said) === want) found.push(turn.id);
     }
     cursor = page.nextCursor ?? null;
-  } while (cursor);
-  return false;
+  } while (cursor && !(p.cid && found.length));
+  if (!found.length) return false;
+  if (!p.cid && found.length !== p.alike) throw new Error("the same message was sent more than once, and Relay can't tell which one this is");
+  // ponytail: thread/revert only (current Codex); threads from before paginated history can't be rewound.
+  await rpc.call('thread/revert', { threadId: t.threadId, beforeTurnId: found[p.cid ? 0 : p.later] });
+  dropCards(sessionId); // a plan or question from the part that's gone
+  return true;
 }
 
 export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean };
@@ -258,14 +276,70 @@ export async function planUsage() {
 
 // ---------------------------------------------------------------- Codex -> Relay events
 const assistant = (t: Thread, content: unknown[]) =>
-  emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
-const toolResult = (t: Thread, id: string, content: string, isError: boolean) =>
-  emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+  emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: t.agent ?? null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
+const toolResult = (t: Thread, id: string, content: string | object[], isError: boolean, parent: string | null = t.agent ?? null) =>
+  emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
 
-/** A unified diff as the old/new pair the apps' Edit view draws: removed lines, then added lines. */
-export function patchInput(changes: { path: string; diff: string; kind?: { type: string } }[]) {
-  const pick = (sign: string) => changes.map((c) => c.diff.split('\n').filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1)).join('\n')).join('\n');
-  return { file_path: changes.map((c) => c.path).join(', '), old_string: pick('-'), new_string: pick('+') };
+// As Claude Code's: the apps get it as a picture from Relay's uploads (db.ts slim), not as base64.
+const image = (media_type: string, data: string) => ({ type: 'image', source: { type: 'base64', media_type, data } });
+/** What an MCP tool returned: its text, plus its images as images. */
+function mcpContent(content: any[]): string | object[] {
+  const text = (c: any): string => c?.text ?? (typeof c?.data === 'string' ? `[${c.mimeType ?? c.type}]` : JSON.stringify(c));
+  const blocks = content.map((c) => (c?.type === 'image' && IMAGE_TYPES[c.mimeType] && typeof c.data === 'string' ? image(c.mimeType, c.data) : { type: 'text', text: text(c) }));
+  return blocks.some((b) => b.type === 'image') ? blocks : content.map(text).join('\n');
+}
+
+/** An image file as a result block, or null (gone, too big, not an image the apps show). */
+function imageFile(path: string) {
+  try {
+    const st = statSync(path);
+    return st.isFile() && st.size < 20e6 && IMAGE_TYPES[mimeOf(path)] ? image(mimeOf(path), readFileSync(path).toString('base64')) : null;
+  } catch { return null; }
+}
+
+/** Codex runs a script as `/bin/bash -lc '<script>'` and shows it shell-quoted: the script alone, when that wrapper is all
+ *  there is and its quoting undoes exactly. Anything else comes back as it was: an approval card must not hide a word. */
+export function unwrapShell(command: string): string {
+  const m = /^(?:\/usr)?\/bin\/(?:ba|z)?sh -lc (.+)$/s.exec(command);
+  let script = '';
+  for (let rest = m?.[1] ?? ''; rest;) {
+    const p = /^'([^']*)'|^"((?:[^"\\$`]|\\[\\"$`])*)"|^([\w@%+=:,./-]+)/.exec(rest);
+    if (!p) return command;
+    script += p[1] ?? p[2]?.replace(/\\(.)/g, '$1') ?? p[3];
+    rest = rest.slice(p[0].length);
+  }
+  return script.trim() ? script : command;
+}
+
+type Change = { path: string; diff: string; kind?: { type: string; move_path?: string | null } };
+const movedTo = (c: Change) => (c.kind?.move_path && c.kind.move_path !== c.path ? c.kind.move_path : undefined);
+
+/** Changes as the old/new pair the apps' Edit view draws: removed lines, then added lines. */
+export function patchInput(changes: Change[]) {
+  const pick = (sign: '-' | '+') => changes.map((c) => {
+    // A new or deleted file comes as its plain text, not as a diff.
+    if (c.kind?.type === 'add' || c.kind?.type === 'delete') return (c.kind.type === 'add') === (sign === '+') ? c.diff.replace(/\n$/, '') : '';
+    // Only what's before the first hunk is a header: a removed "-- note" is a "--- note" line inside one.
+    const lines = c.diff.split('\n');
+    return lines.slice(lines.findIndex((l) => l.startsWith('@@')) + 1).filter((l) => l.startsWith(sign)).map((l) => l.slice(1)).join('\n');
+  }).join('\n');
+  return { file_path: changes.map((c) => (movedTo(c) ? `${c.path} → ${movedTo(c)}` : c.path)).join(', '), old_string: pick('-'), new_string: pick('+') };
+}
+
+/** One file's change as the tool call that shows it. old_path / new_path: a rename's real paths, for trackCalls (runner.ts). */
+function changeCall(c: Change): { name: string; input: Record<string, unknown> } {
+  if (c.kind?.type === 'add') return { name: 'Write', input: { file_path: c.path, content: c.diff } };
+  return { name: 'Edit', input: { ...(c.kind?.type === 'delete' && { title: `delete ${c.path}` }), ...patchInput([c]), ...(movedTo(c) && { old_path: c.path, new_path: movedTo(c) }) } };
+}
+const changeLine = (c: Change) => (movedTo(c) ? `rename ${c.path} to ${movedTo(c)}` : `${{ add: 'create', delete: 'delete' }[c.kind?.type ?? ''] ?? 'edit'} ${c.path}`);
+
+/** The approval card for a patch: one file as its chat row, several as one diff each, with a line that says what happens to which. */
+export function patchCard(changes: Change[]): { name: string; input: Record<string, unknown>; reason?: string } {
+  if (!changes.length) return { name: 'Edit', input: patchInput([]), reason: "Codex didn't say which files this changes." };
+  const [c] = changes;
+  if (changes.length === 1) return { ...changeCall(c), ...((c.kind?.type === 'delete' || movedTo(c)) && { reason: `This will ${changeLine(c)}` }) };
+  const { file_path } = patchInput(changes);
+  return { name: 'MultiEdit', input: { file_path, edits: changes.map((x) => patchInput([x])) }, reason: `${changes.length} files, in this order: ${changes.map(changeLine).join('; ')}` };
 }
 
 /** tool_use blocks for a Codex item, once per item. */
@@ -273,50 +347,106 @@ function use(t: Thread, item: any) {
   if (t.used.has(item.id)) return;
   const block = (id: string, name: string, input: unknown) => ({ type: 'tool_use', id, name, input });
   let blocks: unknown[] = [];
-  if (item.type === 'commandExecution') blocks = [block(item.id, 'Bash', { command: item.command })];
-  else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: any, i: number) => block(`${item.id}:${i}`, c.kind?.type === 'add' ? 'Write' : 'Edit',
-    c.kind?.type === 'add' ? { file_path: c.path, content: patchInput([c]).new_string } : patchInput([c])));
+  if (item.type === 'commandExecution') blocks = [block(item.id, 'Bash', { command: unwrapShell(item.command ?? '') })];
+  else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: Change, i: number) => { const u = changeCall(c); return block(`${item.id}:${i}`, u.name, u.input); });
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
-  else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query })];
+  else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query || item.action?.query || item.action?.queries?.join(', ') || item.action?.url || item.results?.[0]?.url || '' })];
+  else if (item.type === 'imageView') blocks = [block(item.id, 'Read', { file_path: item.path })];
+  else if (item.type === 'imageGeneration') blocks = [block(item.id, 'GenerateImage', {})];
+  else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') blocks = [block(item.id, 'Agent', { description: String(item.prompt ?? '').split('\n')[0].slice(0, 200), prompt: item.prompt ?? '' })];
+  else if (item.type === 'subAgentActivity' && item.kind === 'started') blocks = [block(item.id, 'Agent', { description: item.agentPath ?? '' })];
   else if (item.type === 'dynamicToolCall') blocks = [block(item.id, `mcp__relay__${item.tool}`, item.arguments ?? {})];
   if (!blocks.length) return;
   t.used.add(item.id);
   assistant(t, blocks);
 }
 
-function started(t: Thread, item: any) {
-  t.items.set(item.id, item);
-  if (item.type === 'agentMessage') partial(t.sessionId, { type: 'message_start' });
-  else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
-  else use(t, item);
+/** A sub-agent started (either of the two ways Codex reports it): its thread belongs to this session from here on. Only a
+ *  start counts: a sub-agent's own messages back name the parent's thread the same way. */
+function spawned(t: Thread, item: any) {
+  const ids: string[] = item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds ?? []
+    : item.type === 'subAgentActivity' && item.kind === 'started' ? [item.agentThreadId] : [];
+  for (const id of ids) if (!threads.has(id) && !kids.has(id)) kids.set(id, { sessionId: t.sessionId, threadId: id, agent: item.id, mine: new Set(), items: new Map(), used: new Set() });
 }
 
+/** What a sub-agent does. Its calls are logged under the Agent row that started it, as Claude Code's are: the apps don't
+ *  draw them, but its files aren't credited to the parent's commands. Its turn ending fills in that row, never ends the parent's. */
+function kidNotify(t: Thread, method: string, p: any) {
+  const item = p.item;
+  if (method === 'item/started' || method === 'item/completed') {
+    t.items.set(item.id, item);
+    spawned(t, item);
+    if (method === 'item/completed' || (item.type !== 'fileChange' && item.type !== 'webSearch')) use(t, item); // an edit once it's made: it may wait long for an approval
+    if (method === 'item/completed' && item.type === 'agentMessage' && item.text?.trim()) t.lastText = item.text;
+    if (method === 'item/completed' && item.type === 'commandExecution') toolResult(t, item.id, '', false);
+  } else if (method === 'turn/completed') {
+    const s = p.turn?.status;
+    toolResult(t, t.agent!, s === 'completed' ? t.lastText ?? '' : p.turn?.error?.message ?? s ?? 'failed', s !== 'completed', null);
+    t.items.clear(); t.used.clear(); t.lastText = undefined;
+  }
+}
+
+function started(t: Thread, item: any) {
+  spawned(t, item);
+  t.items.set(item.id, item);
+  if (item.type === 'agentMessage' || item.type === 'plan') partial(t.sessionId, { type: 'message_start' });
+  else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
+  else if (item.type !== 'webSearch') use(t, item); // a search's query comes only with its results: its row too
+}
+
+const NO_NETWORK = /could ?n[o']t resolve host|name resolution|name or service not known|network is unreachable|ENOTFOUND|EAI_AGAIN|ENETUNREACH/i;
 function completed(t: Thread, item: any) {
   t.items.set(item.id, item);
+  spawned(t, item);
   switch (item.type) {
+    case 'collabAgentToolCall':
+      if (item.tool === 'spawnAgent' && item.status !== 'completed') { use(t, item); toolResult(t, item.id, "The sub-agent didn't start", true); } // else its own turn fills the row in
+      return;
     case 'userMessage': {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
       // Typed on another client attached to this thread (a laptop running `codex --remote`).
       const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
-      if (text) emit(t.sessionId, 'relay_prompt', { text, from: 'user' });
+      dropCards(t.sessionId);
+      if (text) emit(t.sessionId, 'relay_prompt', { text, from: 'user', cid: item.clientId ?? item.id });
       return;
     }
     case 'agentMessage':
       if (item.text?.trim()) { t.lastText = item.text; assistant(t, [{ type: 'text', text: item.text }]); }
+      // Asked without waiting: the turn ends, or carries on meanwhile. The answer goes back as a message.
+      if (item.questions?.length) card(t.sessionId, 'AskUserQuestion', { questions: item.questions.map((q: any) => ({ question: q.title, header: '', multiSelect: false, options: (q.options ?? []).map((label: string) => ({ label })) })) });
+      return;
+    case 'plan': // plan mode's answer; the card comes when the turn ends
+      if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }
       return;
     case 'commandExecution':
       use(t, item);
+      if (item.exitCode && !t.toldNoNetwork && sessions.get(t.sessionId)?.permission_mode === 'default' && NO_NETWORK.test(item.aggregatedOutput ?? '')) {
+        t.toldNoNetwork = true;
+        emit(t.sessionId, 'relay_error', { message: "Codex's sandbox has no network in this mode, even for a command you allowed. In Auto edits or Auto, Codex can ask to run it outside the sandbox; Bypass has no sandbox." });
+      }
       return toolResult(t, item.id, item.aggregatedOutput ?? '', item.status !== 'completed' || (item.exitCode ?? 0) !== 0);
     case 'fileChange':
       use(t, item);
-      (item.changes ?? []).forEach((c: any, i: number) => toolResult(t, `${item.id}:${i}`, item.status === 'completed' ? `${c.kind?.type ?? 'update'} ${c.path}` : item.status, item.status !== 'completed'));
+      (item.changes ?? []).forEach((c: any, i: number) => toolResult(t, `${item.id}:${i}`, item.status === 'completed' ? changeLine(c) : item.status, item.status !== 'completed'));
       return;
     case 'mcpToolCall':
       use(t, item);
-      return toolResult(t, item.id, item.error?.message ?? (item.result?.content ?? []).map((c: any) => c?.text ?? JSON.stringify(c)).join('\n'), !!item.error);
+      return toolResult(t, item.id, item.error?.message ?? mcpContent(item.result?.content ?? []), !!item.error || item.status === 'failed'); // failed by the tool itself: no error, its words are the content
     case 'webSearch':
       use(t, item);
-      return toolResult(t, item.id, '', false);
+      return toolResult(t, item.id, (item.results ?? []).map((r: any) => [r?.title, r?.url, r?.snippet].filter(Boolean).join('\n')).join('\n\n'), false);
+    case 'imageView': {
+      use(t, item);
+      const img = imageFile(item.path);
+      return toolResult(t, item.id, img ? [img] : item.path, false);
+    }
+    case 'imageGeneration': {
+      use(t, item);
+      // Codex keeps the file in its own folder, which Relay doesn't share files from: the picture itself goes in the chat.
+      const img = item.result ? image('image/png', item.result) : item.savedPath ? imageFile(item.savedPath) : null;
+      const text = [item.failure?.type === 'usageLimitExceeded' ? 'The image limit of your plan is reached' : item.failure?.type, item.revisedPrompt, item.savedPath && `Saved as ${item.savedPath}`].filter(Boolean).join('\n\n');
+      return toolResult(t, item.id, [...(img ? [img] : []), { type: 'text', text }], item.status !== 'completed' || !!item.failure);
+    }
     case 'dynamicToolCall':
       use(t, item);
       return toolResult(t, item.id, (item.contentItems ?? []).map((c: any) => c?.text ?? '').join('\n'), item.success === false);
@@ -340,37 +470,79 @@ function finish(t: Thread, turn: any) {
   const usage = turnUsage(t.usage?.total, t.usageAtStart);
   emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
-  const planned = turn.status === 'completed' && sessions.get(t.sessionId)?.permission_mode === 'plan' ? t.lastText?.trim() : undefined;
+  const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   turnEnded(t.sessionId, t.lastText, failed);
-  t.lastText = undefined;
-  if (planned) offerPlan(t.sessionId, planned);
+  t.lastText = t.plan = undefined;
+  if (planned) card(t.sessionId, 'ExitPlanMode', { plan: planned });
 }
 
-/** Codex has no ExitPlanMode tool: after a plan-mode turn, its answer becomes the same "plan ready" card Claude's gets. */
-function offerPlan(sessionId: string, plan: string) {
-  planAsks.set(sessionId, ask(sessionId, 'ExitPlanMode', { plan }, false, (a) => {
-    planAsks.delete(sessionId);
+/** A card answered with a message, as Codex isn't waiting for a reply: its plan (the same "plan ready" card Claude's
+ *  gets) or a question it asked in passing. id: one from before a restart, still in the chat. */
+function card(sessionId: string, tool: string, input: Record<string, any>, id?: string) {
+  const aid = ask(sessionId, tool, { ...input, async: true }, false, (a) => {
+    cards.delete(aid);
+    if (tool === 'AskUserQuestion') {
+      const said = a.decision === 'deny' ? [] : input.questions.map((q: any) => a.answers?.[q.question]?.trim() && `${q.question}\n${a.answers[q.question].trim()}`).filter(Boolean);
+      if (said.length) sendPrompt(sessionId, said.join('\n\n'));
+      return;
+    }
     if (a.decision === 'deny') { if (a.message?.trim()) sendPrompt(sessionId, a.message.trim()); return; } // keep planning, with the user's notes
     const mode = a.mode && a.mode !== 'plan' ? a.mode : 'acceptEdits';
     sessions.update(sessionId, { permission_mode: mode });
     emit(sessionId, 'relay_settings', { permission_mode: mode });
     sendPrompt(sessionId, 'The plan is approved. Go ahead and implement it.');
-  }));
+  }, undefined, id);
+  cards.set(aid, sessionId);
+}
+/** Something the user typed answers a waiting plan or question by moving on (a sub-session's report doesn't). */
+export function dropCards(sessionId: string) {
+  for (const [aid, sid] of cards) if (sid === sessionId) { cards.delete(aid); cancelAsk(aid); }
+}
+
+/** At startup: the cards still open when Relay stopped can be answered again (nothing in Codex waits on them). */
+export function restoreCards() {
+  const open = db.prepare(`SELECT e.session_id AS sid, e.json FROM sessions s JOIN events e ON e.session_id = s.id AND e.type = 'relay_approval'
+    WHERE s.agent = 'codex' AND s.archived = 0 AND json_extract(e.json, '$.input.async') = 1 AND NOT EXISTS (SELECT 1 FROM events x WHERE x.session_id = s.id AND x.seq > e.seq
+      AND (x.type IN ('relay_prompt', 'relay_rewind') OR (x.type = 'relay_approval_result' AND json_extract(x.json, '$.id') = json_extract(e.json, '$.id'))))`).all() as { sid: string; json: string }[];
+  for (const r of open) { const d = JSON.parse(r.json); card(r.sid, d.tool, d.input, d.id); }
+}
+
+/** Codex's reviewer can't be used: Auto asks the user from here on, until this thread is loaded again. */
+function noReviewer(t: Thread, why: string) {
+  t.noReviewer = true;
+  emit(t.sessionId, 'relay_error', { message: `Codex's automatic review isn't available, so Auto asks you instead. ${why}` });
+}
+/** A review that broke (not one that judged: that names a risk) refuses the action. This turn asks the user too, and Codex is told to try again. */
+async function reviewFailed(t: Thread, turnId: string, why: string) {
+  noReviewer(t, why);
+  try {
+    await (await connect()).call('turn/settings/update', { threadId: t.threadId, turnId, approvalsReviewer: 'user' });
+    if (t.turnId === turnId) await send(t.sessionId, 'Automatic approval review is unavailable, so approval requests now go to the user. Request the refused action again if it is still needed.', []);
+  } catch { /* the turn ended, or an older Codex: the next turn asks */ }
 }
 
 export function onNotify(method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
+  const kid = kids.get(p.threadId);
+  if (kid) return kidNotify(kid, method, p);
   if (!t) return;
   switch (method) {
     case 'turn/started':
-      t.turnId = p.turn?.id; t.lastText = undefined; t.usageAtStart = t.usage?.total;
+      t.turnId = p.turn?.id; t.lastText = t.plan = undefined; t.usageAtStart = t.usage?.total;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
       return;
     case 'item/started': return started(t, p.item);
+    case 'item/plan/delta':
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
     case 'item/completed': return completed(t, p.item);
+    case 'item/autoApprovalReview/completed':
+      if (!t.noReviewer && ['denied', 'timedOut'].includes(p.review?.status) && !p.review.riskLevel) void reviewFailed(t, p.turnId, p.review.rationale ?? '');
+      return;
     case 'thread/tokenUsage/updated': t.usage = p.tokenUsage; return;
+    case 'turn/plan/updated': // the whole list each time
+      emit(t.sessionId, 'relay_plan', { steps: (p.plan ?? []).map((x: any) => ({ content: x.step, status: x.status === 'inProgress' ? 'in_progress' : x.status })), n: 0 });
+      return;
     case 'turn/completed': return finish(t, p.turn ?? {});
   }
 }
@@ -379,20 +551,23 @@ export function onNotify(method: string, p: any) {
 const decision = (a: Answer) => (a.decision === 'deny' ? 'decline' : a.always ? 'acceptForSession' : 'accept');
 
 export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
-  const t = p.threadId ? threads.get(p.threadId) : undefined;
+  const t = threads.get(p.threadId) ?? kids.get(p.threadId);
   if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
-  const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown) =>
+  const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown, reason?: string) =>
     asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => {
       asks.delete(id);
       rpc.reply(id, answer(a));
       // Codex's decline carries no text: the reason the user typed goes in as a message to the running turn.
-      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined that. ${a.message.trim()}`, []);
-    }));
+      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined ${t.agent ? 'what the sub-agent asked for' : 'that'}. ${a.message.trim()}`, []);
+    }, [t.agent && 'Asked by a sub-agent', reason].filter(Boolean).join(' · ') || undefined));
   switch (method) {
     case 'item/commandExecution/requestApproval':
-      return go('Bash', { command: p.command ?? '', ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
-    case 'item/fileChange/requestApproval':
-      return go('Edit', patchInput(t.items.get(p.itemId)?.changes ?? []), true, (a) => ({ decision: decision(a) }));
+      return go('Bash', { command: unwrapShell(p.command ?? ''), ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
+    case 'item/fileChange/requestApproval': {
+      const card = patchCard(t.items.get(p.itemId)?.changes ?? []);
+      const why = [card.reason, p.reason, p.grantRoot && `It also asks to write anywhere under ${p.grantRoot} for the rest of the session.`].filter(Boolean).join(' · ');
+      return go(card.name, card.input, true, (a) => ({ decision: decision(a) }), why || undefined);
+    }
     case 'item/tool/requestUserInput': {
       const qs: any[] = p.questions ?? [];
       return go('AskUserQuestion', { questions: qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: q.options ?? [] })) }, false,
@@ -409,10 +584,16 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       // Relay's own tools (start_session, message_session, read_session), run for this session.
       return void relayTool(t.sessionId, p.tool, p.arguments).catch((e) => ({ text: String((e as Error)?.message ?? e), isError: true }))
         .then((r) => rpc.reply(id, { contentItems: [{ type: 'inputText', text: r.text }], success: !r.isError }));
-    case 'mcpServer/elicitation/request':
+    case 'mcpServer/elicitation/request': {
+      // Codex asks this way whether an MCP tool may run (an empty form, the call in _meta): an approval like any other.
+      const m = p._meta;
+      if (m?.codex_approval_kind === 'mcp_tool_call' && m.tool_name && !Object.keys(p.requestedSchema?.properties ?? {}).length)
+        return go(`mcp__${p.serverName}__${m.tool_name}`, m.tool_params ?? {}, [m.persist].flat().includes('session'),
+          (a) => (a.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: a.always ? { persist: 'session' } : null }));
       // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
       emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
       return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+    }
     default:
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
       return rpc.reply(id, undefined, { code: -32601, message: `Relay does not handle ${method}` });
@@ -428,4 +609,5 @@ function lost() {
     turnEnded(t.sessionId, t.lastText, true);
   }
   threads.clear();
+  kids.clear();
 }

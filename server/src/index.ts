@@ -752,6 +752,7 @@ const kept = (() => { try { return JSON.parse(readFileSync(KEPT, 'utf8')) as { w
 rmSync(KEPT, { force: true });
 if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
 stopLostTasks();
+codex.restoreCards();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);
