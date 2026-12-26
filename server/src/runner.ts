@@ -996,8 +996,8 @@ const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never
 
 /** Apply new settings to the running CLI, if any; the DB row is the source of truth for the next start. */
 export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null; speed?: string | null }) {
-  // Codex takes a mode with each turn: a turn begun under a looser one is stopped before the chat shows the new one.
-  if (p.permission_mode && sessions.get(sessionId)?.agent === 'codex') await codex.modeChanged(sessionId, p.permission_mode);
+  // A Codex turn begun under a looser mode is stopped before the chat shows the new one.
+  if (sessions.get(sessionId)?.agent === 'codex') await codex.changed(sessionId, p);
   const q = runners.get(sessionId)?.q;
   if (q) {
     if (p.model) await q.setModel(p.model);

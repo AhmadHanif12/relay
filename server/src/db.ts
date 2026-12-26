@@ -128,6 +128,8 @@ export const sessions = {
     const on = db.prepare(`UPDATE sessions SET archived = 0 WHERE archived = 2 AND host_id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(open)).changes;
     return { archived: off.length, unarchived: Number(on) };
   },
+  /** Archived or not in Codex on the computer: as with the desktop app's, only what was archived there comes back. */
+  mirror: (id: string, off: boolean) => db.prepare(`UPDATE sessions SET archived = ? WHERE id = ? AND archived = ?`).run(off ? 2 : 0, id, off ? 0 : 2),
   /** Not a user-visible change, so updated_at stays. */
   setFamily: (id: string, host: string | null, parentHost: string | null) => db.prepare(`UPDATE sessions SET host_id = COALESCE(?, host_id), parent_host = COALESCE(?, parent_host) WHERE id = ?`).run(host, parentHost, id),
   /** Desktop sub-sessions -> the Relay session of the desktop session that started them. Not parent_id: that one is Relay's own (reports, cascades). */

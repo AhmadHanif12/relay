@@ -1,6 +1,7 @@
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, sessions } from './db.js';
+import { isShared } from './codex.js';
 import { holdGoals } from './loops.js';
 import { bgTasks, isLive } from './runner.js';
 
@@ -30,8 +31,8 @@ export function watchForUpdate(log: (msg: string) => void, everyMs = 10_000) {
   rmSync(FLAG, { force: true }); // we are the new version
   let idle = 0;
   const check = () => {
-    if (supervised && existsSync(FLAG)) holdGoals(); // else its turns follow each other for days
-    const busy = busySessions().length;
+    if (supervised && existsSync(FLAG) && !isShared()) holdGoals(); // else its turns follow each other for days
+    const busy = busySessions().filter((s) => !(s.agent === 'codex' && isShared())).length; // Codex's shared server doesn't stop with Relay
     // Installers read this: drain = this server restarts itself when idle; busy = what an update would interrupt.
     try { writeFileSync(STATE, JSON.stringify({ pid: process.pid, busy, drain: supervised, pending: existsSync(FLAG), at: Date.now() })); } catch {}
     const r = tick(idle, busy, existsSync(FLAG));

@@ -248,6 +248,25 @@ it('Stop right after sending still stops: before the turn is asked for, and befo
   await until('stopped', () => b.thread.turns[0].status === 'interrupted');
 });
 
+it('a thread set up in a terminal keeps its settings: only what is changed here goes along, and changes there show here', async () => {
+  const { id, thread } = session('acceptEdits');
+  await codex.loadThread(sessions.get(id)!);
+  const there = { model: 'gpt-5', modelProvider: 'openai', effort: 'medium', serviceTier: null, approvalPolicy: 'never', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly', networkAccess: false }, collaborationMode: { mode: 'default', settings: { developer_instructions: 'mine' } } };
+  fake.say('thread/settings/updated', { threadId: thread.id, threadSettings: there });
+  await until('the chat follows', () => sessions.get(id)!.permission_mode === 'default');
+  await codex.send(id, 'a', []); fake.end(thread);
+  await until('over', () => data(id, 'result').length);
+  assert.deepEqual(Object.keys(starts(thread)[0]).sort(), ['clientUserMessageId', 'input', 'threadId']);
+  sessions.update(id, { effort: 'high' }); await applySettings(id, { effort: 'high' });
+  const set = () => fake.calls.filter((c) => c.method === 'thread/settings/update' && c.params.threadId === thread.id).map((c) => c.params);
+  assert.deepEqual(set(), [{ threadId: thread.id, effort: 'high', collaborationMode: { mode: 'default', settings: { model: 'gpt-5', reasoning_effort: 'high', developer_instructions: 'mine' } } }]);
+  await setMode(id, 'plan');
+  assert.deepEqual([set()[1].sandboxPolicy.type, set()[1].approvalPolicy, set()[1].collaborationMode.mode], ['readOnly', 'on-request', 'plan']);
+  const view = (over: object) => codex.viewOf({ ...there, ...over }, []).permission_mode, write = { type: 'workspaceWrite' };
+  assert.deepEqual([view({}), view({ sandboxPolicy: write }), view({ sandboxPolicy: write, approvalPolicy: 'untrusted' }), view({ sandboxPolicy: write, approvalsReviewer: 'auto_review' }),
+    view({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'on-request', collaborationMode: { mode: 'plan' } })], ['default', 'acceptEdits', 'default', 'auto', 'bypassPermissions']);
+});
+
 it('Model default names the model\'s own effort', async () => {
   const { id, thread } = session();
   sessions.update(id, { effort: 'high' });

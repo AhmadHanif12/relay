@@ -341,7 +341,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           <motion.span layoutId={`title-${m.id}-${id}`} className="w-full truncate text-[15px] font-semibold">{session?.title ?? ' '}</motion.span>
           <span className="flex w-full items-center gap-1.5 text-xs text-muted">
             <ConnDot connected={connected} connects={connects} />
-            {session?.bridge && <BridgeTag b={session.bridge} />}
+            {session?.bridge && <BridgeTag b={session.bridge} who={agentName(session.agent)} />}
             <span className="truncate">{session ? `${tilde(session.cwd, home)} · ${modelLabel(models, session.model)}${session.effort ? ` ${session.effort}` : ''}${session.speed ? ` ${speedLabel(session.speed).toLowerCase()}` : ''} · ${modeLabel(session.permission_mode)}` : ''}</span>
             {session && <span className="shrink-0 rotate-90 scale-75"><Icon.Chevron /></span>}
           </span>
@@ -426,11 +426,11 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
 }
 
 /** Open on the computer: what you send runs there. Amber while its Claude Code isn't answering (asleep): it waits. */
-function BridgeTag({ b }: { b: NonNullable<Session['bridge']> }) {
+function BridgeTag({ b, who }: { b: NonNullable<Session['bridge']>; who: string }) {
   const where = b.surface === 'desktop' ? 'Desktop' : b.surface === 'vscode' ? 'VS Code' : 'Terminal';
   return (
     <span title={b.offline ? `Open in ${bridgeWhere(b)}, which isn't answering right now. What you send waits and runs there when it's back.`
-      : b.by === 'computer' ? `Claude in ${bridgeWhere(b)} is working on a prompt typed on your computer. What you send now waits for it, or joins it.`
+      : b.by === 'computer' ? `${who} in ${bridgeWhere(b)} is working on a prompt typed on your computer. What you send now waits for it, or joins it.`
       : `Live in ${bridgeWhere(b)} on your computer: what you send runs there.${b.away ? ' Away: its approvals come here.' : ''}`}
       className={cn('shrink-0 rounded-full px-1.5 py-px text-[10.5px] font-semibold', b.offline ? 'bg-amber-tint text-amber' : 'bg-ok-tint text-ok')}>
       {b.offline ? 'Waiting' : b.by === 'computer' ? 'Busy' : 'Live'} · {where}
