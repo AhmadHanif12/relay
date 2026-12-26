@@ -9,6 +9,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import app.relay.data.ChatItem
 import app.relay.data.approvalLine
+import app.relay.data.codeLines
 import app.relay.data.expired
 import app.relay.data.tilde
 import app.relay.data.toolLabel
@@ -118,26 +121,23 @@ private fun DecidedLine(a: ChatItem.Approval, expired: Boolean) {
 private fun Title(text: String, sub: String? = null) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Amber))
-        Text(text, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Relay.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false))
+        Text(text, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Relay.Ink, modifier = Modifier.weight(1f, fill = false))
         if (sub != null) Text(sub, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
+/** All of [text], scrolling inside a short box so the buttons stay close by. */
 @Composable
-private fun MonoBlock(text: String, maxLines: Int = 14) {
-    val shown = text.lines().let { l -> if (l.size > maxLines) (l.take(maxLines) + "…").joinToString("\n") else text }
-    Text(shown, Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 10.dp, vertical = 8.dp),
-        style = Type.code.copy(fontSize = 12.sp, color = Relay.Body))
-}
+private fun MonoBlock(text: String) = Lines(remember(text) { codeLines(text, 0) })
 
+/** Lazy: a 1 MB file is as cheap as a short one. */
 @Composable
-private fun Diff(old: String, new: String) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(vertical = 4.dp)) {
-        // ponytail: whole old block red, whole new block green (no line diffing); cap keeps a huge edit compact.
-        fun lines(s: String) = s.lines().let { if (it.size > 10) it.take(10) + "…" else it }
-        lines(old).forEach { Text("- $it", Modifier.fillMaxWidth().background(Relay.BadTint).padding(horizontal = 10.dp), style = Type.code.copy(fontSize = 12.sp, color = Relay.Bad)) }
-        lines(new).forEach { Text("+ $it", Modifier.fillMaxWidth().background(Relay.OkTint).padding(horizontal = 10.dp), style = Type.code.copy(fontSize = 12.sp, color = Relay.Ok)) }
+private fun Lines(lines: List<Pair<Int, String>>) {
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper), contentPadding = PaddingValues(vertical = 8.dp)) {
+        items(lines) { (k, l) ->
+            Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
+                style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; else -> Relay.Body }))
+        }
     }
 }
 
@@ -153,20 +153,21 @@ private fun ToolBody(a: ChatItem.Approval, home: String?, onAnswer: suspend (Jso
             inp.str("description")?.let { Text(it, style = Type.small) }
         }
         "Edit", "MultiEdit" -> {
-            path?.let { Text(tilde(it, home), style = Type.path, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            val edits = inp.arr("edits")?.toList() ?: listOf(inp)
-            edits.take(4).forEach { Diff(it.str("old_string").orEmpty(), it.str("new_string").orEmpty()) }
-            if (edits.size > 4) Text("+${edits.size - 4} more edits", style = Type.small)
+            path?.let { Text(tilde(it, home), style = Type.path) }
+            // ponytail: whole old block red, whole new block green (no line diffing).
+            Lines(remember(inp) {
+                (inp.arr("edits")?.toList() ?: listOf(inp)).flatMap { codeLines(it.str("old_string").orEmpty(), -1) + codeLines(it.str("new_string").orEmpty(), 1) }
+            })
         }
         "Write" -> {
-            path?.let { Text(tilde(it, home), style = Type.path, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            MonoBlock(inp.str("content").orEmpty(), maxLines = 12)
+            path?.let { Text(tilde(it, home), style = Type.path) }
+            MonoBlock(inp.str("content").orEmpty())
         }
-        "Read", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit" -> MonoBlock(listOfNotNull(
-            inp.str("pattern"), (inp.str("file_path") ?: inp.str("path") ?: inp.str("notebook_path"))?.let { tilde(it, home) },
+        "Read", "Glob", "Grep", "WebFetch", "WebSearch" -> MonoBlock(listOfNotNull(
+            inp.str("pattern"), path?.let { tilde(it, home) },
             inp.str("url"), inp.str("query"), inp.str("prompt")?.takeIf { a.tool == "WebFetch" },
         ).joinToString("\n").ifEmpty { inp.toString() })
-        else -> MonoBlock(inp.toString(), maxLines = 10)
+        else -> MonoBlock(readable(inp.toString()))
     }
     a.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = Type.small) }
     a.blockedPath?.let { Text("Outside the project folder: ${tilde(it, home)}", style = Type.small) }

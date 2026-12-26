@@ -1032,7 +1032,7 @@ private fun ChatSkeleton() {
 
 private val prettyJson = Json { prettyPrint = true }
 /** A tool's input as a person reads it: a command as written, other tools field by field, strings with their real newlines. */
-private fun readable(s: String): String {
+internal fun readable(s: String): String {
     val o = runCatching { Json.parseToJsonElement(s) }.getOrNull() as? JsonObject ?: return s
     fun text(v: JsonElement) = (v as? JsonPrimitive)?.takeIf { it.isString }?.content ?: prettyJson.encodeToString(JsonElement.serializer(), v)
     o["command"]?.let { c -> return text(c) + (o["description"]?.let { "\n\n# " + text(it) } ?: "") }

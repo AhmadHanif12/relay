@@ -68,11 +68,14 @@ const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
 function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean): Notice {
   const title = sessions.get(sessionId)?.title ?? 'Session';
   const q = input.questions?.[0]?.question;
-  const arg = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0] ?? '';
+  // A tool none of these fit (MCP, a permission request): its whole input, so Allow is never offered on a bare name.
+  const named = tool.startsWith('mcp__') ? undefined : input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0];
+  const arg = String(named ?? (Object.keys(input).length ? JSON.stringify(input) : '')).replace(/\s+/g, ' ');
   const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
-    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
-    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' }; // simple = Allow/Deny right from the notification
+    summary: `${label}${arg ? `: ${arg.length > 160 ? `${arg.slice(0, 160)}…` : arg}` : ''}`,
+    // simple = Allow/Deny right from the notification; cut text gets Open instead (the apps' other choice).
+    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && arg.length <= 160 };
 }
 
 /** Push-based async iterable feeding prompts into a long-lived streaming query. */

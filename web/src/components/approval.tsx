@@ -43,18 +43,15 @@ function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
 /** A tool call's input as a person reads it: the command, the diff, the path; other tools field by field. */
 export function ToolInput({ tool, input, home }: { tool: string; input: any; home?: string }) {
   const i = input ?? {};
-  const path = (p?: string) => p && <div className="truncate font-mono text-[12px] text-ink">{tilde(p, home)}</div>;
+  const path = (p?: string) => p && <div className="font-mono text-[12px] break-all text-ink">{tilde(p, home)}</div>;
   switch (tool) {
     case 'Bash': return <><pre className={pre}>{i.command}</pre>{i.description && <p className="text-[13px] text-body">{i.description}</p>}</>;
     case 'Edit': return <>{path(i.file_path)}<Diff old={i.old_string} next={i.new_string} /></>;
     case 'MultiEdit': return <>{path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <Diff key={n} old={e.old_string} next={e.new_string} />)}</>;
-    case 'Write': {
-      const lines = String(i.content ?? '').split('\n');
-      return <>{path(i.file_path)}<pre className={pre}>{lines.slice(0, 12).join('\n')}{lines.length > 12 && `\n… ${lines.length - 12} more lines`}</pre></>;
-    }
+    case 'Write': return <>{path(i.file_path)}<pre className={pre}>{i.content}</pre></>;
     case 'Read': case 'Glob': case 'Grep':
       return <>{path(i.file_path ?? i.path)}{i.pattern && <pre className={pre}>{i.pattern}</pre>}</>;
-    case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}</div>;
+    case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}{i.prompt && <pre className={cn(pre, 'mt-2')}>{i.prompt}</pre>}</div>;
     // Each field on its own line, strings as written (real newlines), the rest as JSON.
     default: return <pre className={pre}>{Object.entries(i).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`).join('\n')}</pre>;
   }
@@ -135,13 +132,11 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
 
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
         : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
-          : <ToolInput tool={a.tool} input={a.input} home={home} />}
+          // Many edits scroll in here, so the buttons stay a short way down.
+          : <div className="flex max-h-[50dvh] flex-col gap-2.5 overflow-y-auto [&>*]:shrink-0"><ToolInput tool={a.tool} input={a.input} home={home} /></div>}
 
-      {(a.blockedPath || a.reason) && (
-        <p className="text-[12.5px] text-muted">
-          {a.blockedPath ? `Outside the project folder: ${tilde(a.blockedPath, home)}` : a.reason}
-        </p>
-      )}
+      {a.reason && <p className="text-[12.5px] break-words text-muted">{a.reason}</p>}
+      {a.blockedPath && <p className="text-[12.5px] break-all text-muted">Outside the project folder: {tilde(a.blockedPath, home)}</p>}
 
       {a.tool === 'AskUserQuestion' ? null : why !== null ? reasonField : plan ? (
         <div className="flex flex-col gap-2">

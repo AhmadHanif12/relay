@@ -269,6 +269,12 @@ fun diffKind(line: String) = when {
     else -> 0
 }
 
+/** [text] as rows for a lazy list, marked "- "/"+ " for [kind] -1/1. A very long line is split: one row of 1 MB would stall layout. */
+fun codeLines(text: String, kind: Int): List<Pair<Int, String>> {
+    val mark = when (kind) { 1 -> "+ "; -1 -> "- "; else -> "" }
+    return text.lines().flatMap { l -> if (l.isEmpty()) listOf(mark.ifEmpty { " " }) else l.chunked(2000).mapIndexed { i, c -> if (i == 0) mark + c else c } }.map { kind to it }
+}
+
 private val LOCAL_LINK = Regex("^https?://(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\]):(\\d{1,5})([/?][^#]*)?(#.*)?$", RegexOption.IGNORE_CASE)
 /** A link to a dev server on the computer: (port, its path+query+fragment as written, "" if none), or null. */
 fun localLink(url: String): Pair<Int, String>? {
