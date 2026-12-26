@@ -822,6 +822,8 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
   const patch = useSessionPatch(base, session);
+  // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.
+  const resume = session.resume !== undefined ? session.resume : session.sdk_session_id && session.agent !== 'codex' ? `cd "${session.cwd}"; claude --resume ${session.sdk_session_id}` : null;
   const set = (b: Settings & { title?: string }) => { buzz(10); patch.mutate(b); setView('main'); };
   const pickModel = (m: string) => {
     if (m === session.model) return setView('main');
@@ -853,10 +855,10 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
                 <PickerRow label="Compact conversation" value="" hint="Summarize earlier messages to free up context"
                   onClick={async () => { await relay(base).prompt(session.id, '/compact').catch((e) => toast.error((e as Error).message)); onOpenChange(false); }} />
               </div>
-              {session.sdk_session_id && <section className="flex flex-col gap-2">
+              {resume && <section className="flex flex-col gap-2">
                 <h2 className="section-label">Continue on your computer</h2>
-                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.</p>
-                <CodeBox cmd={`cd "${session.cwd}"; ${session.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${session.sdk_session_id}`}
+                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. {session.agent === 'codex' ? 'It joins the same live chat: what you say there shows here, and the other way round.' : "Use one place at a time so the two don't drift apart."}</p>
+                <CodeBox cmd={resume}
                   alsoComputer={() => relay(base).copyResume(session.id)} />
               </section>}
               <UsageCard base={base} open={open} agent={session.agent ?? 'claude'} />

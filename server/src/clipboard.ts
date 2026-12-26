@@ -2,6 +2,20 @@ import { spawn } from 'node:child_process';
 
 // Put text on this computer's clipboard, so a command sent from the phone is ready to paste in a terminal here.
 
+/**
+ * What to type in a terminal here to go on with a session; null = not possible.
+ * Codex allows a conversation one writer, and that's Relay's Codex server while Relay has it loaded: the terminal joins
+ * that server, so both show the same live conversation.
+ * ponytail: not on Windows, where that server listens on a port and needs a token handed over in the environment.
+ */
+export function resumeCommand(s: { agent: string; cwd: string; sdk_session_id: string | null }, codexSocket: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (!s.sdk_session_id) return null;
+  const win = platform === 'win32';
+  const q = (p: string) => (win ? `"${p}"` : `'${p.replaceAll("'", `'\\''`)}'`);
+  if (s.agent !== 'codex') return `cd ${q(s.cwd)}; claude --resume ${s.sdk_session_id}`;
+  return win ? null : `cd ${q(s.cwd)}; codex resume --remote ${q(`unix://${codexSocket}`)} ${s.sdk_session_id}`;
+}
+
 // Windows: the boot task runs Relay as S4U in session 0, whose clipboard isn't the desktop's. From there a one-shot
 // Interactive task (as this user, no admin needed) sets it in the logged-in session instead.
 // ponytail: not tried on Windows yet; the temp task flashes a hidden PowerShell for a moment.

@@ -138,6 +138,9 @@ export function track(sessionId: string, threadId: string): Thread {
   return t;
 }
 
+/** Loads a session's thread, so what a terminal joined to this server says in it reaches the chat too. */
+export const follow = async (s: Session) => { await load(await connect(), s); };
+
 /** Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown. */
 export async function send(sessionId: string, text: string, images: Image[]) {
   // A new message answers a waiting "plan ready" card by moving on: it expires.

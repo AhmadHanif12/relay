@@ -28,6 +28,7 @@ data class Session(
     val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
     val agent: String = "claude",            // claude | codex
     @SerialName("sdk_session_id") val sdkSessionId: String? = null,
+    val resume: String? = "",                // GET /api/sessions/:id: the terminal command that continues it there; null = can't, "" = older server
     val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
     val wf: Int = 0,                         // of those, workflows
     val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there

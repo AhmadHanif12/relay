@@ -644,12 +644,15 @@ private fun SettingsSheet(
                 }
             }
             // Same conversation in a terminal on the computer: the CLI resumes it by its own id.
-            s.sdkSessionId?.let { sid ->
+            // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.
+            val codex = s.agent == "codex"
+            (if (s.resume != "") s.resume else s.sdkSessionId?.takeIf { !codex }?.let { "cd \"${s.cwd}\"; claude --resume $it" })?.let { cmd ->
                 SectionLabel("Continue on your computer", Modifier.padding(top = 10.dp))
                 Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.",
+                    Text("Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. " +
+                        if (codex) "It joins the same live chat: what you say there shows here, and the other way round." else "Use one place at a time so the two don't drift apart.",
                         style = Type.small.copy(lineHeight = 18.sp))
-                    app.relay.ui.machines.CommandBox("cd \"${s.cwd}\"; " + if (s.agent == "codex") "codex resume $sid" else "claude --resume $sid",
+                    app.relay.ui.machines.CommandBox(cmd,
                         alsoComputer = { api.copyResume(s.id) })
                 }
             }

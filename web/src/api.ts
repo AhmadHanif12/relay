@@ -10,6 +10,7 @@ export type Session = {
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
   sdk_session_id?: string | null; // the CLI's own session/thread id, for resuming in a terminal
+  resume?: string | null; // GET /sessions/:id: the terminal command that continues it there; null = can't, missing = older server
   open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
   bridge?: Bridge | null; // open on the computer with Relay's mod connected: prompts sent here run there
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
