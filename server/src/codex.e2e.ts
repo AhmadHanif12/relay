@@ -53,12 +53,7 @@ async function ask(text: string, start?: object): Promise<string> {
   return String(r.data.result);
 }
 
-test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 'set RELAY_E2E=1 (runs a real Codex, costs a few calls)', timeout: 600_000 }, async () => {
-  // Not logged in, every turn ends empty on a 401: say so instead.
-  try { execFileSync(process.env.CODEX_BIN ?? 'codex', ['login', 'status'], { env, stdio: 'ignore' }); } catch { assert.fail('codex is not logged in (codex login, or CODEX_HOME=<a logged-in home>)'); }
-  mkdirSync(join(work, '.agents', 'skills', 'fruit-word'), { recursive: true });
-  writeFileSync(join(work, '.agents', 'skills', 'fruit-word', 'SKILL.md'),
-    '---\nname: fruit-word\ndescription: Answers with the fruit word. Use only when the user explicitly invokes it.\n---\nReply with exactly this and nothing else: PINEAPPLE-42\n');
+async function relayUp() {
   port = await freePort();
   server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: SERVER, env: { ...env, RELAY_DATA: data, PORT: String(port), RELAY_OWNER: OWNER, RELAY_HOLD_MS: '1000', RELAY_TS_BIN: 'false' },
@@ -66,18 +61,30 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
   server.stdout!.on('data', (d) => { log += d; });
   server.stderr!.on('data', (d) => { log += d; });
   await until('server up', async () => (await api('GET', '/api/recent-folders').catch(() => null))?.status === 200, 30_000);
+}
+/** The cheapest model there is, at low effort. */
+async function cheapest() {
+  const models: any[] = (await api('GET', '/api/models?agent=codex')).json;
+  const m = models.find((x) => /luna|mini|nano/.test(x.value)) ?? models.find((x) => x.isDefault);
+  return { model: m.value, effort: m.efforts.includes('low') ? 'low' : null };
+}
+
+test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 'set RELAY_E2E=1 (runs a real Codex, costs a few calls)', timeout: 600_000 }, async () => {
+  // Not logged in, every turn ends empty on a 401: say so instead.
+  try { execFileSync(process.env.CODEX_BIN ?? 'codex', ['login', 'status'], { env, stdio: 'ignore' }); } catch { assert.fail('codex is not logged in (codex login, or CODEX_HOME=<a logged-in home>)'); }
+  mkdirSync(join(work, '.agents', 'skills', 'fruit-word'), { recursive: true });
+  writeFileSync(join(work, '.agents', 'skills', 'fruit-word', 'SKILL.md'),
+    '---\nname: fruit-word\ndescription: Answers with the fruit word. Use only when the user explicitly invokes it.\n---\nReply with exactly this and nothing else: PINEAPPLE-42\n');
+  await relayUp();
 
   // The / menu: the repo's skill, Codex's own, and /compact.
   const menu = (await api('GET', `/api/commands?agent=codex&cwd=${encodeURIComponent(work)}`)).json;
   assert.ok(menu.find((c: any) => c.name === 'fruit-word' && !c.builtin), JSON.stringify(menu));
   assert.ok(menu.find((c: any) => c.name === 'compact' && c.builtin));
 
-  // The cheapest model there is, at low effort. auto, not default: the model may cat the SKILL.md on its own, and an
+  // auto, not default: the model may cat the SKILL.md on its own, and an
   // approval nobody answers would hang the turn.
-  const models: any[] = (await api('GET', '/api/models?agent=codex')).json;
-  const model = (models.find((m) => /luna|mini|nano/.test(m.value)) ?? models.find((m) => m.isDefault)).value;
-  const efforts: string[] = models.find((m) => m.value === model).efforts;
-  const start = { cwd: work, agent: 'codex', model, permission_mode: 'auto', effort: efforts.includes('low') ? 'low' : null };
+  const start = { cwd: work, agent: 'codex', permission_mode: 'auto', ...await cheapest() };
 
   await ask('Remember the word APPLE. Reply only: ok', start);
   await ask('Remember the word BANANA. Reply only: ok');
@@ -138,4 +145,50 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
   ws.close();
   assert.ok(seen.findIndex((x) => x.includes('tick-2') && !x.includes('tick-5')) >= 0, `nothing while it ran: ${JSON.stringify(seen)}`);
   assert.equal(seen.at(-1), 'RESULT', JSON.stringify(seen));
+});
+
+test('Codex: work that outlives its turn is listed, survives a Relay restart, and stops', { skip: !ON && 'set RELAY_E2E=1 (runs a real Codex, costs a few calls)', timeout: 400_000 }, async () => {
+  if (id) await api('DELETE', `/api/sessions/${id}`);
+  id = '';
+  if (!server) await relayUp();
+  const tasks = async (): Promise<any[]> => (await api('GET', `/api/sessions/${id}/tasks`)).json;
+  const task = async (command: string) => (await tasks()).find((t) => t.description.includes(command));
+  const row = async () => (await api('GET', '/api/sessions')).json.find((s: any) => s.id === id);
+  const ended = async (rid: string) => (await api('GET', `/api/sessions/${id}/events?limit=500`)).json.events.filter((e: any) => e.type === 'user').map((e: any) => e.data.message.content[0]).filter((b: any) => b?.tool_use_id === rid);
+  const stop = async (t: any) => (await api('POST', `/api/sessions/${id}/tasks/${t.id}/stop`, {})).status;
+
+  await ask('Start these two shell commands, each as its own command with a yield time of 1000 ms. Leave both running in the background, do not wait for them or stop them, then reply ok.\n1: for i in $(seq 1 600); do echo tick-$i; sleep 1; done\n2: sleep 45; echo woke',
+    { cwd: work, agent: 'codex', permission_mode: 'bypassPermissions', ...await cheapest() });
+  await until('both listed', async () => (await row()).bg === 2);
+  assert.equal((await row()).status, 'idle');
+  const long = await task('tick-'), short = await task('woke');
+  const out = await until('live output', async () => { const r = await api('GET', `/api/sessions/${id}/tasks/${long.id}/output`); return /tick-\d+\n/.test(r.json?.text) && r.json; });
+  assert.match(out.text, /^\$ for i in/);
+
+  server!.kill('SIGKILL'); // only Relay: its Codex lives on
+  await relayUp();
+  await until('still listed', async () => (await row()).live && (await row()).bg === 2);
+  await until('the short one ends by itself', async () => (await task('woke')).status === 'completed');
+  assert.match((await ended(short.toolUseId))[0].content, /woke/);
+  assert.equal(await stop(long), 200);
+  assert.equal((await task('tick-')).status, 'killed');
+  assert.equal((await ended(long.toolUseId)).length, 1);
+  assert.equal((await row()).bg, 0);
+
+  await ask('Spawn one sub-agent with this task: "Run the shell command: sleep 500 ; wait for it to finish, then reply done." Do NOT wait for it: right after spawning it, end your turn by replying ok.');
+  const agent = await until('the sub-agent is listed', async () => (await tasks()).find((t) => t.type === 'local_agent' && t.status === 'running'));
+  await until('its command runs', async () => (await api('GET', `/api/sessions/${id}/tasks/${agent.id}/output`)).json?.entries?.length);
+  assert.equal(await stop(agent), 200);
+  assert.deepEqual((await tasks()).filter((t) => t.status === 'running'), []);
+
+  // Relay and Codex both gone: nothing can still run.
+  await ask('Run this shell command with a yield time of 1000 ms, leave it running in the background, then reply ok: sleep 501');
+  await until('listed', async () => (await row()).bg === 1);
+  const last = await task('sleep 501');
+  server!.kill('SIGKILL');
+  try { execFileSync('pkill', ['-KILL', '-f', join(data, 'codex.sock')]); } catch { /* already gone */ }
+  await relayUp();
+  await until('it ended', async () => (await row()).bg === 0);
+  assert.equal((await task('sleep 501')).status, 'killed');
+  assert.equal((await ended(last.toolUseId)).length, 1);
 });

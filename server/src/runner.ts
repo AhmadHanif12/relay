@@ -425,9 +425,9 @@ export function release(sessionId: string, busyElsewhere = false) {
   return true;
 }
 
-/** Background tasks (workflows, agents, commands) still running in the session's live CLI. */
+/** Background tasks (workflows, agents, commands) still running in the session's live CLI, or left running in Codex (which tells each one's end). */
 export const bgTasks = (sessionId: string) =>
-  runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
+  runners.has(sessionId) || sessions.get(sessionId)?.agent === 'codex' ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
 /** Of those, workflows: Home names them ("Workflow running…") rather than counting tasks. */
 export const bgWorkflows = (sessionId: string) =>
   runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.type === 'local_workflow' && (t.status === 'running' || t.status === 'pending')).length : 0;
@@ -616,7 +616,7 @@ export function dropLost(kept: Set<number>) {
  *  commands, subagents and workflows with them. One still marked running would stay "running" with a Stop that does
  *  nothing: it's marked stopped. Called at startup, before any CLI runs again. */
 export function stopLostTasks() {
-  for (const s of sessions.list())
+  for (const s of sessions.list()) if (s.agent !== 'codex') // Codex's may still run: codex.regainAll
     for (const t of tasksOf(s.id))
       if (t.status === 'running' || t.status === 'pending')
         emit(s.id, 'system', { type: 'system', subtype: 'task_notification', task_id: t.id, status: 'stopped', summary: 'Stopped: Relay restarted' });
@@ -1010,6 +1010,7 @@ export async function contextUsage(sessionId: string) {
 }
 
 export async function stopTask(sessionId: string, taskId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.stopTask(sessionId, taskId);
   const q = runners.get(sessionId)?.q;
   if (!q) return false;
   await q.stopTask(taskId);
