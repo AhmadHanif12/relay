@@ -10,6 +10,7 @@ process.env.CODEX_BIN = 'false'; // a send that reaches Codex fails fast instead
 const codex = await import('./codex.ts');
 const { answerApproval } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
+const { shownPlan } = await import('./plan.ts');
 
 const { patchInput, unwrapShell, onNotify, onRequest, track } = codex;
 const tick = () => new Promise((r) => setImmediate(r));
@@ -272,4 +273,10 @@ test('a web search gets its row with its query and results; viewed and generated
   assert.match(g.res.content[0].file, /\.png$/);
   assert.equal(g.res.content[1].text, 'a dot\n\nSaved as /x/g1.png');
   assert.equal(both({ id: 'g2', type: 'imageGeneration', status: 'in_progress', result: '' }, { status: 'failed', failure: { type: 'usageLimitExceeded' } }).res.is_error, true);
+});
+
+test("Codex's to-do list is the pinned one", () => {
+  const { id, threadId } = session();
+  onNotify('turn/plan/updated', { threadId, plan: [{ step: 'a', status: 'completed' }, { step: 'b', status: 'inProgress' }, { step: 'c', status: 'pending' }] });
+  assert.deepEqual(shownPlan(id), [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }, { content: 'c', status: 'pending' }]);
 });

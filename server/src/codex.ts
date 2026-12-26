@@ -119,7 +119,8 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
   let p = loading.get(s.id);
   if (!p) {
     const { sandbox, approvalPolicy } = policy(s.permission_mode);
-    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy };
+    // update_plan: Codex's to-do list, off by default for some models; the apps pin it (turn/plan/updated).
+    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy, config: { 'tools.update_plan.enabled': true } };
     p = (s.sdk_session_id
       ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
@@ -474,6 +475,9 @@ export function onNotify(method: string, p: any) {
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
     case 'item/completed': return completed(t, p.item);
     case 'thread/tokenUsage/updated': t.usage = p.tokenUsage; return;
+    case 'turn/plan/updated': // the whole list each time
+      emit(t.sessionId, 'relay_plan', { steps: (p.plan ?? []).map((x: any) => ({ content: x.step, status: x.status === 'inProgress' ? 'in_progress' : x.status })), n: 0 });
+      return;
     case 'turn/completed': return finish(t, p.turn ?? {});
   }
 }
