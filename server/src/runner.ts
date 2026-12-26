@@ -15,6 +15,7 @@ import { withFiles, type Upload } from './attach.js';
 import { sessions, events, unsettledQueued, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
+import { elicitCard, type Elicit, type Reply } from './elicit.js';
 import * as bridge from './bridge.js';
 import * as limit from './limit.js';
 
@@ -73,14 +74,14 @@ function approvalNotice(sessionId: string, approvalId: string, tool: string, inp
   const title = sessions.get(sessionId)?.title ?? 'Session';
   const q = input.questions?.[0]?.question;
   // A tool none of these fit (MCP, a permission request): its whole input, so Allow is never offered on a bare name.
-  const named = tool.startsWith('mcp__') ? undefined : input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0];
+  const named = tool.startsWith('mcp__') ? undefined : tool === 'OpenLink' ? input.host : input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0];
   const arg = String(named ?? (Object.keys(input).length ? JSON.stringify(input) : '')).replace(/\s+/g, ' ');
-  const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
+  const label = tool === 'AskUserQuestion' ? (input.server ? `Question from ${input.server}` : 'Question') : tool === 'ExitPlanMode' ? 'Plan ready' : tool === 'OpenLink' ? 'Open a link' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
     // The reason first (a file gets deleted, a sub-agent asks): a collapsed notification shows one line, with Allow under it.
     summary: `${reason ? `${cut(reason, 200)} · ` : ''}${label}${arg ? `: ${cut(arg, 160)}` : ''}`,
     // simple = Allow/Deny right from the notification; cut text gets Open instead (the apps' other choice).
-    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && arg.length <= 160 && (reason?.length ?? 0) <= 200 };
+    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && tool !== 'OpenLink' && arg.length <= 160 && (reason?.length ?? 0) <= 200 };
 }
 
 /** Push-based async iterable feeding prompts into a long-lived streaming query. */
@@ -157,6 +158,11 @@ function start(sessionId: string): Runner {
       settings: { ...SHOW_THINKING, ...(s.compact_window && { autoCompactWindow: compactValue(s.compact_window) }) },
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
+      onElicitation: (req, { signal }) => new Promise((resolve) => {
+        let card: string | undefined;
+        askInput(sessionId, req, resolve, (id) => { card = id; });
+        signal.addEventListener('abort', () => { if (card) cancelAsk(card); resolve({ action: 'cancel' }); }, { once: true });
+      }),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
       // Rewound from the phone and not run since: the conversation goes on from the kept point (rewind.ts).
       ...(s.sdk_session_id ? { resume: s.sdk_session_id, ...(at && { resumeSessionAt: at }) } : {}),
@@ -901,7 +907,20 @@ export function ask(sessionId: string, tool: string, input: Record<string, unkno
   emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;
 }
-
+/** An MCP server's request for input (elicit.ts), Claude's or Codex's: on a card, asked again while the answer won't do.
+ *  showing: the id of the card now up. One the phone can't answer is declined, and the chat says so. */
+export function askInput(sessionId: string, p: Elicit, reply: (r: Reply) => void, showing: (id: string) => void) {
+  const c = elicitCard(p);
+  if (!c) {
+    emit(sessionId, 'relay_error', { message: `The MCP server ${p.serverName ?? ''} asked for input Relay can't show${p.message ? ` ("${cut(p.message, 200)}")` : ''}, so it was declined.`.replace('  ', ' ') });
+    return reply({ action: 'decline' });
+  }
+  const show = (wrong?: string) => showing(ask(sessionId, c.tool, c.input, false, (a) => {
+    const r = c.read(a);
+    if ('wrong' in r) show(r.wrong); else reply(r);
+  }, [wrong, c.reason].filter(Boolean).join('\n') || undefined));
+  show();
+}
 /** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */
 export const cancelAsk = (id: string, decision: 'cancelled' | 'elsewhere' = 'cancelled') => settle(id, decision, { behavior: 'deny', message: 'Cancelled' });
 

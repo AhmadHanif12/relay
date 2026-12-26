@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,7 +76,7 @@ private fun mcpParts(tool: String, server: String?): Pair<String, String>? {
 
 /**
  * A tool waiting for the phone. Pending: preview + Allow / Always allow / Deny (long-press or "Deny with reason…").
- * AskUserQuestion and ExitPlanMode get their own bodies. Decided or expired: springs down to one line.
+ * AskUserQuestion, OpenLink and ExitPlanMode get their own bodies. Decided or expired: springs down to one line.
  */
 @Composable
 fun ApprovalCard(a: ChatItem.Approval, who: String, waiting: Set<String>?, home: String?, modifier: Modifier, onAnswer: suspend (JsonObject) -> Boolean) {
@@ -89,6 +91,7 @@ fun ApprovalCard(a: ChatItem.Approval, who: String, waiting: Set<String>?, home:
                     .padding(12.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (a.tool) {
                         "AskUserQuestion" -> QuestionBody(a, who, onAnswer)
+                        "OpenLink" -> LinkBody(a, onAnswer)
                         "ExitPlanMode" -> PlanBody(a, who, onAnswer)
                         else -> ToolBody(a, who, home, onAnswer)
                     }
@@ -222,7 +225,16 @@ private fun DecisionRow(canAlways: Boolean, who: String, onAnswer: suspend (Json
 // ---------------------------------------------------------------- AskUserQuestion
 
 private data class Opt(val label: String, val desc: String, val preview: String)
-private data class Q(val question: String, val header: String, val options: List<Opt>, val multi: Boolean)
+/** typed, hint, optional: a field of an MCP server's form (server/src/elicit.ts). typed: null = choices plus "Other…". */
+private data class Q(val question: String, val header: String, val options: List<Opt>, val multi: Boolean, val typed: Boolean?, val hint: String, val optional: Boolean)
+private fun JsonElement?.bool(k: String) = ((this as? JsonObject)?.get(k) as? JsonPrimitive)?.booleanOrNull
+
+/** An MCP server asks, not the agent: its own words, scrolling when long. */
+@Composable
+private fun ServerSays(a: ChatItem.Approval) {
+    val text = a.reason?.takeIf { it.isNotBlank() && a.input.str("server") != null } ?: return
+    Box(Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState())) { Text(text, style = Type.small.copy(fontSize = 14.sp, color = Relay.Body)) }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -231,7 +243,7 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
         a.input.arr("questions").orEmpty().map { q ->
             Q(q.str("question").orEmpty(), q.str("header").orEmpty(),
                 q.arr("options").orEmpty().map { Opt(it.str("label").orEmpty(), it.str("description").orEmpty(), it.str("preview").orEmpty()) },
-                ((q as? JsonObject)?.get("multiSelect") as? JsonPrimitive)?.booleanOrNull == true)
+                q.bool("multiSelect") == true, q.bool("typed"), q.str("hint").orEmpty(), q.bool("optional") == true)
         }
     }
     val sel = remember { mutableStateMapOf<Int, Set<String>>() }
@@ -241,16 +253,18 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
     val scope = rememberCoroutineScope()
     val haptic = rememberHaptics()
     fun answer(i: Int): String {
-        val o = other[i]?.trim().orEmpty().takeIf { otherOpen[i] == true && it.isNotEmpty() }
+        val o = other[i]?.trim().orEmpty().takeIf { (qs[i].typed == true || otherOpen[i] == true) && it.isNotEmpty() }
         return (sel[i].orEmpty().toList() + listOfNotNull(o)).joinToString(", ")
     }
     fun go(body: JsonObject) { if (busy) return; busy = true; scope.launch { if (!onAnswer(body)) busy = false } }
 
-    Title("$who has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
+    Title("${a.input.str("server") ?: who} has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
+    ServerSays(a)
     qs.forEachIndexed { i, q ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (q.header.isNotEmpty()) SectionLabel(q.header)
             Text(q.question, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
+            if (q.hint.isNotEmpty()) Text(q.hint, style = Type.small)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 q.options.forEach { (label, desc, preview) ->
                     val on = label in sel[i].orEmpty()
@@ -262,16 +276,16 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
                     }
                     if (preview.isNotEmpty()) Preview(preview)
                 }
-                Choice("Other…", otherOpen[i] == true) {
+                if (q.typed == null) Choice("Other…", otherOpen[i] == true) {
                     val open = otherOpen[i] != true
                     otherOpen[i] = open
                     if (open && !q.multi) sel[i] = emptySet()
                 }
             }
-            if (otherOpen[i] == true) Field(other[i].orEmpty(), "Your answer", autofocus = true) { other[i] = it }
+            if (q.typed == true || otherOpen[i] == true) Field(other[i].orEmpty(), "Your answer", autofocus = q.typed != true) { other[i] = it }
         }
     }
-    val ready = qs.isNotEmpty() && qs.indices.all { answer(it).isNotEmpty() }
+    val ready = qs.isNotEmpty() && qs.indices.all { qs[it].optional || answer(it).isNotEmpty() }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Btn("Submit", primary = true, enabled = ready && !busy, modifier = Modifier.weight(2f)) {
             go(buildJsonObject { put("decision", "allow"); putJsonObject("answers") { qs.forEachIndexed { i, q -> put(q.question, answer(i)) } } })
@@ -295,6 +309,34 @@ private fun Choice(text: String, on: Boolean, desc: String = "", onClick: () -> 
         .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp)) {
         Text(text, style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body))
         if (desc.isNotEmpty()) Text(desc, style = Type.small.copy(color = if (on) Relay.Ivory.copy(alpha = 0.8f) else Relay.Muted))
+    }
+}
+
+// ---------------------------------------------------------------- OpenLink
+
+/** A page an MCP server wants opened (a sign-in). The address is a stranger's: its host in full, and it opens on a tap only.
+ *  Done is a tap of its own, once signed in: Claude Code tries the call again right after it. */
+@Composable
+private fun LinkBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boolean) {
+    var busy by remember { mutableStateOf(false) }
+    var opened by rememberSaveable(a.id) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val uri = LocalUriHandler.current
+    val url = a.input.str("url").orEmpty()
+    fun go(body: JsonObject) { if (busy) return; busy = true; scope.launch { if (!onAnswer(body)) busy = false } }
+    Title("${a.input.str("server") ?: "A tool"} asks you to open a link")
+    ServerSays(a)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(a.input.str("host").orEmpty(), style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
+        Box(Modifier.fillMaxWidth().heightIn(max = 96.dp).verticalScroll(rememberScrollState())) { Text(url, style = Type.code.copy(color = Relay.Muted)) }
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Btn("Decline", enabled = !busy, modifier = Modifier.weight(1f)) { go(buildJsonObject { put("decision", "deny") }) }
+        Btn(if (opened) "Open again" else "Open link", primary = !opened, enabled = !busy && (url.startsWith("https://") || url.startsWith("http://")), modifier = Modifier.weight(1f)) {
+            if (runCatching { uri.openUri(url) }.isSuccess) opened = true
+        }
+        if (opened) Btn("Done", primary = true, enabled = !busy, modifier = Modifier.weight(1f)) { go(buildJsonObject { put("decision", "allow") }) }
     }
 }
 

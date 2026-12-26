@@ -24,6 +24,7 @@ createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
   if (m.type === 'control_request') return say({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } });
   const reply = (text) => { say({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] } }); say({ type: 'result', subtype: 'success', is_error: false }); };
+  if (m.type === 'control_response') return reply(JSON.stringify(m.response.response));
   if (m.type !== 'user') return;
   if (m.message.content === 'ARGS') return reply(JSON.stringify(process.argv));
   if (m.message.content.startsWith('SAY')) return JSON.parse(m.message.content.slice(3)).forEach(say); // a test's own events
@@ -242,4 +243,23 @@ test('retries are told once, until something gets through', { skip }, async () =
   const said = { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } };
   await play(id, [retry(1), retry(2), said, retry(1), retry(2), said, done], 1);
   assert.deepEqual(told(id), Array(2).fill('Claude is having trouble reaching its model and keeps trying: overloaded (529)'));
+});
+
+test("an MCP server's form goes to the phone and back, asked again while an answer won't do; Stop takes the card away", { skip }, async () => {
+  const id = create();
+  const elicit = { type: 'control_request', request_id: 'e1', request: { subtype: 'elicitation', mcp_server_name: 'asker', message: 'How many?', mode: 'form',
+    requested_schema: { type: 'object', properties: { count: { type: 'integer', minimum: 1 } }, required: ['count'] } } };
+  const cards = async (n: number) => { for (let i = 0; of(id, 'relay_approval').length < n; i++) { if (i > 1000) assert.fail(`no card ${n}`); await sleep(5); } return of(id, 'relay_approval')[n - 1]; };
+  sendPrompt(id, `SAY${JSON.stringify([elicit])}`);
+  answerApproval(id, (await cards(1)).id, { decision: 'allow', answers: { count: 'lots' } });
+  const again = await cards(2);
+  assert.match(again.reason, /"lots" won't do.*whole number, 1 or more\.\nHow many\?/);
+  answerApproval(id, again.id, { decision: 'allow', answers: { count: '3' } });
+  await turns(id, 1);
+  assert.deepEqual(JSON.parse(of(id, 'assistant')[0].message.content[0].text), { action: 'accept', content: { count: 3 } });
+  sendPrompt(id, `SAY${JSON.stringify([{ ...elicit, request_id: 'e2' }, { type: 'control_cancel_request', request_id: 'e2' }])}`);
+  await cards(3);
+  for (let i = 0; waitingOn(id).length && i < 1000; i++) await sleep(5);
+  assert.deepEqual(waitingOn(id), []);
+  assert.equal(of(id, 'relay_approval_result').at(-1).decision, 'cancelled');
 });

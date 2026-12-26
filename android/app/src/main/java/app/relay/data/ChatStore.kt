@@ -383,7 +383,7 @@ internal fun parseContext(md: String): ContextReport? {
 // (relay_tool_changes) is the evidence. Same pattern as web/src/screens/Chat.tsx WRITES.
 private val WRITES = Regex("""(^|[^\d&>])>>?\s*(?!&|/dev/null)[\w.~/"'$]|\b(sed|perl)\s+(-\w+\s+)*-\w*i|\btee\s|\bopen\([^)]*,\s*['"][wax]|\.write_(text|bytes)\(|\b(git\s+apply|patch\s+-|apply_patch)\b""")
 private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message session",
-    "mcp__relay__read_session" to "Read session")
+    "mcp__relay__read_session" to "Read session", "OpenLink" to "Open a link")
 private val MCP_NAME = Regex("^mcp__(.+?)__(.+)$")
 /** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
 internal fun toolLabel(name: String) = FRIENDLY[name] ?: MCP_NAME.matchEntire(name)?.destructured?.let { (s, t) -> "$s · $t" } ?: name
@@ -414,7 +414,7 @@ internal fun approvalLine(a: ChatItem.Approval): String {
             else -> "Denied" + (msg?.let { ": $it" } ?: " · $what")
         }
         else -> when {
-            a.tool == "AskUserQuestion" -> "Answered: " + r.answers.orEmpty().values.joinToString(" · ")
+            a.tool == "AskUserQuestion" -> "Answered: " + r.answers.orEmpty().values.filter { it.isNotBlank() }.joinToString(" · ")
             a.tool == "ExitPlanMode" -> "Plan approved"
             r.decision == "always" -> "Always allowed · $what"
             else -> "Allowed · $what"

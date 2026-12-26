@@ -15,6 +15,7 @@ export type Approval = {
 
 const TOOL_LABEL: Record<string, string> = {
   mcp__relay__start_session: 'Start sub-session', mcp__relay__message_session: 'Message session', mcp__relay__read_session: 'Read session',
+  OpenLink: 'Open a link',
 };
 /** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
 export const toolLabel = (name: string) => TOOL_LABEL[name] ?? name.match(/^mcp__(.+?)__(.+)$/)?.slice(1).join(' · ') ?? name;
@@ -67,7 +68,7 @@ function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
   if (r.decision === 'cancelled') return [`Cancelled · ${what}`, 'muted'];
   if (r.decision === 'elsewhere') return [`Answered on the computer · ${what}`, 'muted'];
   if (a.tool === 'AskUserQuestion')
-    return r.decision === 'deny' ? ['Skipped question', 'muted'] : [`Answered: ${Object.values(r.answers ?? {}).join(', ') || '—'}`, 'ok'];
+    return r.decision === 'deny' ? ['Skipped question', 'muted'] : [`Answered: ${Object.values(r.answers ?? {}).filter(Boolean).join(', ') || '—'}`, 'ok'];
   if (a.tool === 'ExitPlanMode') return r.decision === 'deny' ? [`Kept planning${r.message ? `: ${r.message}` : ''}`, 'muted'] : ['Plan approved', 'ok'];
   if (r.decision === 'deny') return [`Denied${r.message ? `: ${r.message}` : ` · ${what}`}`, 'bad'];
   return [`${r.decision === 'always' ? 'Always allowed' : 'Allowed'} · ${what}`, 'ok'];
@@ -112,7 +113,8 @@ function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid:
     catch (e) { setBusy(false); toast.error((e as { status?: number }).status === 410 ? 'This request expired' : `Couldn't answer: ${(e as Error).message}`); }
   };
   const deny = (message?: string) => send({ decision: 'deny', ...(message?.trim() && { message: message.trim() }) });
-  const plan = a.tool === 'ExitPlanMode';
+  const plan = a.tool === 'ExitPlanMode', asks = a.tool === 'AskUserQuestion' || a.tool === 'OpenLink';
+  const server = asks && a.input?.server; // an MCP server asks, not the agent: its name, and its own words first
 
   const reasonField = why !== null && (
     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={soft} className="flex flex-col gap-2 overflow-hidden">
@@ -131,21 +133,23 @@ function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid:
       <div className="flex items-center gap-2">
         <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
         <span className="text-[11.5px] font-semibold tracking-wide text-amber uppercase">
-          {a.tool === 'AskUserQuestion' ? `${who} asks` : plan ? 'Plan ready' : 'Allow?'}
+          {asks ? `${server || who} asks` : plan ? 'Plan ready' : 'Allow?'}
         </span>
-        {!plan && a.tool !== 'AskUserQuestion' && <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{toolLabel(a.tool)}</span>}
+        {!plan && !asks && <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{toolLabel(a.tool)}</span>}
       </div>
 
+      {server && a.reason && <p className="max-h-40 overflow-y-auto text-[14px] break-words whitespace-pre-wrap text-body">{a.reason}</p>}
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
+        : a.tool === 'OpenLink' ? <OpenLink a={a} busy={busy} send={send} />
         : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
           // Many edits scroll in here, so the buttons stay a short way down.
           : <div ref={body} className="flex max-h-[50dvh] flex-col gap-2.5 overflow-y-auto [&>*]:shrink-0"><ToolInput tool={a.tool} input={a.input} home={home} /></div>}
       {more && <p className="-mt-1 text-[12.5px] font-medium text-amber">There's more: scroll to see all of it</p>}
 
-      {a.reason && <p className="text-[12.5px] break-words text-muted">{a.reason}</p>}
+      {!server && a.reason && <p className="text-[12.5px] break-words text-muted">{a.reason}</p>}
       {a.blockedPath && <p className="text-[12.5px] break-all text-muted">Outside the project folder: {tilde(a.blockedPath, home)}</p>}
 
-      {a.tool === 'AskUserQuestion' ? null : why !== null ? reasonField : plan ? (
+      {asks ? null : why !== null ? reasonField : plan ? (
         <div className="flex flex-col gap-2">
           <Button disabled={busy} onClick={() => send({ decision: 'allow', mode: 'acceptEdits' })}>Approve, auto-accept edits</Button>
           <Button variant="outline" disabled={busy} onClick={() => send({ decision: 'allow', mode: 'default' })}>Approve, ask for each edit</Button>
@@ -165,14 +169,35 @@ function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid:
   );
 }
 
-type Q = { question: string; header?: string; options: { label: string; description?: string; preview?: string }[]; multiSelect?: boolean };
+/** A page an MCP server wants opened (a sign-in). The address is a stranger's: its host in full, and it opens on a tap only.
+ *  Done is a tap of its own, once signed in: Claude Code tries the call again right after it. */
+function OpenLink({ a, busy, send }: { a: Approval; busy: boolean; send: (b: Answer) => void }) {
+  const [opened, setOpened] = useState(false);
+  const url = /^https?:\/\//.test(a.input?.url) ? String(a.input.url) : undefined;
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="rounded-[10px] bg-paper px-3 py-2">
+        <p className="text-[14.5px] font-semibold break-all text-ink">{a.input?.host}</p>
+        <p className="mt-0.5 max-h-24 overflow-y-auto font-mono text-[11.5px] break-all text-muted">{a.input?.url}</p>
+      </div>
+      <div className="flex gap-2">
+        <Button variant="outline" className="flex-1" disabled={busy} onClick={() => send({ decision: 'deny' })}>Decline</Button>
+        <Button variant={opened ? 'outline' : 'default'} className="flex-1" disabled={busy || !url} onClick={() => { window.open(url, '_blank', 'noopener,noreferrer'); setOpened(true); }}>{opened ? 'Open again' : 'Open link'}</Button>
+        {opened && <Button className="flex-1" disabled={busy} onClick={() => send({ decision: 'allow' })}>Done</Button>}
+      </div>
+    </div>
+  );
+}
+
+// typed, hint, optional: a field of an MCP server's form (server/src/elicit.ts).
+type Q = { question: string; header?: string; options: { label: string; description?: string; preview?: string }[]; multiSelect?: boolean; typed?: boolean; hint?: string; optional?: boolean };
 
 function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: Answer) => void }) {
   const qs: Q[] = a.input?.questions ?? [];
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [other, setOther] = useState<Record<string, string | undefined>>({}); // undefined: "Other" closed
   const answer = (q: Q) => [...(picked[q.question] ?? []), ...(other[q.question]?.trim() ? [other[q.question]!.trim()] : [])];
-  const done = qs.every((q) => answer(q).length > 0);
+  const done = qs.every((q) => q.optional || answer(q).length > 0);
   const toggle = (q: Q, label: string) => {
     buzz(8);
     setPicked((p) => {
@@ -189,6 +214,7 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
       {qs.map((q) => (
         <div key={q.question} className="flex flex-col gap-2">
           <p className="text-[14.5px] font-semibold text-ink">{q.question}{q.multiSelect && <span className="font-normal text-muted"> · pick any</span>}</p>
+          {q.hint && <p className="-mt-1 text-[12.5px] break-words text-muted">{q.hint}</p>}
           <div className="flex flex-wrap gap-2">
             {q.options.map((o) => (<Fragment key={o.label}>
               <motion.button whileTap={{ scale: 0.95 }} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
@@ -198,15 +224,15 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
               </motion.button>
               {o.preview && <pre className="m-0 max-h-60 w-full overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal whitespace-pre text-body">{o.preview}</pre>}
             </Fragment>))}
-            <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
+            {q.typed === undefined && <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
               onClick={() => {
                 const open = other[q.question] === undefined;
                 setOther((o) => ({ ...o, [q.question]: open ? '' : undefined }));
                 if (open && !q.multiSelect) setPicked((p) => ({ ...p, [q.question]: [] }));
-              }}>Other…</motion.button>
+              }}>Other…</motion.button>}
           </div>
-          {other[q.question] !== undefined && (
-            <input autoFocus value={other[q.question]} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
+          {(q.typed || other[q.question] !== undefined) && (
+            <input autoFocus={!q.typed} value={other[q.question] ?? ''} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
               placeholder="Your answer" className="h-11 rounded-xl border border-field bg-surface px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
           )}
         </div>

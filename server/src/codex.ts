@@ -16,7 +16,7 @@ import WebSocket from 'ws';
 import type { Command } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { insideRoot, mimeOf } from './fsguard.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
+import { emit, partial, setStatus, turnEnded, ask, askInput, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -965,9 +965,8 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       if (m?.codex_approval_kind === 'mcp_tool_call' && m.tool_name && !Object.keys(p.requestedSchema?.properties ?? {}).length)
         return go(`mcp__${p.serverName}__${m.tool_name}`, m.tool_params ?? {}, [m.persist].flat().includes('session'),
           (a) => (a.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: a.always ? { persist: 'session' } : null }));
-      // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
-      emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
-      return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+      return askInput(t.sessionId, { ...p, message: [t.agent && 'Asked by a sub-agent', p.message].filter(Boolean).join(' · ') },
+        (r) => { asks.delete(id); rpc.reply(id, { action: r.action, content: r.content ?? null, _meta: null }); }, (card) => asks.set(id, card));
     }
     default:
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
