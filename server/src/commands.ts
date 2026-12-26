@@ -1,4 +1,5 @@
 import { query, type Query, type SlashCommand } from '@anthropic-ai/claude-agent-sdk';
+import { realpathSync, statSync } from 'node:fs';
 import { HOME } from './fsguard.js';
 import { CLAUDE } from './runner.js';
 
@@ -57,13 +58,20 @@ export function planUsage(): Promise<PlanUsage | null> {
 }
 
 export type Model = { value: string; displayName: string; description: string; efforts: string[] };
-let models: Promise<Model[]> | undefined;
-/** Models this account can use, with their effort levels. Cached for the life of the server. */
+let models: { key: string; at: number; list: Promise<Model[]> } | undefined;
+/** Which Claude Code is installed: an update swaps the binary the launcher points at. */
+const installed = () => { try { const p = realpathSync(CLAUDE); return `${p}:${statSync(p).mtimeMs}`; } catch { return ''; } };
+/** Models this account can use, with their effort levels. Asked again after a Claude Code update (a new model shows up
+ *  there first), and at least hourly (the account's plan can change). */
 export function modelList(): Promise<Model[]> {
-  models ??= withProbe(HOME, async (q) => (await q.supportedModels()).map((m) => ({
-    value: m.value, displayName: m.displayName, description: m.description, efforts: m.supportedEffortLevels ?? [],
-  }))).catch((e) => { models = undefined; throw e; });
-  return models;
+  const key = installed();
+  if (!models || models.key !== key || Date.now() - models.at > 3_600_000) {
+    const list = withProbe(HOME, async (q) => (await q.supportedModels()).map((m) => ({
+      value: m.value, displayName: m.displayName, description: m.description, efforts: m.supportedEffortLevels ?? [],
+    }))).catch((e) => { if (models?.list === list) models = undefined; throw e; });
+    models = { key, at: Date.now(), list };
+  }
+  return models.list;
 }
 
 const probe = (cwd: string) => withProbe(cwd, async (q): Promise<Command[]> => {
