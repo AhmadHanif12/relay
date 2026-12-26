@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -14,6 +14,7 @@ const ON = process.env.RELAY_E2E === '1';
 const SERVER = resolve(import.meta.dirname, '..');
 const OWNER = 'e2e@example.com';
 const data = mkdtempSync(join(tmpdir(), 'relay-e2e-data-'));
+chmodSync(data, 0o775); // as a real install's folder is under umask 002: Codex refuses its socket there unless Relay tightens it
 const work = mkdtempSync(join(SERVER, '.e2e-')); // under home, as Relay wants
 const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(RELAY_|CLAUDE|INVOCATION_ID$)/.test(k)));
 const freePort = () => new Promise<number>((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as { port: number }).port; s.close(() => ok(p)); }); });

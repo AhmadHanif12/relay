@@ -1,11 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
-import { mkdirSync, existsSync, writeFileSync, rmSync, statSync, realpathSync, readdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, existsSync, writeFileSync, rmSync, statSync, realpathSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
 export const dir = process.env.RELAY_DATA ?? join(homedir(), '.local/share/relay');
 mkdirSync(dir, { recursive: true });
+// Only this user may write here: with a umask of 002 it came out group-writable, and Codex (0.179) refuses a socket in such a folder.
+if (process.platform !== 'win32') try { chmodSync(dir, statSync(dir).mode & 0o7755); } catch { /* not ours to change */ }
 // Node's built-in SQLite (22.13+): same file format as before, and no native module to compile on install.
 export const db = new DatabaseSync(join(dir, 'relay.db'), { timeout: 5000 });
 export const UPLOADS = join(dir, 'uploads');
