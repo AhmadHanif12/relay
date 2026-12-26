@@ -138,7 +138,7 @@ private fun Lines(lines: List<Pair<Int, String>>) {
     LazyColumn(state = at, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper), contentPadding = PaddingValues(vertical = 8.dp)) {
         items(lines) { (k, l) ->
             Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
-                style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; else -> Relay.Body }))
+                style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; 2 -> Relay.Ink; else -> Relay.Body }, fontWeight = if (k == 2) FontWeight.SemiBold else null))
         }
     }
     if (at.canScrollForward) Text("There's more: scroll to see all of it", style = Type.small.copy(color = Relay.Amber, fontWeight = FontWeight.Medium))
@@ -156,10 +156,16 @@ private fun ToolBody(a: ChatItem.Approval, who: String, home: String?, onAnswer:
             inp.str("description")?.let { Text(it, style = Type.small) }
         }
         "Edit", "MultiEdit" -> {
-            path?.let { Text(tilde(it, home), style = Type.path) }
+            val edits = inp.arr("edits")?.toList() ?: listOf(inp)
+            // Codex: several files in one card, each edit naming its own.
+            val many = inp.arr("edits")?.firstOrNull().str("file_path") != null
+            if (!many) path?.let { Text(tilde(it, home), style = Type.path) }
             // ponytail: whole old block red, whole new block green (no line diffing).
-            Lines(remember(inp) {
-                (inp.arr("edits")?.toList() ?: listOf(inp)).flatMap { codeLines(it.str("old_string").orEmpty(), -1) + codeLines(it.str("new_string").orEmpty(), 1) }
+            Lines(remember(inp, home) {
+                edits.flatMap { e ->
+                    listOfNotNull(e.str("file_path")?.takeIf { many }?.let { 2 to tilde(it, home) }) +
+                        listOf("old_string" to -1, "new_string" to 1).flatMap { (k, kind) -> e.str(k)?.takeIf { it.isNotEmpty() }?.let { codeLines(it, kind) }.orEmpty() }
+                }
             })
         }
         "Write" -> {

@@ -32,10 +32,11 @@ export const summary = (input: any, tool?: string): string => {
 const pre = 'm-0 max-h-60 overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body';
 
 function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
+  const lines = (s: string) => (s ? s.split('\n') : []); // a new file has no old side
   return (
     <pre className={cn(pre, 'px-0')}>
-      {a.split('\n').map((l, i) => <div key={`a${i}`} className="bg-bad-tint px-3 text-bad">- {l}</div>)}
-      {b.split('\n').map((l, i) => <div key={`b${i}`} className="bg-ok-tint px-3 text-ok">+ {l}</div>)}
+      {lines(a).map((l, i) => <div key={`a${i}`} className="bg-bad-tint px-3 text-bad">- {l}</div>)}
+      {lines(b).map((l, i) => <div key={`b${i}`} className="bg-ok-tint px-3 text-ok">+ {l}</div>)}
     </pre>
   );
 }
@@ -47,7 +48,8 @@ export function ToolInput({ tool, input, home }: { tool: string; input: any; hom
   switch (tool) {
     case 'Bash': return <><pre className={pre}>{i.command}</pre>{i.description && <p className="text-[13px] text-body">{i.description}</p>}</>;
     case 'Edit': return <>{path(i.file_path)}<Diff old={i.old_string} next={i.new_string} /></>;
-    case 'MultiEdit': return <>{path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <Diff key={n} old={e.old_string} next={e.new_string} />)}</>;
+    // Codex: several files in one card, each edit naming its own.
+    case 'MultiEdit': return <>{!i.edits?.[0]?.file_path && path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <div key={n} className="flex flex-col gap-1">{path(e.file_path)}<Diff old={e.old_string} next={e.new_string} /></div>)}</>;
     case 'Write': return <>{path(i.file_path)}<pre className={pre}>{i.content}</pre></>;
     case 'Read': case 'Glob': case 'Grep':
       return <>{path(i.file_path ?? i.path)}{i.pattern && <pre className={pre}>{i.pattern}</pre>}</>;
