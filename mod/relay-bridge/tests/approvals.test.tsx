@@ -136,5 +136,35 @@ test("desktop app archives: asked by Relay, the app's own list goes to Relay, ar
   for (let i = 0; i < 5 && !bodies['/api/bridge/archives']; i++) await clock.advance(1)
   expect(asked[0]).toMatchObject({ server: 'ccd_session_mgmt', tool: 'list_sessions', args: { include_archived: true } })
   expect(bodies['/api/bridge/archives']?.[0]).toEqual({ archived: ['local_a'], open: ['local_b'] })
-  expect(bodies['/api/bridge/poll']![0].v).toBe(7)
+  expect(bodies['/api/bridge/poll']![0].v).toBe(8)
+})
+
+test("the phone's work stays the phone's past its turn (a background command's report) until someone speaks here", async ($, on) => {
+  const { bodies } = setup(on, { cmds: [{ id: 'c1', kind: 'prompt', text: 'build it' }] })
+  on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as never)
+  await started($, on)
+  let n = 0
+  /** Whose turn Relay is told it is: one that starts with this, from there. */
+  const turn = async (kind: string | null, text = 'x', more = {}) => {
+    if (kind) await $.prompt.submit({ text, wait: false, origin: { kind }, ...more } as never)
+    await $.turn.start({ text, turnId: `t${++n}` } as never).catch(() => {})
+    await $.turn.complete({ turnId: `t${n}`, answer: 'done' } as never).catch(() => {})
+    return bodies['/api/bridge/turn']!.filter((b) => b.phase === 'start').at(-1).fromPhone
+  }
+  expect(await turn(null, 'build it')).toBe(true) // the phone's prompt (a mod's own submit doesn't reach its hook)
+  expect(await turn('task-notification')).toBe(true)
+  expect(await turn('scheduled-trigger')).toBe(false) // nobody asked just now
+  expect(await turn('peer')).toBe(false)
+  expect(await turn('unclassified', 'x', { isMeta: true })).toBe(false)
+  expect(await turn('task-notification')).toBe(true)
+  await $.prompt.submit({ text: 'x', wait: false, origin: { kind: 'peer' }, turnId: 't9' } as never) // joins the phone's turn
+  expect(await turn(null, 'and this')).toBe(true)
+  // Typed here, whichever way: off, for the reports after it too.
+  for (const typed of [() => turn('composer'), () => turn('sdk'), () => turn('bridge'), () => turn(null, '<bash-stdout>hi</bash-stdout>'),
+    async () => { await $.command.run({ command: 'context', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } } as never); return turn('task-notification') }]) {
+    await $.prompt.submit({ text: 'again', wait: false, origin: { kind: 'plugin', name: 'relay-bridge' } } as never)
+    expect(await turn('task-notification')).toBe(true)
+    expect(await typed()).toBe(false)
+    expect(await turn('task-notification')).toBe(false)
+  }
 })

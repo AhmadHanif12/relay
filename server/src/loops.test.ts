@@ -37,7 +37,7 @@ const sleepFor = (ms, prompt, noop) => { wakeup = { at: Date.now() + ms, prompt 
 setInterval(() => {
   if (slow) return;
   const j = jobs.find((x) => x.at <= Date.now());
-  if (j) { j.at = Date.now() + j.ms; save(); say({ type: 'command_lifecycle', state: 'started', wakeup_source: 'schedule_wakeup', command_uuid: 'c' }); text('TICK ' + j.id); return end(); }
+  if (j) { j.at = Date.now() + j.ms; save(); say({ type: 'command_lifecycle', state: 'started', wakeup_source: 'schedule_wakeup', command_uuid: 'c' }); tick = setTimeout(() => { text('TICK ' + j.id); end(); }, 40); return; }
   if (wakeup && wakeup.at <= Date.now()) {
     const w = wakeup; wakeup = null;
     say({ type: 'command_lifecycle', state: 'started', wakeup_source: 'loop_wakeup', command_uuid: 'c' });
@@ -51,6 +51,7 @@ function run(t, tick) {
   else if (t.includes('CronDelete')) { const id = t.match(/"(\\w+)"/)[1]; jobs = jobs.filter((x) => x.id !== id); save(); call('CronDelete', { id }, { id }); }
   else if (what === 'limit') { say({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(ms), rateLimitType: 'five_hour' } });
     say({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'limit' }] } }); return end({ is_error: true }); }
+  else if (what === 'bg') { say({ type: 'system', subtype: 'task_started', task_id: 'b1', task_type: 'local_bash', description: 'npm run dev' }); text('started'); }
   else if (what === 'slow') { slow = true; return text('working'); }
   else text('fine');
   end();
@@ -67,7 +68,7 @@ createInterface({ input: process.stdin }).on('line', (l) => {
 `);
 chmodSync(bin, 0o755);
 const { sessions, events } = await import('./db.ts');
-const { emit, interrupt, isLive, release, removeTree, sendPrompt, subscribeNotices } = await import('./runner.ts');
+const { bgTasks, emit, interrupt, isLive, release, removeTree, sendPrompt, subscribeNotices } = await import('./runner.ts');
 const { transcriptEvents } = await import('./terminal.ts');
 const { pendingRewind } = await import('./rewind.ts');
 const bridge = await import('./bridge.ts');
@@ -135,6 +136,25 @@ test('Stop on a turn ends the loop, not the jobs; a wakeup left in the process d
   assert.equal(told(id), before);
   await loops.tick(Date.now() + 60_000); // its process closes, and another one brings the job back
   assert.deepEqual([isLive(id), list(id).map((l) => l.kind)], [true, ['cron']]);
+  await drop(id);
+});
+
+test('a background command its turns left: Stop ends the loop and leaves the command, whose process stays', { skip }, async () => {
+  const id = await say(await say(create(), 'bg'), '/loop loop 400 again');
+  assert.equal(bgTasks(id), 1);
+  assert.equal(await loops.act(id, 'wakeup', 'stop'), null);
+  assert.deepEqual(list(id), []);
+  const n = turns(id);
+  await loops.tick(Date.now() + 60_000);
+  assert.deepEqual([isLive(id), bgTasks(id)], [true, 1]);
+  await until('the leftover wakeup is cut off', () => turns(id) > n);
+  assert.doesNotMatch(said(id), /Loop: /);
+  // A limit: its process can't close, so what it starts meanwhile is cut off too.
+  await say(id, 'job 300');
+  await say(id, `limit ${Math.floor(Date.now() / 1000) + 600}`);
+  const m = turns(id), before = told(id);
+  await until('its job is cut off', () => turns(id) > m);
+  assert.deepEqual([list(id)[0].state, told(id)], ['limited', before]);
   await drop(id);
 });
 

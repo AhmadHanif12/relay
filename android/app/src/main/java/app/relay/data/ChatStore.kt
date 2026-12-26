@@ -96,6 +96,8 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
 
     suspend fun interrupt(): Unit = api.interrupt(sessionId)
     suspend fun takeOver() { api.takeOver(sessionId); _state.update { it.copy(settingsBump = it.settingsBump + 1) } } // the banner goes at once
+    /** [what]: stop | pause | resume (a goal only). */
+    suspend fun loop(loopId: String, what: String): Unit = api.loop(sessionId, loopId, what)
     suspend fun cancelQueued(seq: Long): Unit = api.cancelQueued(sessionId, seq)
 
     /** Refetch which approvals the server still holds (after a reconnect, a new approval, or a 410). */
@@ -269,7 +271,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         val running = status?.let { it == "running" } ?: fallbackRunning ?: false
         val items = toItems(events)
         val compacting = running && events.lastOrNull { it.type == "relay_compact" }?.data.obj.str("state") == "running"
-        _state.update { it.copy(items = items, plan = livePlan(events), running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
+        _state.update { it.copy(items = items, plan = livePlan(events), loops = liveLoops(events), running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
     }
 
     private companion object {
@@ -308,13 +310,14 @@ private fun blockText(c: JsonElement?): String = when (c) {
 
 private val LOCAL_OUT = Regex("<local-command-(stdout|stderr)>(.*?)</local-command-\\1>", RegexOption.DOT_MATCHES_ALL)
 
-/** {model?, permission_mode?, effort?, compact_window?} -> "Switched to Sonnet · effort high". A present null = model default. */
+/** {model?, permission_mode?, effort?, speed?, compact_window?} -> "Switched to Sonnet · effort high". A present null = model default. */
 private fun settingsNote(d: JsonObject?): String? {
     d ?: return null
     val parts = listOfNotNull(
         d.str("model")?.let { "switched to ${modelLabel(it)}" },
         d.str("permission_mode")?.let { "${modeLabel(it)} mode" },
         if ("effort" in d) "effort ${d.str("effort") ?: "default"}" else null,
+        if ("speed" in d) "${speedLabel(d.str("speed")).lowercase()} speed" else null,
         if ("compact_window" in d) "auto-compact ${windowLabel(d.str("compact_window"))}" else null,
     )
     return parts.joinToString(" · ").replaceFirstChar(Char::uppercase).ifEmpty { null }
@@ -383,7 +386,7 @@ internal fun parseContext(md: String): ContextReport? {
 // (relay_tool_changes) is the evidence. Same pattern as web/src/screens/Chat.tsx WRITES.
 private val WRITES = Regex("""(^|[^\d&>])>>?\s*(?!&|/dev/null)[\w.~/"'$]|\b(sed|perl)\s+(-\w+\s+)*-\w*i|\btee\s|\bopen\([^)]*,\s*['"][wax]|\.write_(text|bytes)\(|\b(git\s+apply|patch\s+-|apply_patch)\b""")
 private val FRIENDLY = mapOf("mcp__relay__start_session" to "Start sub-session", "mcp__relay__message_session" to "Message session",
-    "mcp__relay__read_session" to "Read session")
+    "mcp__relay__read_session" to "Read session", "OpenLink" to "Open a link")
 private val MCP_NAME = Regex("^mcp__(.+?)__(.+)$")
 /** "mcp__github__create_issue" -> "github · create_issue"; friendly names for Relay's own tools. */
 internal fun toolLabel(name: String) = FRIENDLY[name] ?: MCP_NAME.matchEntire(name)?.destructured?.let { (s, t) -> "$s · $t" } ?: name
@@ -414,7 +417,7 @@ internal fun approvalLine(a: ChatItem.Approval): String {
             else -> "Denied" + (msg?.let { ": $it" } ?: " · $what")
         }
         else -> when {
-            a.tool == "AskUserQuestion" -> "Answered: " + r.answers.orEmpty().values.joinToString(" · ")
+            a.tool == "AskUserQuestion" -> "Answered: " + r.answers.orEmpty().values.filter { it.isNotBlank() }.joinToString(" · ")
             a.tool == "ExitPlanMode" -> "Plan approved"
             r.decision == "always" -> "Always allowed · $what"
             else -> "Allowed · $what"
@@ -445,6 +448,11 @@ internal fun livePlan(events: List<Event>): List<Step>? {
     }
     return null
 }
+
+/** The newest list of what goes on by itself (relay_loops: always the whole list); null if none loaded. */
+internal fun liveLoops(events: List<Event>): List<Loop>? =
+    (events.lastOrNull { it.type == "relay_loops" }?.data.obj?.get("loops") as? JsonArray)
+        ?.mapNotNull { runCatching { RelayApi.json.decodeFromJsonElement(Loop.serializer(), it) }.getOrNull() }
 
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
 internal fun toItems(events: List<Event>): List<ChatItem> {

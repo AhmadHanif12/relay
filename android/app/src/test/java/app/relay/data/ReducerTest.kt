@@ -2,6 +2,7 @@ package app.relay.data
 
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ReducerTest {
@@ -82,6 +83,8 @@ class ReducerTest {
             ev(5, "user", """{"message":{"content":"<local-command-stderr>nope</local-command-stderr>"}}"""),
             ev(6, "user", """{"message":{"content":"plain echo"}}"""),
             ev(7, "assistant", """{"message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}"""),
+            ev(8, "relay_settings", """{"model":"sonnet","speed":"priority"}"""),
+            ev(9, "relay_settings", """{"speed":null}"""),
         ))
         assertEquals(listOf(
             ChatItem.Note("Switched to Sonnet · effort high"),
@@ -89,6 +92,8 @@ class ReducerTest {
             ChatItem.Note("Total cost: $0.01", mono = true),
             ChatItem.Note("nope", bad = true, mono = true),
             ChatItem.Text("No response requested."),
+            ChatItem.Note("Switched to Sonnet · fast speed"),
+            ChatItem.Note("Standard speed"),
         ), items)
     }
 
@@ -226,6 +231,11 @@ class ReducerTest {
         assertEquals(false, items[0].expired(emptySet())) // decided, not expired
         val cancelled = items[4].copy(result = ApprovalResult("cancelled", null, null))
         assertEquals("Cancelled · Write /a", approvalLine(cancelled))
+        // An MCP server's form (fields left empty) and its link.
+        assertEquals("Answered: Blue · 2", approvalLine(items[2].copy(result = ApprovalResult("allow", null, mapOf("Color" to "Blue", "Note" to "", "Count" to "2")))))
+        val link = toItems(listOf(ev(1, "relay_approval", """{"id":"l","tool":"OpenLink","input":{"server":"asker","host":"a.example","url":"https://a.example/x"}}"""),
+            ev(2, "relay_approval_result", """{"id":"l","decision":"allow"}"""))).single() as ChatItem.Approval
+        assertEquals("Allowed · Open a link https://a.example/x", approvalLine(link))
     }
 
     @Test fun exitPlanFallsBackToPlanFile() {
@@ -304,5 +314,15 @@ class ReducerTest {
         assertEquals(listOf(ChatItem.User("a", seq = 1), ChatItem.Note("Rewound on your computer · 2 files restored")), toItems(listOf(
             ev(1, "relay_prompt", """{"text":"a"}"""),
             ev(3, "relay_rewind", """{"from":2,"text":"b","on":"computer","files":["x","y"]}"""))))
+    }
+
+    @Test fun `the newest list of loops counts, unknown fields and all`() {
+        val events = listOf(
+            ev(1, "relay_loops", """{"loops":[{"id":"wakeup","kind":"wakeup","text":"watch CI","at":5,"state":"waiting","prompt":"/loop watch CI"}]}"""),
+            ev(2, "relay_loops", """{"loops":[{"id":"goal","kind":"goal","text":"ship","state":"paused","held":true}]}"""),
+        )
+        assertEquals(listOf(Loop("goal", "goal", "ship", state = "paused", held = true)), liveLoops(events))
+        assertEquals("Goal paused", liveLoops(events)!!.first().mark)
+        assertNull(liveLoops(emptyList()))
     }
 }

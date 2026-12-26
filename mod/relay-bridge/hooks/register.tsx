@@ -34,7 +34,7 @@ type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; 
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 7
+const BUILD = 8
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
@@ -55,11 +55,19 @@ const PERSON = new Set(['AskUserQuestion', 'ExitPlanMode'])
 // (and with the screen locked), with no surface attached: it still runs prompts, so it keeps reporting as there.
 // stops: the phone's Stops so far (a prompt still being retried gives up when it changes). beat: the turn running here, as
 // beat() tells it; beating: its timer is set; ended: the count of the last turn end here (a poll built before it is late).
+// fromPhone: the last words said to this session were the phone's; it lasts past the turn, so a background command's report
+// is the phone's too. other: the turn under way (or next) is neither's: a schedule's, another session's.
 // delivering: the phone's prompts (by command id) being put in now; Relay counts the session busy until each is in or refused.
 type Beat = { session: string; inst: string; turns: number }
-const my: { conf: Conf | null; fromPhone: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number; beat?: Beat; beating?: boolean; ended?: number; delivering: Set<string> } =
-  { conf: null, fromPhone: false, started: false, asks: new Map(), stops: 0, delivering: new Set() }
+const my: { conf: Conf | null; fromPhone: boolean; other: boolean; started: boolean; asks: Map<string, string>; where?: string; stopping?: boolean; mode?: string; modeOf?: string; want?: string; pick?: string; planQueued?: boolean; stops: number; beat?: Beat; beating?: boolean; ended?: number; delivering: Set<string> } =
+  { conf: null, fromPhone: false, other: false, started: false, asks: new Map(), stops: 0, delivering: new Set() }
 
+
+/** The turn is the phone's: Relay notifies when it ends, and its permission prompts wait there. */
+const phones = () => my.fromPhone && !my.other
+/** Someone spoke: the phone (its prompt, through this mod), or a person here. */
+const spoke = (phone: boolean) => { my.fromPhone = phone; my.other = false }
+const PEOPLE = new Set(['composer', 'sdk', 'bridge', 'unclassified', 'auto-continuation'])
 
 async function config($: EngineInterface): Promise<Conf | null> {
   if (my.conf) return my.conf
@@ -142,7 +150,7 @@ async function report($: EngineInterface, where: string, side = false) {
     turns: t.n,
     away: await read($, away),
     ...(tell && { mode }),
-    fromPhone: my.fromPhone, // a Relay restarted mid-turn learns who started it from here
+    fromPhone: phones(), // a Relay restarted mid-turn learns who started it from here
     v: 8, // runs "rename", "rewind", "mode", "reload", "endloop" and slash commands; sends the desktop app's archive list; says how each prompt went
     build: BUILD,
     ...(side ? { now: true } : { delivering: [...my.delivering] }), // the loop's polls only: one at a time, in order
@@ -272,7 +280,7 @@ async function run($: EngineInterface, cmd: Cmd) {
     await call($, '/api/bridge/loop-ended', { session: await $.session.id(), loop: cmd.loop, ok: !why, why })
     return
   }
-  my.fromPhone = true
+  spoke(true)
   $.ui.toast('Prompt from your phone')
   my.delivering.add(cmd.id)
   void deliver($, cmd.id, cmd.text).finally(() => my.delivering.delete(cmd.id))
@@ -377,20 +385,29 @@ export const register: Register = on => {
   on('prompt.submit', ($, e, next) => {
     const o = e.origin
     // One this mod submitted came from the phone; one a person typed here (terminal, desktop app, Remote Control)
-    // takes the session back. Others (a background task's report) carry on whoever started the work.
-    if (o.kind === 'plugin' && o.name === SELF) my.fromPhone = true
-    else if (o.kind === 'composer' || o.kind === 'sdk' || o.kind === 'bridge' || o.kind === 'unclassified') my.fromPhone = false
+    // takes the session back. A background task's report carries on for whoever started the work; any other turn
+    // (a schedule, another session's message) is nobody's here.
+    if (o.kind === 'plugin' && o.name === SELF) spoke(true)
+    else if (PEOPLE.has(o.kind) && !e.isMeta) spoke(false)
+    else if (e.turnId === undefined) my.other = o.kind !== 'task-notification' // mid-turn, it joins a turn that has its owner
+    return next(e)
+  })
+
+  // A slash command typed here is the person's too; this mod's own (/rename, /plan) say nothing about who is where.
+  on('command.run', ($, e, next) => {
+    if (PEOPLE.has(e.origin.kind)) spoke(false)
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      if (e.text?.startsWith('<bash-')) spoke(false) // a `!` command typed here: no prompt.submit says so
       const t = await turnSet($, e.turnId)
       my.stopping = false
       // A `claude -p` run draws nowhere: Relay hears nothing of it (it would list every scripted run as a session).
       if (await surface($)) {
         const session = await $.session.id()
-        void call($, '/api/bridge/turn', { session, phase: 'start', fromPhone: my.fromPhone, inst: t.id, turns: t.n })
+        void call($, '/api/bridge/turn', { session, phase: 'start', fromPhone: phones(), inst: t.id, turns: t.n })
         beat($, { session, inst: t.id, turns: t.n })
       }
     }
@@ -468,7 +485,7 @@ export const register: Register = on => {
       my.ended = t.n
       const failed = 'reason' in e && e.reason === 'refusal'
       if (await surface($)) void call($, '/api/bridge/turn', { session: await $.session.id(), phase: 'end', text: e.answer?.slice(0, 2000), failed, inst: t.id, turns: t.n })
-      my.fromPhone = false
+      my.other = false
     }
     return next(e)
   })
@@ -481,7 +498,7 @@ export const register: Register = on => {
     const want = my.want
     if (want && !PERSON.has(e.tool_name) && wantAllows(e.tool_name))
       return { decision: { behavior: 'allow' as const, updatedPermissions: [{ type: 'setMode' as const, mode: want as 'default', destination: 'session' as const }] } }
-    const band = my.fromPhone || (await read($, away))
+    const band = phones() || (await read($, away))
     const asked = await call<{ id: string }>($, '/api/bridge/ask', {
       session: await $.session.id(),
       tool: e.tool_name,

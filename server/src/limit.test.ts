@@ -23,7 +23,11 @@ let told = '';
 createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
   if (m.type === 'control_request') return say({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } });
+  const reply = (text) => { say({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] } }); say({ type: 'result', subtype: 'success', is_error: false }); };
+  if (m.type === 'control_response') return reply(JSON.stringify(m.response.response));
   if (m.type !== 'user') return;
+  if (m.message.content === 'ARGS') return reply(JSON.stringify(process.argv));
+  if (m.message.content.startsWith('SAY')) return JSON.parse(m.message.content.slice(3)).forEach(say); // a test's own events
   const at = readFileSync(process.env.LIMIT_STATE, 'utf8');
   if (at && at !== told) say({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(at), rateLimitType: 'five_hour' } }); // only when it changed
   told = at;
@@ -195,4 +199,67 @@ test('a sub-session stopped with its archived parent does not start the parent a
   sessions.archive(parent);
   turnEnded(child, 'stopped', false);
   assert.deepEqual([prompts(parent), of(parent, 'relay_child').length, sessions.get(parent)!.status], [[], 1, 'idle']);
+});
+
+// ---- what else Claude Code sends (as 2.1.358 did), told by the same stand-in
+const told = (id: string) => of(id, 'user').map((d) => String(d.message.content).replace(/<\/?local-command-stdout>/g, ''));
+const done = { type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: '' };
+const play = async (id: string, list: object[], n: number) => { sendPrompt(id, `SAY${JSON.stringify(list)}`); await turns(id, n); };
+
+test('thinking comes with its text, by the setting that changes nothing else', { skip }, async () => {
+  for (const window of [null, '200000']) {
+    const id = create();
+    sessions.update(id, { compact_window: window });
+    sendPrompt(id, 'ARGS');
+    await turns(id, 1);
+    const args: string[] = JSON.parse(of(id, 'assistant')[0].message.content[0].text);
+    const at = args.findIndex((a) => a.startsWith('--settings'));
+    assert.deepEqual(JSON.parse(args[at].includes('=') ? args[at].slice(args[at].indexOf('=') + 1) : args[at + 1]), { showThinkingSummaries: true, ...(window && { autoCompactWindow: 200000 }) });
+    assert.ok(!args.some((a) => /^--(max-)?thinking/.test(a)));
+  }
+});
+
+test('a prompt a hook blocked says why, in the chat and the notification; the next turn never repeats an old reply', { skip }, async () => {
+  const id = create();
+  limited(null);
+  const info = (level: string, content: string) => ({ type: 'system', subtype: 'informational', level, content });
+  sendPrompt(id, 'hello');
+  await turns(id, 1);
+  notices.length = 0;
+  await play(id, [info('info', 'Stop hook ran'), info('warning', 'UserPromptSubmit operation blocked by hook:\nNo secrets\n\nOriginal prompt: my key is 123'), done], 2);
+  assert.deepEqual(told(id), ['UserPromptSubmit operation blocked by hook:\nNo secrets']);
+  assert.deepEqual(notices.map((n) => [n.kind, n.preview]), [['done', 'UserPromptSubmit operation blocked by hook:\nNo secrets']]);
+  await play(id, [done], 3);
+  assert.equal(notices.at(-1).preview, '', 'nothing said: the apps say Finished');
+  sendPrompt(id, 'hello');
+  await turns(id, 4);
+  await play(id, [info('notice', 'Stop says: hi'), { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] } }, done], 5);
+  assert.equal(notices.at(-1).preview, 'Reply', 'a reply comes before a note');
+});
+
+test('retries are told once, until something gets through', { skip }, async () => {
+  const id = create();
+  const retry = (attempt: number) => ({ type: 'system', subtype: 'api_retry', attempt, max_retries: 10, retry_delay_ms: 1, error_status: 529, error: 'overloaded' });
+  const said = { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } };
+  await play(id, [retry(1), retry(2), said, retry(1), retry(2), said, done], 1);
+  assert.deepEqual(told(id), Array(2).fill('Claude is having trouble reaching its model and keeps trying: overloaded (529)'));
+});
+
+test("an MCP server's form goes to the phone and back, asked again while an answer won't do; Stop takes the card away", { skip }, async () => {
+  const id = create();
+  const elicit = { type: 'control_request', request_id: 'e1', request: { subtype: 'elicitation', mcp_server_name: 'asker', message: 'How many?', mode: 'form',
+    requested_schema: { type: 'object', properties: { count: { type: 'integer', minimum: 1 } }, required: ['count'] } } };
+  const cards = async (n: number) => { for (let i = 0; of(id, 'relay_approval').length < n; i++) { if (i > 1000) assert.fail(`no card ${n}`); await sleep(5); } return of(id, 'relay_approval')[n - 1]; };
+  sendPrompt(id, `SAY${JSON.stringify([elicit])}`);
+  answerApproval(id, (await cards(1)).id, { decision: 'allow', answers: { count: 'lots' } });
+  const again = await cards(2);
+  assert.match(again.reason, /"lots" won't do.*whole number, 1 or more\.\nHow many\?/);
+  answerApproval(id, again.id, { decision: 'allow', answers: { count: '3' } });
+  await turns(id, 1);
+  assert.deepEqual(JSON.parse(of(id, 'assistant')[0].message.content[0].text), { action: 'accept', content: { count: 3 } });
+  sendPrompt(id, `SAY${JSON.stringify([{ ...elicit, request_id: 'e2' }, { type: 'control_cancel_request', request_id: 'e2' }])}`);
+  await cards(3);
+  for (let i = 0; waitingOn(id).length && i < 1000; i++) await sleep(5);
+  assert.deepEqual(waitingOn(id), []);
+  assert.equal(of(id, 'relay_approval_result').at(-1).decision, 'cancelled');
 });

@@ -176,6 +176,8 @@ function wrapped(raw: string): TranscriptEvent[] | null {
   // A background agent or command finished: the task list (tasks.ts) folds this like Relay's own CLI reports it.
   if (t.includes('<task-notification>')) {
     const id = tag(t, 'task-id');
+    // A Monitor reports each thing it sees this way, with no status until it ends; running out of time comes as one more of those.
+    if (t.includes('<event>') && !t.includes('<status>') && !/<event>\s*\[Monitor (expired|stopped|ended)/.test(t)) return [];
     return id ? [{ type: 'system', data: { type: 'system', subtype: 'task_notification', task_id: id, tool_use_id: tag(t, 'tool-use-id') || undefined, status: tag(t, 'status') || 'completed', summary: tag(t, 'summary') } }] : [];
   }
   return null;
@@ -225,7 +227,7 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     // A compaction's summary is for the model; the apps draw the compaction itself (compact_boundary above).
     if (o.isMeta || o.isCompactSummary || !o.message) continue;
     if (o.type === 'assistant') {
-      for (const b of Array.isArray(o.message.content) ? o.message.content : []) if (b?.type === 'tool_use' && (b.name === 'Bash' || b.name === 'Agent' || b.name === 'Task')) remember(b.id, b.input);
+      for (const b of Array.isArray(o.message.content) ? o.message.content : []) if (b?.type === 'tool_use' && ['Bash', 'Agent', 'Task', 'Monitor'].includes(b.name)) remember(b.id, b.input);
       ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
       const resetsAt = o.error === 'rate_limit' ? limitReset(o.quotaLimits) : null; // the transcript's own name for it
       if (resetsAt) ev.push({ type: 'relay_limit', data: { resetsAt } });
@@ -247,9 +249,10 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     else if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) {
       const plan = o.toolUseResult?.scheduledFor || o.toolUseResult?.humanSchedule || o.toolUseResult?.endedLoopWakeup; // for loops.ts
       ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id, ...(plan && { tool_use_result: o.toolUseResult }) } });
-      // An agent or command sent to the background: running (in the tasks sheet, Home, its card) until its task-notification.
+      // An agent, a command sent to the background or a Monitor: running (in the tasks sheet, Home, its card) until its task-notification.
       const r = o.toolUseResult, use = c.find((b: any) => b?.type === 'tool_result')?.tool_use_id;
       const bg = r?.status === 'async_launched' && r.agentId ? { task_id: r.agentId, description: r.description ?? calls.get(use)?.description ?? 'Agent', task_type: 'local_agent', subagent_type: calls.get(use)?.subagent_type, output_file: r.outputFile }
+        : r?.taskId && r.timeoutMs !== undefined ? { task_id: r.taskId, description: calls.get(use)?.description ?? calls.get(use)?.command ?? 'Monitor', task_type: 'local_bash' }
         : r?.backgroundTaskId ? { task_id: r.backgroundTaskId, description: calls.get(use)?.description ?? calls.get(use)?.command ?? 'Background command', task_type: 'local_bash', output_file: r.backgroundOutputPath } : null;
       if (bg) ev.push({ type: 'system', data: { type: 'system', subtype: 'task_started', tool_use_id: use, is_backgrounded: true, ...bg } });
     }

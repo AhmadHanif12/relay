@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit
  * Endpoints: GET /api/sessions, GET /api/sessions/:id, GET /api/fs?path=, GET /api/recent-folders,
  * POST /api/sessions {cwd, model, permission_mode, prompt}, POST /api/sessions/:id/prompt {text, images?, files?}, POST /api/uploads?name= (raw bytes) -> {path}, GET /api/uploads/<id>.<ext>,
  * POST /api/sessions/:id/interrupt, POST /api/sessions/:id/archive, GET /api/commands?cwd=&agent=, GET /api/models,
- * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
+ * PATCH /api/sessions/:id {title?, model?, permission_mode?, effort?, speed?, compact_window?}, GET /api/sessions/:id/context (409 = CLI not running),
  * GET /api/machine, GET /api/sessions/:id/children, POST /api/sessions/:id/approvals/:aid {decision, always?, message?, answers?, mode?} (410 = gone),
  * GET /api/sessions/:id/tasks, GET …/tasks/:tid/output (404 = none yet), POST …/tasks/:tid/stop (409 = CLI not running),
  * POST /api/sessions/:id/btw {text, history: [{q, a}]} -> {answer} (side chat, never added to the session),
@@ -81,12 +81,12 @@ class RelayApi private constructor(val base: String) {
     /** URL to download one file from this machine. */
     fun fileUrl(path: String) = "$base/api/file?path=" + URLEncoder.encode(path, "UTF-8").replace("+", "%20")
     suspend fun recentFolders(): List<String> = get("/api/recent-folders")
-    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList(), agent: String = "claude", files: List<String> = emptyList()): Session =
+    suspend fun create(cwd: String, model: String, permissionMode: String, prompt: String, effort: String?, compactWindow: String?, images: List<OutImage> = emptyList(), agent: String = "claude", files: List<String> = emptyList(), speed: String? = null): Session =
         json.decodeFromString(call("/api/sessions", buildJsonObject {
             put("cwd", cwd); put("agent", agent); put("model", model); put("permission_mode", permissionMode); put("prompt", prompt)
-            put("effort", effort); put("compact_window", compactWindow); images(images); files(files)
+            put("effort", effort); put("speed", speed); put("compact_window", compactWindow); images(images); files(files)
         }))
-    /** [changes] is a partial {model, permission_mode, effort, compact_window} object; JsonNull = model default. */
+    /** [changes] is a partial {model, permission_mode, effort, speed, compact_window} object; JsonNull = model default. */
     suspend fun patch(id: String, changes: JsonObject): Session = json.decodeFromString(call("/api/sessions/$id", changes, "PATCH"))
     suspend fun commands(cwd: String, agent: String = "claude"): List<Command> = get("/api/commands?agent=$agent&cwd=" + URLEncoder.encode(cwd, "UTF-8").replace("+", "%20"))
     suspend fun context(id: String): ContextUsage = get("/api/sessions/$id/context")
@@ -155,6 +155,8 @@ class RelayApi private constructor(val base: String) {
     /** Carry on by itself once the plan limit (the relay_limit event at [seq]) resets, or not after all. */
     suspend fun continueAtReset(id: String, seq: Long) { call("/api/sessions/$id/limit/$seq", empty) }
     suspend fun cancelContinue(id: String) { call("/api/sessions/$id/limit", null, "DELETE") }
+    /** [what]: stop | pause | resume, for one of what goes on by itself; only a goal can be paused. */
+    suspend fun loop(id: String, loop: String, what: String) { call("/api/sessions/$id/loops/$loop/$what", empty) }
     /** Puts the session's resume command on the computer's clipboard too. */
     suspend fun copyResume(id: String) { call("/api/sessions/$id/copy-resume", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }

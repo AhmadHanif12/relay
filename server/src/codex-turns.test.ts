@@ -13,15 +13,17 @@ import { WebSocketServer, type WebSocket } from 'ws';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-turns-'));
 process.env.CODEX_BIN = 'false';
 const codex = await import('./codex.ts');
-const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, noteForAgent, subscribeNotices, RANK } = await import('./runner.ts');
+const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, noteForAgent, subscribeNotices, RANK, bgTasks, stopTask, stopLostTasks } = await import('./runner.ts');
 const { sessions, events, db } = await import('./db.ts');
 const limit = await import('./limit.ts');
 const loops = await import('./loops.ts');
 const { promptsOf } = await import('./rewind.ts');
+const { tasksOf } = await import('./tasks.ts');
+const { busySessions } = await import('./drain.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
 
 type Turn = { id: string; shown?: string; status: string; items: any[]; completedAt?: number };
-type FakeThread = { goal?: { objective: string; status: string }; id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string }[]; settings?: any; asking?: string };
+type FakeThread = { goal?: { objective: string; status: string }; id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string; command?: string }[]; settings?: any; asking?: string };
 /** Behaves as Codex 0.179 did when tried: a turn can't be stopped before it began, an interrupt leaves commands and sub-agents running. */
 class Fake {
   threads = new Map<string, FakeThread>();
@@ -36,7 +38,7 @@ class Fake {
       this.calls.push(m);
       try { ws.send(JSON.stringify({ id: m.id, result: this.handle(m.method, m.params ?? {}) })); }
       catch (e) { ws.send(JSON.stringify({ id: m.id, error: { code: -32600, message: (e as Error).message, data: (e as any).data } })); }
-      if (m.method === 'thread/resume') for (const r of this.replay.splice(0)) ws.send(JSON.stringify(r));
+      if (m.method === 'thread/resume') for (const r of this.replay.filter((x) => x.params.threadId === m.params.threadId)) { this.replay.splice(this.replay.indexOf(r), 1); ws.send(JSON.stringify(r)); }
     }); });
   }
   listen = () => new Promise<void>((r) => this.http.listen(codex.SOCKET, r));
@@ -64,7 +66,7 @@ class Fake {
   ask(t: FakeThread, itemId: string) { this.sock!.send(JSON.stringify({ id: `ask-${itemId}`, method: 'item/commandExecution/requestApproval', params: { threadId: t.id, itemId, command: 'x' } })); t.asking = `ask-${itemId}`; }
   command(t: FakeThread, id: string) {
     const item = { id, type: 'commandExecution', command: 'sleep 99', status: 'inProgress', processId: `p-${id}` }, turn = this.running(t)!;
-    turn.items.push(item); t.terminals.push({ itemId: id, processId: item.processId });
+    turn.items.push(item); t.terminals.push({ itemId: id, processId: item.processId, command: item.command });
     this.say('item/started', { threadId: t.id, turnId: turn.shown ?? turn.id, item });
   }
   limits: any = {}; // account/rateLimits/read
@@ -72,11 +74,11 @@ class Fake {
     const t = this.threads.get(p.threadId);
     if (this.draining && /^(turn\/(start|steer)|thread\/(resume|start))$/.test(method)) throw Object.assign(new Error('Server is draining; retry after reconnecting'), { data: { reason: 'serverShuttingDown' } });
     switch (method) {
-      case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] }] };
+      case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [], serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed.' }] }, { id: 'gpt-5-mini', displayName: 'y', description: '', supportedReasoningEfforts: [] }] };
       case 'account/rateLimits/read': return this.limits;
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
-      case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
+      case 'thread/resume': if (p.config) t!.terminals = []; return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
       case 'thread/turns/list': return { data: t!.turns.slice(-p.limit).reverse(), nextCursor: null };
       case 'thread/compact/start': case 'turn/start': {
         const turn: Turn = { id: randomUUID(), status: 'pending', items: p.input ? [{ id: randomUUID(), type: 'userMessage', clientId: p.clientUserMessageId }] : [] };
@@ -106,7 +108,8 @@ class Fake {
       }
       case 'thread/backgroundTerminals/list': return { data: [...t!.terminals], nextCursor: null };
       case 'thread/backgroundTerminals/terminate': {
-        const x = t!.terminals.find((c) => c.processId === p.processId)!;
+        const x = t!.terminals.find((c) => c.processId === p.processId);
+        if (!x) return { terminated: false };
         t!.terminals.splice(t!.terminals.indexOf(x), 1);
         this.say('item/completed', { threadId: t!.id, turnId: '', item: { id: x.itemId, type: 'commandExecution', command: 'sleep 99', status: 'failed', exitCode: -1 } });
         return { terminated: true };
@@ -265,6 +268,22 @@ it('/compact during a turn runs when it ends', async () => {
   assert.match(said(id), /compacts the conversation when this turn ends/);
   fake.end(thread);
   await until('compacting', () => compacts() === 1);
+});
+
+it('each turn says the speed: standard by name, and never one the model lacks', async () => {
+  assert.deepEqual((await codex.modelList()).map((m) => m.tiers), [[{ id: 'priority', name: 'Fast', description: '2x speed. Uses your plan or credits faster' }], []]);
+  const { id, thread } = session();
+  const turn = async (p: { speed?: string | null; model?: string }) => {
+    sessions.update(id, p);
+    await codex.send(id, 'hi', []);
+    fake.end(thread);
+    await until('over', () => !fake.running(thread) && sessions.get(id)!.status === 'idle');
+    return starts(thread).at(-1).serviceTier;
+  };
+  assert.equal(await turn({ model: 'gpt-5' }), null, 'off unless picked, whatever Codex kept or its config says');
+  assert.equal(await turn({ speed: 'priority' }), 'priority');
+  assert.equal(await turn({ model: 'gpt-5-mini' }), null);
+  assert.equal(await turn({ model: 'gpt-5', speed: null }), null);
 });
 
 const reviews = (t: FakeThread) => fake.calls.filter((c) => c.method === 'review/start' && c.params.threadId === t.id).map((c) => c.params.target);
@@ -602,6 +621,161 @@ it('a side question is a sample of the thread: no turn, no fork, nothing in the 
   assert.equal(fake.running(thread)?.id, thread.turns[0].id);
 });
 
+/** The session's tasks as the apps get them: id and status, newest first. */
+const tasks = (id: string) => tasksOf(id).map((x) => [x.id, x.status]);
+const results = (id: string, row: string) => data(id, 'user').map((d) => d.message.content[0]).filter((b) => b?.tool_use_id === row);
+const exits = (t: FakeThread, id: string, exitCode: number, aggregatedOutput: string) => {
+  t.terminals = t.terminals.filter((c) => c.itemId !== id);
+  fake.say('item/completed', { threadId: t.id, turnId: '', item: { id, type: 'commandExecution', command: 'sleep 99', status: exitCode ? 'failed' : 'completed', exitCode, aggregatedOutput } });
+};
+/** A sub-agent of the thread, at work. */
+function subAgent(t: FakeThread, row: string) {
+  const kid = fake.thread(randomUUID(), t.id, t.id);
+  fake.say('item/completed', { threadId: t.id, item: { id: row, type: 'subAgentActivity', kind: 'started', agentThreadId: kid.id, agentPath: '/root/x' } });
+  kid.turns.push({ id: `turn-${row}`, status: 'inProgress', items: [] });
+  fake.say('turn/started', { threadId: kid.id, turn: { id: `turn-${row}` } });
+  return kid;
+}
+
+it('a command that outlives its turn is listed and counted until it ends, a new turn meanwhile or not', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'start two', []);
+  fake.command(thread, 'bg-1'); fake.command(thread, 'bg-2');
+  fake.say('item/commandExecution/outputDelta', { threadId: thread.id, itemId: 'bg-1', delta: 'ready\n' });
+  await until('output', () => codex.liveOutputs(id).length);
+  assert.deepEqual(tasks(id), [], 'the turn has them');
+  fake.end(thread);
+  await until('listed', () => bgTasks(id) === 2);
+  assert.deepEqual(tasksOf(id).map((x) => [x.toolUseId, x.type, x.description]), [['bg-2', 'local_bash', 'sleep 99'], ['bg-1', 'local_bash', 'sleep 99']]);
+  assert.equal(sessions.get(id)!.status, 'idle');
+  assert.ok(busySessions().some((s) => s.id === id), 'an update waits for them');
+  assert.equal((codex.taskOutput(id, 'bg-1') as any).text, '$ sleep 99\nready\n');
+  await codex.send(id, 'something else', []);
+  assert.equal(thread.terminals.length, 2);
+  exits(thread, 'bg-1', 0, 'all of it\n'); exits(thread, 'bg-2', 3, '');
+  await until('ended', () => !bgTasks(id));
+  assert.deepEqual(tasks(id), [['bg-2', 'failed'], ['bg-1', 'completed']]);
+  assert.equal((codex.taskOutput(id, 'bg-1') as any).text, '$ sleep 99\nall of it\n');
+  fake.end(thread);
+  await until('second turn over', () => data(id, 'result').length === 2);
+  assert.deepEqual(tasks(id).length, 2, 'not listed again');
+});
+
+it('one command is stopped, the other goes on; one that is just ending is no error; Stop lists nothing', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'start three', []);
+  for (const c of ['s-1', 's-2', 's-3']) fake.command(thread, c);
+  fake.end(thread);
+  await until('listed', () => bgTasks(id) === 3);
+  assert.equal(await stopTask(id, 's-1'), true);
+  assert.deepEqual(tasks(id), [['s-3', 'running'], ['s-2', 'running'], ['s-1', 'killed']]);
+  assert.equal(results(id, 's-1').length, 1);
+  assert.equal(await stopTask(id, 's-1'), true, 'already over');
+  // Gone from Codex's list, its end not told yet.
+  thread.terminals = thread.terminals.filter((c) => c.itemId !== 's-2');
+  setTimeout(() => exits(thread, 's-2', 0, 'done'), 100);
+  assert.equal(await stopTask(id, 's-2'), true);
+  assert.deepEqual(tasks(id)[1], ['s-2', 'completed']);
+  // A turn's own command, stopped along with it.
+  await codex.send(id, 'go', []);
+  fake.command(thread, 's-4');
+  await codex.interrupt(id);
+  await until('stopped', () => results(id, 's-4').length);
+  assert.deepEqual(tasks(id).map((x) => x[0]), ['s-3', 's-2', 's-1']);
+  // Archived: the rest too.
+  sessions.archive(id);
+  await interrupt(id);
+  assert.deepEqual([thread.terminals, bgTasks(id)], [[], 0]);
+});
+
+it('a sub-agent at work after the turn is listed; stopping it ends its command and its waiting approval', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  const kid = subAgent(thread, 'row-1'), other = subAgent(thread, 'row-2');
+  fake.end(thread);
+  await until('parent over', () => data(id, 'result').length);
+  assert.deepEqual(tasksOf(id).map((x) => [x.id, x.toolUseId, x.type, x.status]), [[other.id, 'row-2', 'local_agent', 'running'], [kid.id, 'row-1', 'local_agent', 'running']]);
+  fake.command(kid, 'k-1'); fake.ask(kid, 'k-1');
+  await until('asks', () => data(id, 'relay_approval').length);
+  assert.equal(await stopTask(id, kid.id), true);
+  assert.deepEqual([fake.running(kid), kid.terminals, !!fake.running(other)], [undefined, [], true]);
+  assert.equal(data(id, 'relay_approval_result')[0]?.decision, 'cancelled');
+  assert.deepEqual(tasks(id), [[other.id, 'running'], [kid.id, 'killed']]);
+  assert.deepEqual((codex.taskOutput(id, kid.id) as any).entries, [{ role: 'tool', tool: 'Bash', text: 'sleep 99' }]);
+  fake.say('item/completed', { threadId: other.id, turnId: 'turn-row-2', item: { id: 'm', type: 'agentMessage', text: 'found it' } });
+  fake.command(other, 'k-2'); fake.end(other);
+  await until('it ended, its command goes on', () => tasks(id).some((x) => x[0] === 'k-2'));
+  assert.deepEqual(tasksOf(id).filter((x) => x.id === other.id).map((x) => [x.status, x.summary]), [['completed', 'found it']]);
+  assert.equal(await stopTask(id, 'k-2'), true);
+  // Given more to do.
+  other.turns.push({ id: 'again', status: 'inProgress', items: [] });
+  fake.say('turn/started', { threadId: other.id, turn: { id: 'again' } });
+  await until('listed again', () => bgTasks(id) === 1);
+  fake.end(other);
+  await until('over', () => !bgTasks(id));
+});
+
+it('after a restart: what still runs stays listed and can be stopped, what ended gets its ending', async () => {
+  const { id, thread } = session();
+  sessions.update(id, { status: 'idle' });
+  const row = (rid: string, name = 'Bash', parent: string | null = null) => emit(id, 'assistant', { type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', id: rid, name, input: { command: rid } }] } });
+  const task = (tid: string, tool_use_id: string, task_type = 'local_bash') => emit(id, 'system', { type: 'system', subtype: 'task_started', task_id: tid, tool_use_id, task_type, description: tid, is_backgrounded: true });
+  const kid = fake.thread(randomUUID(), thread.id, thread.id), done = fake.thread(randomUUID(), thread.id, thread.id);
+  kid.turns.push({ id: 'kt', status: 'inProgress', items: [] });
+  done.turns.push({ id: 'dt', status: 'completed', items: [{ id: 'm', type: 'agentMessage', text: 'the answer' }] });
+  for (const c of ['r-on', 'r-new', 'r-ended', 'r-lost', 'r-old']) row(c);
+  row('w-cut', 'Wait'); row('w-done', 'Wait'); row('a-on', 'Agent'); row('a-done', 'Agent'); row('k-asks', 'Bash', 'a-on');
+  for (const c of ['r-on', 'r-ended', 'r-lost']) task(c, c);
+  task(kid.id, 'a-on', 'local_agent'); task(done.id, 'a-done', 'local_agent');
+  thread.terminals = ['r-on', 'r-new'].map((itemId) => ({ itemId, processId: `p-${itemId}`, command: 'sleep 99' }));
+  thread.turns.push({ id: 'rt', status: 'completed', completedAt: 1, items: [{ id: 'r-ended', type: 'commandExecution', status: 'completed', exitCode: 0, aggregatedOutput: 'built' }, { id: 'w-cut', type: 'sleep', durationMs: 9e5, startedAtMs: 1, completedAtMs: null }, { id: 'w-done', type: 'sleep', durationMs: 9e5, startedAtMs: 1, completedAtMs: 60_001 }] });
+  stopLostTasks();
+  assert.equal(bgTasks(id), 5, 'not taken for lost');
+  await codex.regainAll();
+  assert.deepEqual(Object.fromEntries(tasks(id)), { 'r-on': 'running', 'r-new': 'running', 'r-ended': 'completed', 'r-lost': 'killed', [kid.id]: 'running', [done.id]: 'completed' });
+  assert.deepEqual(['r-ended', 'a-done'].map((r) => results(id, r).map((b) => [b.content, b.is_error])), [[['built', false]], [['the answer', false]]]);
+  assert.deepEqual(['r-lost', 'r-old'].map((r) => results(id, r).map((b) => b.is_error)), [[true], [true]]);
+  assert.deepEqual(['r-on', 'r-new', 'a-on', 'k-asks'].flatMap((r) => results(id, r)), []);
+  assert.deepEqual(['w-cut', 'w-done'].map((r) => results(id, r).map((b) => [b.content, b.is_error])), [[['Stopped waiting', false]], [['Waited 1 min', false]]]);
+  const n = events.after(id, 0).length;
+  await codex.regainAll();
+  assert.equal(events.after(id, 0).length, n, 'told once');
+  fake.ask(kid, 'k-asks');
+  await until('its approval arrives', () => data(id, 'relay_approval').length);
+  assert.equal(await stopTask(id, kid.id), true);
+  assert.equal(await stopTask(id, 'r-on'), true);
+  assert.equal(results(id, 'r-on').length, 1);
+  exits(thread, 'r-new', 0, '');
+  await until('all over', () => !bgTasks(id));
+});
+
+it('the connection breaks: background work is followed on; Codex gone: it ended', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  fake.command(thread, 'l-1');
+  const kid = subAgent(thread, 'l-row');
+  fake.end(thread);
+  await until('listed', () => bgTasks(id) === 2);
+  fake.replay = [{ id: 'again', method: 'item/commandExecution/requestApproval', params: { threadId: kid.id, command: 'x' } }];
+  const seen = fake.sock;
+  seen!.terminate();
+  await until('back, with what waits', () => data(id, 'relay_approval').length);
+  assert.ok(fake.sock !== seen);
+  assert.equal(bgTasks(id), 2);
+  assert.ok(answerApproval(id, data(id, 'relay_approval')[0].id, { decision: 'allow' }));
+  fake.end(kid);
+  await until('its end', () => bgTasks(id) === 1);
+  const threads = fake.threads;
+  await fake.close();
+  await until('all over', () => !bgTasks(id));
+  assert.equal(tasksOf(id).find((x) => x.id === 'l-1')!.status, 'killed');
+  assert.equal(results(id, 'l-1').length, 1);
+  assert.equal(sessions.get(id)!.status, 'idle');
+  fake = new Fake(); fake.threads = threads;
+  await fake.listen();
+  await codex.loadThread(sessions.get(id)!); // connected again, for the tests below
+});
+
 it('a rename reaches Codex, now or when it next loads the thread', async () => {
   const { id, thread } = session();
   await codex.rename(id, 'new name');
@@ -660,6 +834,21 @@ it('Stop pauses the goal before the turn, so the next one never starts', async (
   await sleep(50);
   assert.deepEqual([goalOf(id).state, fake.running(thread), sessions.get(id)!.status], ['paused', undefined, 'idle']);
   assert.match(said(id), /Stopped, and the goal is paused/);
+});
+
+it('a goal with a command left from an earlier turn: Stop pauses the goal and leaves the command, which has its own Stop', async () => {
+  const { id, thread } = session();
+  await codex.send(id, '/goal x', []);
+  fake.command(thread, `bg-${id}`);
+  await until('its command', () => data(id, 'assistant').length);
+  fake.end(thread);
+  await until('the next turn', () => data(id, 'result').length === 1 && codex.isWorking(id));
+  assert.equal(bgTasks(id), 1);
+  await interrupt(id);
+  await until('idle', () => sessions.get(id)!.status === 'idle');
+  assert.deepEqual([goalOf(id).state, bgTasks(id), thread.terminals.length], ['paused', 1, 1]);
+  await stopTask(id, `bg-${id}`);
+  assert.deepEqual([goalOf(id).state, bgTasks(id), thread.terminals.length], ['paused', 0, 0]);
 });
 
 it('/compact and /review get their turn between those of a goal, which then goes on', async () => {

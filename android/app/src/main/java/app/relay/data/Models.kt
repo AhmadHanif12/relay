@@ -18,6 +18,7 @@ data class Session(
     @SerialName("permission_mode") val permissionMode: String,
     val effort: String? = null,              // null = model default
     @SerialName("compact_window") val compactWindow: String? = null, // null | auto | token count
+    val speed: String? = null,               // null = standard, else one of the model's tiers
     val status: String,                      // idle | running | error
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
@@ -33,6 +34,7 @@ data class Session(
     val wf: Int = 0,                         // of those, workflows
     val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there
     val plan: List<Step>? = null,            // GET /api/sessions/:id: the task list to pin, if any (older than the loaded page)
+    val loops: List<Loop> = emptyList(),     // what goes on by itself; empty from an older server
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
@@ -44,6 +46,22 @@ data class Session(
     val waitingCount get() = (waiting as? JsonPrimitive)?.intOrNull ?: waitingIds?.size ?: 0
     /** Title with @mention tokens shown as plain @Title. */
     val label get() = plainMentions(title)
+}
+
+/** Work that goes on by itself: a self-paced loop (kind "wakeup"), a scheduled job ("cron") or Codex's goal ("goal").
+ *  [state]: waiting | working | paused | blocked | limited | stopping. [at]: its next run, once known; [every]: "Every 5 minutes";
+ *  [held]: paused by Relay for a moment, or its wakeup is Relay's to send. */
+@Serializable
+data class Loop(val id: String, val kind: String, val text: String = "", val every: String? = null, val at: Long? = null, val state: String = "waiting", val held: Boolean = false) {
+    val name get() = when (kind) { "goal" -> "Goal"; "wakeup" -> "Loop"; else -> "Scheduled" }
+    /** For the session list, while nothing runs. */
+    val mark get() = when {
+        kind == "wakeup" -> "Loop, runs again by itself"
+        kind != "goal" -> "Runs on a schedule"
+        state == "working" -> "Working on a goal…"
+        state == "paused" -> "Goal paused"
+        else -> "Goal stopped"
+    }
 }
 
 /** GET /api/apk: newest Android build on a machine; [url] is a signed /api/file link. */
@@ -108,7 +126,12 @@ data class PromptRef(val seq: Long, val text: String, val first: Boolean = false
 data class Command(val name: String, val description: String = "", val argumentHint: String = "", val builtin: Boolean = false)
 
 @Serializable
-data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList(), val isDefault: Boolean = false)
+data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList(), val isDefault: Boolean = false,
+    val tiers: List<Tier> = emptyList()) // empty: the model has none, or an older server
+
+/** A faster speed the model offers; [description] says what it costs. */
+@Serializable
+data class Tier(val id: String, val name: String, val description: String = "")
 
 /** Agents a session can run: key -> label, description. */
 val AGENTS = listOf(Option("claude", "Claude Code", "Anthropic"), Option("codex", "Codex", "OpenAI, uses your ChatGPT plan"))
@@ -145,6 +168,12 @@ fun effortOptions(model: ModelInfo?) =
     listOf(Option("", "Model default", "Whatever the model normally uses")) +
         (model?.efforts ?: ALL_EFFORTS).map { Option(it, it.replaceFirstChar(Char::uppercase), if (it == "persistent") "Works for hours or days, sleeping between checks" else "") }
 fun effortLabel(e: String?) = e?.replaceFirstChar(Char::uppercase) ?: "Default"
+
+/** "" key = null (standard). */
+fun speedOptions(model: ModelInfo?) =
+    listOf(Option("", "Standard", "Normal speed and usage")) + model?.tiers.orEmpty().map { Option(it.id, it.name, it.description) }
+/** null = standard. Codex's id for Fast is priority. */
+fun speedLabel(v: String?) = when (v) { null -> "Standard"; "priority" -> "Fast"; else -> v.replaceFirstChar(Char::uppercase) }
 
 val WINDOWS = listOf(
     Option("auto", "Auto", "Compact when the model's window fills"),
@@ -360,6 +389,7 @@ data class ChatState(
     val hasOlder: Boolean = false,           // history before items[0] not loaded yet (see ChatStore.loadOlder)
     val suggestion: String? = null,          // predicted next prompt after the last turn; cleared by the next prompt
     val head: Int = 0,                       // items prepended by loadOlder; index - head is a stable row key
+    val loops: List<Loop>? = null,           // newest relay_loops loaded; null = none loaded
     val plan: List<Step>? = null,            // newest relay_plan loaded (empty = finished and moved on); null = none loaded
 )
 

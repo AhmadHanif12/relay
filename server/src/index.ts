@@ -41,6 +41,8 @@ const validModel = async (m: string, agent: Agent = 'claude') => (await models(a
 // null = model default / 'auto' window; otherwise an effort level (Codex: one the model lists) or a token count >= 100k.
 const validEffort = async (e: unknown, agent: Agent = 'claude', model = '') => e === null ||
   (typeof e === 'string' && (agent === 'codex' ? !!(await codex.modelList()).find((x) => x.value === model)?.efforts.includes(e) : EFFORTS.has(e)));
+// null = standard; otherwise a faster tier the model lists.
+const validSpeed = async (v: unknown, agent: Agent, model: string) => v === null || !!(await models(agent)).find((x) => x.value === model)?.tiers.some((t) => t.id === v);
 type InImage = { media_type: string; data: string };
 // 20 = the most the Claude API takes per message before its stricter 2000x2000 rule; clients re-encode to <= 2000 px, <= 5 MB.
 const MAX_IMAGES = 20;
@@ -322,7 +324,7 @@ app.get('/api/usage', async (req) =>
 app.patch('/api/sessions/:id', async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
-  const b = (req.body ?? {}) as { title?: string; model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null };
+  const b = (req.body ?? {}) as { title?: string; model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null; speed?: string | null };
   if (b.title !== undefined) {
     const title = typeof b.title === 'string' ? b.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
     if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
@@ -332,10 +334,12 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     else if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
   }
   const p: Parameters<typeof applySettings>[1] = {};
-  const { agent, model: curModel } = sessions.get(id)!;
+  const { agent, model: curModel, speed: curSpeed } = sessions.get(id)!;
   if (b.model !== undefined) { if (!(await validModel(b.model, agent))) return reply.code(400).send({ error: 'bad model' }); p.model = b.model; }
   if (b.permission_mode !== undefined) { if (!MODES.has(b.permission_mode)) return reply.code(400).send({ error: 'bad mode' }); p.permission_mode = b.permission_mode; }
   if (b.effort !== undefined) { if (!(await validEffort(b.effort, agent, p.model ?? curModel))) return reply.code(400).send({ error: 'bad effort' }); p.effort = b.effort; }
+  if (b.speed !== undefined) { if (!(await validSpeed(b.speed, agent, p.model ?? curModel))) return reply.code(400).send({ error: 'bad speed' }); p.speed = b.speed; }
+  else if (p.model && !(await validSpeed(curSpeed, agent, p.model))) p.speed = null; // the new model doesn't have it (an older app doesn't say so)
   if (b.compact_window !== undefined) {
     if (agent === 'codex' && b.compact_window !== null) return reply.code(400).send({ error: 'Codex sessions have no auto-compact setting' });
     if (!validWindow(b.compact_window)) return reply.code(400).send({ error: 'bad window' });
@@ -370,7 +374,8 @@ app.get('/api/sessions/:id/tasks', async (req, reply) => {
   if (!s) return reply.code(404).send({ error: 'not found' });
   const live = isLive(id);
   // A terminal or the desktop app holding the session keeps its background work going (its events come from the transcript).
-  const ev = tasksOf(id, live || (!!s.sdk_session_id && heldOnComputer(s.sdk_session_id)));
+  // Codex's are followed for as long as they run, loaded or not.
+  const ev = tasksOf(id, live || s.agent === 'codex' || (!!s.sdk_session_id && heldOnComputer(s.sdk_session_id)));
   // Relay's own CLI reports its tasks as events; anything else running the session only leaves files.
   return withFileTasks(ev, s.sdk_session_id, !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id), live);
 });
@@ -406,7 +411,7 @@ app.post('/api/sessions/:id/workflows/:wid/resume', async (req, reply) => {
 app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {
   const { id, tid } = req.params as { id: string; tid: string };
   const s = sessions.get(id);
-  const out = s && (taskOutput(id, tid) || (s.sdk_session_id && await fileTaskOutput(s.sdk_session_id, tid)));
+  const out = s?.agent === 'codex' ? codex.taskOutput(id, tid) : s && (taskOutput(id, tid) || (s.sdk_session_id && await fileTaskOutput(s.sdk_session_id, tid)));
   return out || reply.code(404).send({ error: 'no output (yet)' });
 });
 
@@ -465,7 +470,7 @@ app.get('/api/sessions', async () => {
   return Promise.all(sessions.list().map(async (s) => {
     const live = isLive(s.id);
     // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
-    const out = live || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
+    const out = live || s.agent === 'codex' || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
     // Background commands and agents the computer reported in its transcript (files only cover agents and workflows).
     if (out && held.has(s.sdk_session_id!)) for (const t of tasksOf(s.id))
       if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
@@ -503,10 +508,10 @@ app.post('/api/sessions/:id/copy-resume', async (req, reply) => {
 });
 
 app.post('/api/sessions', async (req, reply) => {
-  const b = req.body as { cwd?: string; agent?: Agent; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; images?: InImage[]; files?: string[] };
+  const b = req.body as { cwd?: string; agent?: Agent; model?: string; permission_mode?: string; prompt?: string; effort?: string | null; compact_window?: string | null; speed?: string | null; images?: InImage[]; files?: string[] };
   const agent = b.agent ?? 'claude';
   if (!AGENTS.has(agent)) return reply.code(400).send({ error: 'unknown agent' });
-  const effort = b.effort ?? null, compact_window = agent === 'codex' ? null : b.compact_window ?? null;
+  const effort = b.effort ?? null, speed = b.speed ?? null, compact_window = agent === 'codex' ? null : b.compact_window ?? null;
   const cwd = b.cwd && insideRoot(b.cwd);
   let model = b.model;
   if (!model && agent === 'codex') {
@@ -517,10 +522,10 @@ app.post('/api/sessions', async (req, reply) => {
   const prompt = b.prompt?.trim() ?? '';
   const files = attached(b.files);
   if (!files) return reply.code(400).send({ error: FILES_ERR });
-  if (!cwd || !(await validModel(model, agent)) || !MODES.has(permission_mode) || !(await validEffort(effort, agent, model)) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length || files.length))
+  if (!cwd || !(await validModel(model, agent)) || !MODES.has(permission_mode) || !(await validEffort(effort, agent, model)) || !(await validSpeed(speed, agent, model)) || !validWindow(compact_window) || !validImages(b.images) || !(prompt || b.images?.length || files.length))
     return reply.code(400).send({ error: 'need cwd under home, valid model/mode and a prompt' });
   const id = randomUUID();
-  sessions.create({ id, cwd, agent, model, permission_mode, effort, compact_window, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || files[0]?.name || 'Image' });
+  sessions.create({ id, cwd, agent, model, permission_mode, effort, compact_window, speed, title: prompt.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').slice(0, 80) || files[0]?.name || 'Image' });
   sendPrompt(id, prompt, 'user', saveImages(b.images ?? []), false, files);
   return sessions.get(id);
 });
@@ -852,7 +857,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
 // What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); loops.start(cutOff); });
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); loops.start(cutOff); void codex.regainAll(); });
 ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));

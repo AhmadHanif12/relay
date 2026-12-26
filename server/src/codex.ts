@@ -13,12 +13,13 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import WebSocket from 'ws';
-import type { Command } from './commands.js';
+import type { Command, Tier } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { insideRoot, mimeOf } from './fsguard.js';
+import { entriesOf, tasksOf, type Task } from './tasks.js';
 import { git } from './git.js';
 import * as loops from './loops.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
+import { emit, partial, setStatus, turnEnded, ask, askInput, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -155,7 +156,9 @@ const baseOf = (s: Pick<Session, 'cwd' | 'model' | 'permission_mode'>) => {
   return { cwd: s.cwd, runtimeWorkspaceRoots: [s.cwd], model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
 };
 /** Codex lets one process at a time have a thread open. Its refusal, in words that say what to do. */
-const resume = (rpc: Rpc, params: object) => rpc.call('thread/resume', { ...params, excludeTurns: true }).catch((e: Error) => {
+const resume = async (rpc: Rpc, { config, ...params }: { threadId: string; config?: object }) => rpc.call('thread/resume', { ...params, excludeTurns: true,
+  // Given a config, Codex loads a thread it already has afresh, which ends the commands left running in it.
+  ...(config && !(await loadedIds(rpc)).includes(params.threadId) && { config }) }).catch((e: Error) => {
   if (!/active writer/i.test(e.message)) throw e;
   throw Object.assign(new Error('This conversation is still open in Codex somewhere else on this computer. Close it there, wait about two minutes (Codex keeps it a little longer), then try again.'), { statusCode: 409 });
 });
@@ -317,14 +320,9 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   // Settings as they are now, not as they were before all the waiting above.
   const now = sessions.get(sessionId);
   if (!now) return;
-  const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(now.permission_mode);
-  const effort = now.effort ?? list.find((m) => m.value === now.model)?.defaultEffort ?? t.effort ?? null;
-  // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
-  // mode it is; its settings win over model and effort.
-  const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
+  const { approvalsReviewer } = policy(now.permission_mode);
   const start = async () => {
-    // summary: what it was thinking, in short. Models that have none leave it out.
-    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', ...(effort ? { effort } : {}) };
+    const settings = settingsOf(t, now, list);
     if (!target) return rpc.call('turn/start', { ...settings, input, clientUserMessageId, runtimeWorkspaceRoots: [now.cwd] });
     await rpc.call('thread/settings/update', settings); // a review takes the thread's
     return rpc.call('review/start', { threadId: t.threadId, target });
@@ -371,6 +369,19 @@ function goesOn(t?: Thread) {
   goal(t.sessionId, 'resume').catch((e: Error) => emit(t.sessionId, 'relay_error', { message: `The goal is still paused: ${e.message}` }));
 }
 
+/** What a turn runs with, as the session is set now. */
+function settingsOf(t: Thread, now: Session, list: CodexModel[]) {
+  const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(now.permission_mode);
+  const effort = now.effort ?? list.find((m) => m.value === now.model)?.defaultEffort ?? t.effort ?? null;
+  // Codex keeps a thread's last speed too, even on a model without it: null puts it back to standard, whatever its config says.
+  const serviceTier = list.find((m) => m.value === now.model)?.tiers.some((x) => x.id === now.speed) ? now.speed : null;
+  // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
+  // mode it is; its settings win over model and effort.
+  const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
+  // summary: what it was thinking, in short. Models that have none leave it out.
+  return { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', serviceTier, ...(effort ? { effort } : {}) };
+}
+
 /** Starts a turn and waits until it runs: before that Codex can neither steer nor stop it. */
 async function begin(t: Thread, next: NonNullable<Thread['next']>, start: () => Promise<unknown>) {
   t.next = next;
@@ -386,7 +397,8 @@ const STUCK = "Codex didn't stop: what it was doing may still be running, with t
  * turns of its sub-agents (threads of their own). all: also commands still running from earlier turns; otherwise
  * those stay (a dev server the user had it start). failed = something may still run.
  */
-async function halt(t: Thread, all: boolean): Promise<'idle' | 'stopped' | 'failed'> {
+const halt = (t: Thread, all: boolean) => quietly(t.sessionId, () => haltNow(t, all));
+async function haltNow(t: Thread, all: boolean): Promise<'idle' | 'stopped' | 'failed'> {
   const turn = t.turnId, end = Date.now() + 8000;
   const work = async () => {
     const rpc = await connect();
@@ -403,21 +415,31 @@ async function halt(t: Thread, all: boolean): Promise<'idle' | 'stopped' | 'fail
       await Promise.all(busy.map((x) => stop(x.id, ''))); // '' = whichever turn it runs
     }
     if (!did) return 'idle';
-    for (;; await sleep(100)) {
-      const left = (await Promise.all(family.map(async ({ id }) =>
-        ((await rpc.call('thread/backgroundTerminals/list', { threadId: id })).data ?? [])
-          .filter((c: any) => all || id !== t.threadId || t.items.get(c.itemId)?.turnId === turn)
-          .map((c: any) => ({ threadId: id, processId: c.processId }))))).flat();
-      if (!left.length) return 'stopped';
-      if (Date.now() > end) return 'failed';
-      await Promise.all(left.map((c) => rpc.call('thread/backgroundTerminals/terminate', c).catch(() => {})));
-    }
+    return await terminate(rpc, family.map((x) => x.id), (c, id) => all || id !== t.threadId || t.items.get(c.itemId)?.turnId === turn, end) ? 'stopped' : 'failed';
   };
   return Promise.race([work(), sleep(10_000, 'failed' as const, { ref: false })]).catch(() => 'failed' as const);
 }
 
+const terminalsOf = async (rpc: Rpc, threadId: string): Promise<{ itemId: string; processId: string; command: string }[]> =>
+  (await rpc.call('thread/backgroundTerminals/list', { threadId })).data ?? [];
+/** Ends the running commands of these threads that `which` picks. false = some were still there at `end`. */
+async function terminate(rpc: Rpc, threadIds: string[], which: (c: { itemId: string }, threadId: string) => boolean, end: number): Promise<boolean> {
+  for (;; await sleep(100)) {
+    const left = (await Promise.all(threadIds.map(async (threadId) =>
+      (await terminalsOf(rpc, threadId)).filter((c) => which(c, threadId)).map(({ processId }) => ({ threadId, processId }))))).flat();
+    if (!left.length) return true;
+    if (Date.now() > end) return false;
+    await Promise.all(left.map((c) => rpc.call('thread/backgroundTerminals/terminate', c).catch(() => {})));
+  }
+}
+
 /** The thread and its sub-agents', as far as Codex has them loaded (only those can be running). */
 async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
+  const all = (await Promise.all((await loadedIds(rpc)).map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter(Boolean);
+  const tree = all.find((x) => x.id === root)?.sessionId ?? root; // shared by a thread and its sub-agents
+  return all.filter((x) => x.id === root || (x.parentThreadId && x.sessionId === tree));
+}
+async function loadedIds(rpc: Rpc): Promise<string[]> {
   const ids: string[] = [];
   let cursor: string | null = null;
   do {
@@ -425,9 +447,7 @@ async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
     ids.push(...(page.data ?? []));
     cursor = page.nextCursor ?? null;
   } while (cursor);
-  const all = (await Promise.all(ids.map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter(Boolean);
-  const tree = all.find((x) => x.id === root)?.sessionId ?? root; // shared by a thread and its sub-agents
-  return all.filter((x) => x.id === root || (x.parentThreadId && x.sessionId === tree));
+  return ids;
 }
 
 export async function interrupt(sessionId: string) {
@@ -441,6 +461,8 @@ export async function interrupt(sessionId: string) {
       .catch((e: Error) => emit(sessionId, 'relay_error', { message: `The goal couldn't be paused: ${e.message}` }));
   }
   if (t) await stopTurn(t);
+  // Archived: nobody sees what it left running anymore.
+  if (sessions.get(sessionId)?.archived) await Promise.all(tasksOf(sessionId).filter(runs).map((x) => stopTask(sessionId, x.id).catch(() => {})));
 }
 async function stopTurn(t: Thread) {
   t.later = undefined; t.goOn = false;
@@ -454,9 +476,9 @@ export async function modeChanged(sessionId: string, mode: string) {
   else if (t && loops.goalOn(sessionId)) await connect().then((rpc) => settle(rpc, t)).catch(() => {}); // the goal's next turn
 }
 /** Turns nobody here starts (a goal's, a sub-agent reporting back, a laptop) take the thread's settings, not Relay's. */
-function settle(rpc: Rpc, t: Thread) {
-  const s = sessions.get(t.sessionId), { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(s?.permission_mode ?? '');
-  return rpc.call('thread/settings/update', { threadId: t.threadId, sandboxPolicy, approvalPolicy, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(s && { model: s.model }), ...(s?.effort && { effort: s.effort }) });
+async function settle(rpc: Rpc, t: Thread) {
+  const list = await modelList().catch(() => []), s = sessions.get(t.sessionId);
+  if (s) await rpc.call('thread/settings/update', settingsOf(t, s, list));
 }
 async function tighten(t: Thread) {
   void connect().then((rpc) => settle(rpc, t)).catch(() => {});
@@ -471,6 +493,7 @@ export function pickUp(sessionId: string, goOn?: (left: LeftOver) => Message[]):
   const log = events.after(sessionId, 0), asOf = stopsOf(sessionId); // as the restart left it
   return inLine(sessionId, async () => {
     const ok = await follow(sessionId);
+    await regain(sessionId);
     // In the same place in line: what the user sends meanwhile comes after what was left.
     if (goOn && !quitting) for (const m of goOn(await leftOver(sessionId, log, ok))) await attempt(sessionId, m, asOf);
     return ok;
@@ -530,10 +553,155 @@ async function follow(sessionId: string): Promise<boolean> {
   }
 }
 
+// ---------------------------------------------------------------- work that outlives its turn
+// Commands a turn left running, and sub-agents, are told to the log as Claude Code tells its background tasks (tasks.ts):
+// the apps' list, the session list's count and the update drain go by that. A task's id is the command's item, or the
+// sub-agent's thread.
+const working = new Set<string>(); // those Relay follows
+const runs = (x: Task) => x.status === 'running' || x.status === 'pending';
+const threadsOf = (sessionId: string) => [...threads.values(), ...kids.values()].filter((x) => x.sessionId === sessionId);
+
+function begun(sessionId: string, id: string, tool_use_id: string | undefined, task_type: 'local_bash' | 'local_agent', what: string) {
+  if (working.has(id)) return;
+  working.add(id);
+  emit(sessionId, 'system', { type: 'system', subtype: 'task_started', task_id: id, tool_use_id, task_type, is_backgrounded: true, description: what.replace(/\s+/g, ' ').trim().slice(0, 200) });
+}
+function ended(sessionId: string, id: string, status: 'completed' | 'failed' | 'stopped', summary?: string) {
+  if (working.delete(id)) emit(sessionId, 'system', { type: 'system', subtype: 'task_notification', task_id: id, status, ...(summary && { summary }) });
+}
+// -1: Codex ended it itself, as it was told to.
+const commandEnded = (t: Thread, item: any) => ended(t.sessionId, item.id, item.exitCode === -1 ? 'stopped' : item.status === 'completed' && !item.exitCode ? 'completed' : 'failed');
+
+/** The commands a thread still runs that aren't its running turn's. */
+function outlived(t: Thread) {
+  if (halting.has(t.sessionId)) return;
+  for (const [id, item] of t.items)
+    if (item.type === 'commandExecution' && item.status === 'inProgress' && !(t.turnId && item.turnId === t.turnId)) begun(t.sessionId, id, id, 'local_bash', unwrapShell(item.command ?? ''));
+}
+/** While something is being stopped, a turn's end leaves its commands for a moment: they aren't listed for that. */
+const halting = new Set<string>();
+async function quietly<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  halting.add(sessionId);
+  try { return await fn(); }
+  finally { halting.delete(sessionId); threadsOf(sessionId).forEach(outlived); }
+}
+
+/** Stops one of them. false = Relay has no hold of it (Codex is gone, or not looked at yet since a restart). */
+export async function stopTask(sessionId: string, id: string): Promise<boolean> {
+  if (!working.has(id)) return !tasksOf(sessionId).some((x) => x.id === id && runs(x)); // it just ended by itself
+  if (!threadOf(sessionId)) return false;
+  const rpc = await connect(), kid = kids.has(id);
+  const gone = await quietly(sessionId, async () => {
+    if (kid) await rpc.call('turn/interrupt', { threadId: id, turnId: '' }).catch(() => {}); // its command goes on without it: stopped too
+    const ok = await terminate(rpc, kid ? [id] : threadsOf(sessionId).map((x) => x.threadId), (c) => kid || c.itemId === id, Date.now() + 5000);
+    for (let i = 0; ok && i < 40 && working.has(id); i++) await sleep(50); // its end is told by Codex
+    return ok;
+  });
+  if (gone && working.has(id)) await regain(sessionId); // it ended without a word
+  if (working.has(id)) throw new Error("Codex didn't stop it: try again");
+  return true;
+}
+
+/** What a task shows when opened: a command and what it printed (the end of it while it runs), or a sub-agent's calls. */
+export function taskOutput(sessionId: string, id: string) {
+  const task = tasksOf(sessionId).find((x) => x.id === id);
+  if (!task) return null;
+  const log = events.after(sessionId, 0);
+  if (task.type === 'local_agent') {
+    const entries = entriesOf(log.map((e) => e.data as any).filter((m) => m?.parent_tool_use_id && m.parent_tool_use_id === task.toolUseId)).filter((e) => e.text);
+    return entries.length ? { kind: 'transcript' as const, entries, size: 0, truncated: false } : null;
+  }
+  const blocks = blocksIn(log), raw = threadOf(sessionId)?.output?.get(id)?.raw;
+  const result = blocks.find((b) => b.type === 'tool_result' && b.tool_use_id === id)?.content ?? '';
+  const text = `$ ${blocks.find((b) => b.type === 'tool_use' && b.id === id)?.input?.command ?? task.description}\n${raw === undefined ? result : outputTail(raw)}`;
+  return { kind: 'text' as const, text, size: text.length, truncated: (raw?.length ?? 0) > 4000 };
+}
+
+/** Whether a Codex runs that a new connection would reach. */
+async function answers() { const ws = UNIX ? await dial() : null; ws?.close(); return !!ws; }
+
+/** After Relay lost sight of them (it restarted, or the connection broke): what still runs is followed on, and stays
+ *  listed; what doesn't gets its ending, in the list and on its row in the chat. Codex isn't started for it. */
+async function regain(sessionId: string) {
+  const s = sessions.get(sessionId), root = s?.sdk_session_id;
+  if (!root || quitting) return;
+  const open = () => { // rows without a result; parent: the row they're under
+    const rows = new Map<string, { name: string; parent: string | null }>();
+    for (const { data } of events.after(sessionId, 0) as { data: any }[]) for (const b of blocksIn([{ data }])) {
+      if (b.type === 'tool_use' && /^(Bash|Agent|Wait)$/.test(b.name)) rows.set(b.id, { name: b.name, parent: data.parent_tool_use_id ?? null });
+      else if (b.type === 'tool_result') rows.delete(b.tool_use_id);
+    }
+    return rows;
+  };
+  const known = tasksOf(sessionId);
+  if (!known.some(runs) && !open().size) return;
+  const alive = new Set<string>(), past = new Map<string, any>(); // past: how Codex's history says they ended
+  let t: Thread | undefined;
+  try {
+    if (conn || await answers()) {
+      const rpc = await connect();
+      const family = await familyOf(rpc, root);
+      if (family.some((x) => x.id === root)) t = await load(rpc, s);
+      for (const x of t ? family : []) {
+        const commands = await terminalsOf(rpc, x.id), active = x.status?.type === 'active';
+        let own: Thread = t!;
+        if (x.id !== root) {
+          const task = known.find((k) => k.id === x.id);
+          if (!task?.toolUseId || !(active || commands.length)) continue;
+          own = kids.get(x.id) ?? { sessionId, threadId: x.id, agent: task.toolUseId, mine: new Set(), items: new Map(), used: new Set() };
+          if (!own.turnId) { // not heard from yet
+            for (const id of open().keys()) own.used.add(id);
+            kids.set(x.id, own); // before it's resumed, as in load(): its waiting approvals come along
+            await rpc.call('thread/resume', { threadId: x.id, excludeTurns: true });
+            if (active) own.turnId ??= (await lastTurn(rpc, x.id))?.id;
+          }
+          if (active) {
+            alive.add(x.id).add(task.toolUseId);
+            if (runs(task)) working.add(x.id); else begun(sessionId, x.id, task.toolUseId, 'local_agent', task.description);
+          }
+        }
+        for (const c of commands) {
+          alive.add(c.itemId);
+          if (known.some((k) => k.id === c.itemId && runs(k))) working.add(c.itemId);
+          if (!own.items.has(c.itemId)) own.items.set(c.itemId, { id: c.itemId, type: 'commandExecution', status: 'inProgress', command: c.command });
+        }
+        outlived(own);
+      }
+      for (const turn of await lastTurns(rpc, root, 20)) for (const i of turn.items ?? []) if (i.status !== 'inProgress') past.set(i.id, i);
+      for (const k of known) if (k.type === 'local_agent' && runs(k) && !alive.has(k.id)) {
+        const turn = await lastTurn(rpc, k.id).catch(() => null);
+        if (turn?.status === 'completed') past.set(k.id, turn.items?.findLast((i: any) => i.type === 'agentMessage') ?? {});
+      }
+    }
+  } catch { /* what couldn't be looked at can't be followed or stopped either: over, as far as Relay goes */ }
+  if (quitting || !sessions.get(sessionId)) return;
+  const over = (id: string) => !alive.has(id) && !(t?.turnId && t.items.get(id)?.turnId === t.turnId);
+  const GONE = "Ended while Relay wasn't following it";
+  const rows = open(), at = t ?? { sessionId, threadId: root, mine: new Set<string>(), items: new Map(), used: new Set<string>() };
+  for (const k of tasksOf(sessionId)) if (runs(k) && over(k.id)) {
+    const end = past.get(k.id);
+    working.add(k.id);
+    if (k.type === 'local_agent') {
+      if (rows.delete(k.toolUseId!)) toolResult(at, k.toolUseId!, end ? end.text ?? '' : GONE, !end, null);
+      ended(sessionId, k.id, end ? 'completed' : 'stopped', end ? end.text : GONE);
+    } else if (end) commandEnded(at, end); else ended(sessionId, k.id, 'stopped', GONE);
+  }
+  for (const [id, { name, parent }] of rows) if (over(id) && !alive.has(parent ?? '')) {
+    const end = past.get(id);
+    if (end?.type === 'commandExecution' || end?.completedAtMs) { at.used.add(id); completed(at, end); }
+    else if (name === 'Wait') toolResult(at, id, 'Stopped waiting', false, parent); // as finish() says it
+    else toolResult(at, id, GONE, true, parent);
+  }
+}
+/** At startup, for the chats no turn was running in (pickUp has the others). */
+export async function regainAll() {
+  for (const s of sessions.list()) if (s.agent === 'codex') await inLine(s.id, () => regain(s.id)).catch(() => {});
+}
+
 /** Relay and Codex are being stopped together. Codex would finish its turns first, holding up the restart, with nobody
  *  to answer it: they end now, and the next Relay tells the chats. */
 export async function quit() {
-  const busy = [...threads.values()].some((t) => t.turnId || t.next);
+  const busy = [...threads.values(), ...kids.values()].some((t) => t.turnId || t.next);
   quitting = true;
   if (!conn || !busy) return;
   await Promise.race([sleep(3000), (async () => {
@@ -642,13 +810,14 @@ export async function rewindTo(sessionId: string, p: { cid?: string; text: strin
   return true;
 }
 
-export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean; defaultEffort?: string };
+export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean; defaultEffort?: string; tiers: Tier[] };
 let models: Promise<CodexModel[]> | undefined;
 /** Models this Codex login can use. Cached for the life of the server. */
 export function modelList(): Promise<CodexModel[]> {
   models ??= connect().then((rpc) => rpc.call('model/list', {})).then((r) => (r.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({
     value: m.id, displayName: m.displayName, description: m.description, isDefault: !!m.isDefault,
     efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort), defaultEffort: m.defaultReasoningEffort,
+    tiers: (m.serviceTiers ?? []).map((t: any) => ({ id: t.id, name: t.name, description: `${String(t.description ?? '').replace(/\.$/, '')}. Uses your plan or credits faster`.replace(/^\. /, '') })),
   }))).catch((e) => { models = undefined; throw e; });
   return models;
 }
@@ -792,7 +961,10 @@ function use(t: Thread, item: any) {
 function spawned(t: Thread, item: any) {
   const ids: string[] = item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds ?? []
     : item.type === 'subAgentActivity' && item.kind === 'started' ? [item.agentThreadId] : [];
-  for (const id of ids) if (!threads.has(id) && !kids.has(id)) kids.set(id, { sessionId: t.sessionId, threadId: id, agent: item.id, mine: new Set(), items: new Map(), used: new Set() });
+  for (const id of ids) if (!threads.has(id) && !kids.has(id)) {
+    kids.set(id, { sessionId: t.sessionId, threadId: id, agent: item.id, mine: new Set(), items: new Map(), used: new Set() });
+    begun(t.sessionId, id, item.id, 'local_agent', item.prompt?.split('\n')[0] || item.agentPath || 'Sub-agent');
+  }
 }
 
 /** A turn's items, once it's over. A command can outlive its turn: its result still belongs to the row it already has. */
@@ -805,15 +977,20 @@ function forgetDone(t: Thread) {
 function kidNotify(t: Thread, method: string, p: any) {
   const item = p.item;
   if (method === 'item/started' || method === 'item/completed') {
-    t.items.set(item.id, item);
+    t.items.set(item.id, { ...item, turnId: p.turnId });
     spawned(t, item);
     if (method === 'item/completed' || (item.type !== 'fileChange' && item.type !== 'webSearch')) use(t, item); // an edit once it's made: it may wait long for an approval
     if (method === 'item/completed' && item.type === 'agentMessage' && item.text?.trim()) t.lastText = item.text;
-    if (method === 'item/completed' && item.type === 'commandExecution') toolResult(t, item.id, '', false);
+    if (method === 'item/completed' && item.type === 'commandExecution') { toolResult(t, item.id, '', false); commandEnded(t, item); }
+  } else if (method === 'turn/started') {
+    t.turnId = p.turn?.id;
+    begun(t.sessionId, t.threadId, t.agent, 'local_agent', tasksOf(t.sessionId).find((x) => x.id === t.threadId)?.description ?? 'Sub-agent'); // given more to do
   } else if (method === 'turn/completed') {
     const s = p.turn?.status;
+    t.turnId = undefined;
     toolResult(t, t.agent!, s === 'completed' ? t.lastText ?? '' : p.turn?.error?.message ?? s ?? 'failed', s !== 'completed', null);
-    forgetDone(t); t.lastText = undefined;
+    ended(t.sessionId, t.threadId, s === 'completed' ? s : s === 'interrupted' ? 'stopped' : 'failed', t.lastText);
+    forgetDone(t); outlived(t); t.lastText = undefined;
   }
 }
 
@@ -886,7 +1063,8 @@ function completed(t: Thread, item: any) {
         t.toldNoNetwork = true;
         emit(t.sessionId, 'relay_error', { message: "Codex's sandbox has no network in this mode, even for a command you allowed. In Auto edits or Auto, Codex can ask to run it outside the sandbox; Bypass has no sandbox." });
       }
-      return toolResult(t, item.id, item.aggregatedOutput ?? '', item.status !== 'completed' || (item.exitCode ?? 0) !== 0);
+      toolResult(t, item.id, item.aggregatedOutput ?? '', item.status !== 'completed' || (item.exitCode ?? 0) !== 0);
+      return commandEnded(t, item);
     case 'fileChange':
       use(t, item);
       (item.changes ?? []).forEach((c: any, i: number) => toolResult(t, `${item.id}:${i}`, item.status === 'completed' ? changeLine(c) : item.status, item.status !== 'completed'));
@@ -929,7 +1107,7 @@ const turnUsageBase = (u: any) => Object.fromEntries(['inputTokens', 'cachedInpu
 function finish(t: Thread, turn: any) {
   t.turnId = undefined; t.done = turn.id; t.reviewing = false;
   for (const i of t.items.values()) if (i.type === 'sleep') toolResult(t, i.id, 'Stopped waiting', false); // Codex doesn't say when a stop ends one
-  forgetDone(t);
+  forgetDone(t); outlived(t);
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });
   const usage = t.usageAtStart && turnUsage(t.usage?.total, t.usageAtStart);
@@ -1094,9 +1272,8 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       if (m?.codex_approval_kind === 'mcp_tool_call' && m.tool_name && !Object.keys(p.requestedSchema?.properties ?? {}).length)
         return go(`mcp__${p.serverName}__${m.tool_name}`, m.tool_params ?? {}, [m.persist].flat().includes('session'),
           (a) => (a.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: a.always ? { persist: 'session' } : null }));
-      // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
-      emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
-      return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+      return askInput(t.sessionId, { ...p, message: [t.agent && 'Asked by a sub-agent', p.message].filter(Boolean).join(' · ') },
+        (r) => { asks.delete(id); rpc.reply(id, { action: r.action, content: r.content ?? null, _meta: null }); }, (card) => asks.set(id, card));
     }
     default:
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
@@ -1112,20 +1289,21 @@ function lost() {
   const all = [...threads.values()];
   threads.clear();
   kids.clear();
+  working.clear();
   const why = Date.now() - stderrAt < 2000 ? lastWords(stderrTail) : '';
   for (const t of all) {
     t.began?.();
-    if (!t.turnId) continue;
     const turn_id = t.turnId;
+    if (!turn_id && !tasksOf(t.sessionId).some(runs)) continue;
     t.turnId = undefined;
     // Only the connection broke and Codex is still there: its turn goes on, so Relay must keep following it.
     void inLine(t.sessionId, async () => {
       await sleep(500);
-      const ws = UNIX ? await dial() : null;
-      ws?.close();
-      if (ws && await follow(t.sessionId)) return;
-      emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim(), turn_id });
-      turnEnded(t.sessionId, t.lastText, true);
+      if (turn_id && !(await answers() && await follow(t.sessionId))) {
+        emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim(), turn_id });
+        turnEnded(t.sessionId, t.lastText, true);
+      }
+      await regain(t.sessionId);
     });
   }
 }

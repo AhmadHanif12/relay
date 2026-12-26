@@ -8,7 +8,7 @@ export const AGENTS: { key: Agent; label: string; desc: string }[] = [
 export type Session = {
   id: string; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string;
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
-  effort: string | null; compact_window: string | null; parent_id: string | null;
+  effort: string | null; compact_window: string | null; speed?: string | null; parent_id: string | null;
   sdk_session_id?: string | null; // the CLI's own session/thread id, for resuming in a terminal
   resume?: string | null; // GET /sessions/:id: the terminal command that continues it there; null = can't, missing = older server
   open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
@@ -18,13 +18,19 @@ export type Session = {
   plan?: { content: string; status: string; id?: string }[] | null; // GET /sessions/:id: the task list to pin, if any
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
   wf?: number; // of those, workflows
+  loops?: Loop[]; // what goes on by itself; missing = older server
 };
+/** Work that goes on by itself: a self-paced loop, a scheduled job, or Codex's goal. at: its next run, once known; held: paused by Relay for a moment. */
+export type Loop = { id: string; kind: 'wakeup' | 'cron' | 'goal'; text: string; every?: string; at?: number; held?: boolean;
+  state: 'waiting' | 'working' | 'paused' | 'blocked' | 'limited' | 'stopping' };
 /** A Claude Code or Codex session started outside Relay (terminal, desktop app). agent: missing = Claude, or an older server. */
 export type Outside = { id: string; agent?: Agent; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
-export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
+export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window' | 'speed'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
-export type Model = { value: string; displayName: string; description: string; efforts: string[]; isDefault?: boolean };
+export type Model = { value: string; displayName: string; description: string; efforts: string[]; isDefault?: boolean; tiers?: Tier[] }; // tiers: missing = an older server
+/** A faster speed the model offers; description says what it costs. */
+export type Tier = { id: string; name: string; description: string };
 export type Context = { totalTokens: number; maxTokens: number; percentage: number; model: string; categories: { name: string; tokens: number; kind: 'used' | 'free' | 'buffer' | 'deferred' }[] };
 export type Task = {
   id: string; toolUseId?: string; description: string; type?: string; subagentType?: string; backgrounded: boolean;
@@ -118,6 +124,8 @@ export const relay = (base: string) => {
     remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
     /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
+    /** Ends one of the session's loops, scheduled jobs or its goal; only a goal can be paused. */
+    loop: (id: string, loop: string, what: 'stop' | 'pause' | 'resume') => r(`/api/sessions/${id}/loops/${loop}/${what}`, {}),
     events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
@@ -184,6 +192,8 @@ export const useCommands = (base: string, cwd?: string | null, agent: Agent = 'c
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const effortLabel = (e: string | null) => (e ? e[0].toUpperCase() + e.slice(1) : 'Model default');
+/** null = standard. Codex's id for Fast is priority. */
+export const speedLabel = (v?: string | null) => (!v ? 'Standard' : v === 'priority' ? 'Fast' : v[0].toUpperCase() + v.slice(1));
 export const WINDOWS = [
   { key: 'auto', label: 'Auto', desc: 'Compact near the model\'s limit' },
   { key: '200000', label: '200K', desc: 'Compact at 200K tokens' },

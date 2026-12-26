@@ -44,7 +44,7 @@ CREATE INDEX IF NOT EXISTS events_by_type ON events (session_id, type, seq);
 
 if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === 'archived'))
   db.exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
-for (const col of ['effort', 'compact_window'])
+for (const col of ['effort', 'compact_window', 'speed'])
   if (!(db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[]).some((c) => c.name === col))
     db.exec(`ALTER TABLE sessions ADD COLUMN ${col} TEXT`);
 // Which CLI runs the session. For 'codex', sdk_session_id holds the Codex thread id.
@@ -65,7 +65,7 @@ db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run()
 
 export type Session = {
   id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string; agent: Agent;
-  model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
+  model: string; permission_mode: string; effort: string | null; compact_window: string | null; speed: string | null; status: string; created_at: number; updated_at: number;
   synced_size?: number | null; archived?: number;
 };
 export type Event = { seq: number; type: string; data: unknown };
@@ -77,8 +77,8 @@ const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_file', 'relay_appr
   'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact', 'relay_changes', 'relay_changes_done', 'relay_tool_changes', 'relay_checks', 'relay_checks_sent', 'relay_plan', 'relay_rewind', 'relay_unqueued', 'relay_queued', 'relay_held', 'relay_takeover', 'relay_delivered', 'relay_limit', 'relay_limit_set', 'relay_loops') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
-  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, status, created_at, updated_at)
-    VALUES (@id, @parent_id, NULL, @cwd, @title, @agent, @model, @permission_mode, @effort, @compact_window, 'idle', @now, @now)`),
+  insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, speed, status, created_at, updated_at)
+    VALUES (@id, @parent_id, NULL, @cwd, @title, @agent, @model, @permission_mode, @effort, @compact_window, @speed, 'idle', @now, @now)`),
   get: db.prepare(`SELECT * FROM sessions WHERE id = ?`),
   bySdk: db.prepare(`SELECT * FROM sessions WHERE sdk_session_id = ? ORDER BY created_at LIMIT 1`),
   sdkIds: db.prepare(`SELECT sdk_session_id AS s FROM sessions WHERE sdk_session_id IS NOT NULL`),
@@ -106,10 +106,10 @@ const q = {
 };
 
 export const sessions = {
-  create(s: { id: string; parent_id?: string | null; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string; effort: string | null; compact_window: string | null }) {
+  create(s: { id: string; parent_id?: string | null; cwd: string; title: string; agent?: Agent; model: string; permission_mode: string; effort: string | null; compact_window: string | null; speed?: string | null }) {
     // Exactly the statement's parameters: node:sqlite rejects unknown names.
     q.insert.run({ id: s.id, parent_id: s.parent_id ?? null, cwd: s.cwd, title: s.title, agent: s.agent ?? 'claude', model: s.model,
-      permission_mode: s.permission_mode, effort: s.effort, compact_window: s.compact_window, now: Date.now() });
+      permission_mode: s.permission_mode, effort: s.effort, compact_window: s.compact_window, speed: s.speed ?? null, now: Date.now() });
   },
   get: (id: string) => q.get.get(id) as Session | undefined,
   bySdk: (sdkId: string) => q.bySdk.get(sdkId) as Session | undefined,
@@ -133,7 +133,7 @@ export const sessions = {
   /** Desktop sub-sessions -> the Relay session of the desktop session that started them. Not parent_id: that one is Relay's own (reports, cascades). */
   hostParents: () => new Map((q.hostParents.all() as { id: string; pid: string | null }[]).filter((r) => r.pid).map((r) => [r.id, r.pid!])),
   setSynced: (id: string, size: number) => db.prepare(`UPDATE sessions SET synced_size = ? WHERE id = ?`).run(size, id),
-  update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window'>>) {
+  update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window' | 'speed'>>) {
     const keys = Object.keys(patch);
     db.prepare(`UPDATE sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @now WHERE id = @id`)
       .run({ ...patch, id, now: Date.now() });

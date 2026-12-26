@@ -15,6 +15,7 @@ import { withFiles, type Upload } from './attach.js';
 import { sessions, events, unsettledQueued, dir as dataDir, UPLOADS, IMAGE_TYPES, uploadPath, removeSession, type Event, type Agent } from './db.js';
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
+import { elicitCard, type Elicit, type Reply } from './elicit.js';
 import * as bridge from './bridge.js';
 import * as limit from './limit.js';
 import * as loops from './loops.js';
@@ -75,14 +76,14 @@ function approvalNotice(sessionId: string, approvalId: string, tool: string, inp
   const title = sessions.get(sessionId)?.title ?? 'Session';
   const q = input.questions?.[0]?.question;
   // A tool none of these fit (MCP, a permission request): its whole input, so Allow is never offered on a bare name.
-  const named = tool.startsWith('mcp__') ? undefined : input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0];
+  const named = tool.startsWith('mcp__') ? undefined : tool === 'OpenLink' ? input.host : input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0];
   const arg = String(named ?? (Object.keys(input).length ? JSON.stringify(input) : '')).replace(/\s+/g, ' ');
-  const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
+  const label = tool === 'AskUserQuestion' ? (input.server ? `Question from ${input.server}` : 'Question') : tool === 'ExitPlanMode' ? 'Plan ready' : tool === 'OpenLink' ? 'Open a link' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
     // The reason first (a file gets deleted, a sub-agent asks): a collapsed notification shows one line, with Allow under it.
     summary: `${reason ? `${cut(reason, 200)} · ` : ''}${label}${arg ? `: ${cut(arg, 160)}` : ''}`,
     // simple = Allow/Deny right from the notification; cut text gets Open instead (the apps' other choice).
-    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && arg.length <= 160 && (reason?.length ?? 0) <= 200 };
+    simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && tool !== 'OpenLink' && arg.length <= 160 && (reason?.length ?? 0) <= 200 };
 }
 
 /** Push-based async iterable feeding prompts into a long-lived streaming query. */
@@ -102,7 +103,8 @@ function inbox() {
 }
 
 type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string;
-  limit?: unknown; limited?: boolean }; // the last rate_limit_event (sent only when it changes); its last reply was "you've hit your limit"
+  limit?: unknown; limited?: boolean; // the last rate_limit_event (sent only when it changes); its last reply was "you've hit your limit"
+  told?: string; retrying?: boolean }; // what a hook said this turn; the chat already knows the API isn't answering
 const runners = new Map<string, Runner>();
 
 const idleOnes = () => [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length && !bgTasks(id));
@@ -127,6 +129,10 @@ export function forgetDeleted(sessionId: string) {
   sessions.update(sessionId, { sdk_session_id: null });
   emit(sessionId, 'relay_error', { message: "This conversation was deleted on your computer, so Claude starts fresh from here: it won't remember the messages above." });
 }
+
+/** Thinking blocks come with their text (else empty). The setting, not the `thinking` option: that one also turns thinking
+ *  on for whoever turned it off, or gave it a budget. */
+const SHOW_THINKING = { showThinkingSummaries: true };
 
 function start(sessionId: string): Runner {
   makeRoom();
@@ -156,9 +162,15 @@ function start(sessionId: string): Runner {
       // ponytail: set when the CLI starts; a rename in the app shows there after the next start.
       env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1', CLAUDE_CODE_SESSION_NAME: s.title },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
-      ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
+      // Fast mode is off in the SDK unless asked for here, whatever the user's own settings say.
+      settings: { ...SHOW_THINKING, ...(s.compact_window && { autoCompactWindow: compactValue(s.compact_window) }), ...(s.speed && { fastMode: true }) },
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
+      onElicitation: (req, { signal }) => new Promise((resolve) => {
+        let card: string | undefined;
+        askInput(sessionId, req, resolve, (id) => { card = id; });
+        signal.addEventListener('abort', () => { if (card) cancelAsk(card); resolve({ action: 'cancel' }); }, { once: true });
+      }),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
       // Rewound from the phone and not run since: the conversation goes on from the kept point (rewind.ts).
       ...(s.sdk_session_id ? { resume: s.sdk_session_id, ...(at && { resumeSessionAt: at }) } : {}),
@@ -204,6 +216,17 @@ async function pump(sessionId: string, r: Runner) {
         const text = m.message.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
         if (text) r.lastText = text;
         if (!m.parent_tool_use_id) r.limited = m.error === 'rate_limit';
+        r.retrying = false;
+      }
+      // What Claude Code says beside the conversation (a hook blocked the prompt, or has a message): a quiet note.
+      if (m.type === 'system' && m.subtype === 'informational' && (m.level === 'notice' || m.level === 'warning')) {
+        const text = m.content.split('\n\nOriginal prompt: ')[0].trim(); // a blocked prompt is quoted back whole: it's right above
+        if (text) codex.note(sessionId, (r.told = text));
+      }
+      // Said at every attempt: once is enough, until something gets through again.
+      if (m.type === 'system' && m.subtype === 'api_retry' && !r.retrying) {
+        r.retrying = true;
+        codex.note(sessionId, `Claude is having trouble reaching its model and keeps trying: ${String(m.error ?? 'no answer').replace(/_/g, ' ')}${m.error_status ? ` (${m.error_status})` : ''}`);
       }
       if (m.type === 'rate_limit_event') r.limit = m.rate_limit_info;
       // An interrupt ends the turn without an assistant message; keep what the phone already saw.
@@ -213,7 +236,9 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'result') {
         const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
         if (resetsAt) loops.limited(sessionId, resetsAt);
-        turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
+        turnEnded(sessionId, r.lastText ?? r.told, m.subtype !== 'success' || !!m.is_error);
+        r.lastText = r.told = undefined; // the next turn's own, or none: never this one's again
+        r.retrying = false;
         if (resetsAt) emit(sessionId, 'relay_limit', { resetsAt });
         r.limited = false;
         closeWhenIdle(sessionId, r);
@@ -444,9 +469,9 @@ export function release(sessionId: string, busyElsewhere = false) {
   return true;
 }
 
-/** Background tasks (workflows, agents, commands) still running in the session's live CLI. */
+/** Background tasks (workflows, agents, commands) still running in the session's live CLI, or left running in Codex (which tells each one's end). */
 export const bgTasks = (sessionId: string) =>
-  runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
+  runners.has(sessionId) || sessions.get(sessionId)?.agent === 'codex' ? tasksOf(sessionId).filter((t) => t.status === 'running' || t.status === 'pending').length : 0;
 /** Of those, workflows: Home names them ("Workflow running…") rather than counting tasks. */
 export const bgWorkflows = (sessionId: string) =>
   runners.has(sessionId) ? tasksOf(sessionId).filter((t) => t.type === 'local_workflow' && (t.status === 'running' || t.status === 'pending')).length : 0;
@@ -644,7 +669,7 @@ export function dropLost(kept: Set<number>) {
  *  commands, subagents and workflows with them. One still marked running would stay "running" with a Stop that does
  *  nothing: it's marked stopped. Called at startup, before any CLI runs again. */
 export function stopLostTasks() {
-  for (const s of sessions.list())
+  for (const s of sessions.list()) if (s.agent !== 'codex') // Codex's may still run: codex.regainAll
     for (const t of tasksOf(s.id))
       if (t.status === 'running' || t.status === 'pending')
         emit(s.id, 'system', { type: 'system', subtype: 'task_notification', task_id: t.id, status: 'stopped', summary: 'Stopped: Relay restarted' });
@@ -913,6 +938,20 @@ export function ask(sessionId: string, tool: string, input: Record<string, unkno
   emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;
 }
+/** An MCP server's request for input (elicit.ts), Claude's or Codex's: on a card, asked again while the answer won't do.
+ *  showing: the id of the card now up. One the phone can't answer is declined, and the chat says so. */
+export function askInput(sessionId: string, p: Elicit, reply: (r: Reply) => void, showing: (id: string) => void) {
+  const c = elicitCard(p);
+  if (!c) {
+    emit(sessionId, 'relay_error', { message: `The MCP server ${p.serverName ?? ''} asked for input Relay can't show${p.message ? ` ("${cut(p.message, 200)}")` : ''}, so it was declined.`.replace('  ', ' ') });
+    return reply({ action: 'decline' });
+  }
+  const show = (wrong?: string) => showing(ask(sessionId, c.tool, c.input, false, (a) => {
+    const r = c.read(a);
+    if ('wrong' in r) show(r.wrong); else reply(r);
+  }, [wrong, c.reason].filter(Boolean).join('\n') || undefined));
+  show();
+}
 /** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */
 export const cancelAsk = (id: string, decision: 'cancelled' | 'elsewhere' = 'cancelled') => settle(id, decision, { behavior: 'deny', message: 'Cancelled' });
 
@@ -956,7 +995,7 @@ export function answerApproval(sessionId: string, id: string, a: Answer): boolea
 const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never;
 
 /** Apply new settings to the running CLI, if any; the DB row is the source of truth for the next start. */
-export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null }) {
+export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null; speed?: string | null }) {
   // Codex takes a mode with each turn: a turn begun under a looser one is stopped before the chat shows the new one.
   if (p.permission_mode && sessions.get(sessionId)?.agent === 'codex') await codex.modeChanged(sessionId, p.permission_mode);
   const q = runners.get(sessionId)?.q;
@@ -966,9 +1005,11 @@ export async function applySettings(sessionId: string, p: { model?: string; perm
     const flags: Record<string, unknown> = {};
     if (p.effort !== undefined) flags.effortLevel = p.effort;
     if (p.compact_window !== undefined) flags.autoCompactWindow = p.compact_window ? compactValue(p.compact_window) : null;
+    if (p.speed !== undefined) flags.fastMode = !!p.speed;
     if (Object.keys(flags).length) await q.applyFlagSettings(flags as never);
   }
-  emit(sessionId, 'relay_settings', p);
+  // An older web app can't draw a change it has no words for, so a speed alone goes with its model.
+  emit(sessionId, 'relay_settings', p.speed !== undefined ? { model: sessions.get(sessionId)?.model, ...p } : p);
 }
 
 export type BtwTurn = { q: string; a: string };
@@ -1004,7 +1045,7 @@ export async function btw(sessionId: string, text: string, history: BtwTurn[]): 
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       env: { ...process.env, RELAY_SESSION: '1' },
       mcpServers: { relay: relayTools(sessionId) },
-      settings: { disableAllHooks: true },
+      settings: { ...SHOW_THINKING, disableAllHooks: true, ...(s.speed && { fastMode: true }) }, // fast and standard have separate caches
       hooks: { PreToolUse: [{ hooks: [async () => BTW_DENY] }] },
       maxTurns: 3, // a refused tool call costs a turn; the answer comes in the next
     },
@@ -1036,6 +1077,7 @@ export async function contextUsage(sessionId: string) {
 }
 
 export async function stopTask(sessionId: string, taskId: string) {
+  if (sessions.get(sessionId)?.agent === 'codex') return codex.stopTask(sessionId, taskId);
   const q = runners.get(sessionId)?.q;
   if (!q) return false;
   await q.stopTask(taskId);

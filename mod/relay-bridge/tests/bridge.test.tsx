@@ -465,7 +465,7 @@ test('a phone prompt is listed as being put in until it is, then Relay hears it 
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
   await clock.advance(1)
-  expect(polls[0]).toMatchObject({ v: 8, build: 7, delivering: [] })
+  expect(polls[0]).toMatchObject({ v: 8, build: 8, delivering: [] })
   expect(polls[1].delivering).toEqual(['c1']) // still going in: Relay keeps the phone's next waiting
   expect(taken).toEqual([])
   entered()
@@ -500,4 +500,35 @@ test('while a turn runs, Relay hears a beat every 10 s beside the poll; none onc
   await $.turn.complete({ turnId: 't1', answer: 'done' } as never).catch(() => {})
   await clock.advance(30_000)
   expect(beats.length).toBe(2)
+})
+
+test('a loop stopped on the phone goes with the tool that made it, idle or not, and Relay hears how it went', async ($, on) => {
+  let polls = 0
+  const calls: any[] = [], told: any[] = []
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.id', () => ({ value: 's1' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('fs.read', () => ({ value: CONF }))
+  on('state.get', () => ({ value: { value: null, version: 1 } }))
+  on('state.set', () => ({ value: { isSet: true as const, version: 2 } }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('tool.call', (_: unknown, e: any) => {
+    calls.push(e)
+    if (e.tool === 'CronDelete') throw new Error('no such job')
+    return { result: {} } as never
+  })
+  on('http.fetch', (_, e: any) => {
+    if (String(e.url).endsWith('/api/bridge/poll') && polls++ === 0)
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ cmds: [{ id: 'a', kind: 'endloop', loop: 'wakeup' }, { id: 'b', kind: 'endloop', loop: 'd8' }] }) } }
+    if (String(e.url).endsWith('/loop-ended')) told.push(JSON.parse(String(e.init?.body)))
+    return { value: { status: 503, ok: false, headers: {}, text: '' } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await clock.advance(1)
+  expect(calls.map((c) => [c.tool, c.stop, c.id])).toEqual([['ScheduleWakeup', true, undefined], ['CronDelete', undefined, 'd8']])
+  expect(told[0]).toMatchObject({ session: 's1', loop: 'wakeup', ok: true })
+  expect(told[1]).toMatchObject({ loop: 'd8', ok: false })
 })

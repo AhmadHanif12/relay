@@ -8,7 +8,7 @@ import { db, sessions } from './db.js';
 import { bridgeOf, endLoopThere } from './bridge.js';
 import { rewinding } from './rewind.js';
 import * as codex from './codex.js';
-import { emit, interrupt, isLive, notice, release, roomFor, sendPrompt, waitingOn, wake } from './runner.js';
+import { bgTasks, emit, interrupt, isLive, notice, release, roomFor, sendPrompt, waitingOn, wake } from './runner.js';
 import { heldOnComputer, transcriptExists } from './terminal.js';
 
 export type Loop = {
@@ -117,7 +117,8 @@ export function seen(id: string, crons: any) {
 /** A schedule started a turn: the chat says which one. True = it was stopped, so the turn should be too. */
 export function fired(id: string, source: string, prompt?: string): boolean {
   const own = listOf(id).filter((l) => l.kind !== 'goal'), now = Date.now(), was = dead.get(id);
-  if (was === 'all' || (was && source === 'loop_wakeup')) { ticks.set(id, { dead: true }); return true; }
+  const waits = own.some((l) => l.state === 'limited' && l.at! > now); // for the limit's reset: a background task kept its process open
+  if (was === 'all' || (was && source === 'loop_wakeup') || waits) { ticks.set(id, { dead: true }); return true; }
   const jobs = own.filter((l) => l.kind === 'cron').sort((a, b) => Number(b.prompt === prompt) - Number(a.prompt === prompt) || Number(a.state === 'working') - Number(b.state === 'working') || Math.abs((a.at ?? 0) - now) - Math.abs((b.at ?? 0) - now));
   const l = (source === 'loop_wakeup' && own.find((x) => x.kind === 'wakeup')) || jobs[0];
   ticks.set(id, {});
@@ -133,7 +134,7 @@ function turnOver(id: string) {
   const ran = listOf(id).filter((l) => l.kind !== 'goal' && l.state === 'working');
   if (!ran.length) return;
   set(id, listOf(id).flatMap((l) => (!ran.includes(l) ? [l] : l.kind === 'wakeup' || l.once ? [] : [{ ...l, state: 'waiting' as const }])));
-  for (const l of ran) if (l.kind === 'wakeup') codex.note(id, `The loop is over, nothing more is scheduled: ${l.text}`);
+  for (const l of ran) if (l.kind === 'wakeup') codex.note(id, `${bgTasks(id) ? 'The loop set no next run (a background task it started still runs, and may bring it back)' : 'The loop is over, nothing more is scheduled'}: ${l.text}`);
 }
 
 /** Codex's goal changed (null: cleared). It says so at every turn, with new token counts: only its words and status matter. */
