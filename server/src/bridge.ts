@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
+import * as loops from './loops.js';
 import { followFork, leftFor, wasLeft } from './rewind.js';
 import { withFiles, type Upload } from './attach.js';
 import { turnStarting, turnChanges, handOver, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
@@ -15,7 +16,7 @@ import { turnStarting, turnChanges, handOver, ask, cancelAsk, emit, expectEcho, 
 
 // to: the one process (its mod's inst) the command is for; otherwise it goes to target(), whichever that is when it polls.
 type Cmd = ({ id: string; kind: 'prompt'; text: string; seq?: number; queued?: boolean } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
-  | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string } | { id: string; kind: 'reload' }) & { to?: string };
+  | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string } | { id: string; kind: 'reload' } | { id: string; kind: 'endloop'; loop: string }) & { to?: string };
 type Bridge = {
   sdkId: string; surface: string; cwd: string; seen: number;
   running: boolean; away: boolean; fromPhone: boolean; // fromPhone: the running turn was started from the phone
@@ -33,7 +34,7 @@ type Bridge = {
   // Prompts the mod took and hasn't put in yet: mid-turn already, for the phone's next. Ended by the mod's word: (v7) it
   // went in (taken) or was turned down (dropped), or a poll no longer lists it; older mods: the next turn start or end.
   handed?: { at: number; to: string; cmds: { id: string; text: string; seq?: number }[] };
-  v: number; // the mod's protocol: 2 = runs "rename", 3 = "rewind", 4 = "mode", 5 = "reload" and slash commands, 7 = says which prompts it's still putting in
+  v: number; // the mod's protocol: 2 = runs "rename", 3 = "rewind", 4 = "mode", 5 = "reload" and slash commands, 7 = says which prompts it's still putting in, 8 = "endloop"
   build?: number; reloadAsked?: number; // the mod's BUILD, and the installed BUILD it was last told to reload for
   // Each Claude Code process on this session (the desktop app and a terminal's `claude --resume` can both hold it), by
   // the id its mod picked: running = any of them mid-turn. turns: its count of turn events, last heard. at: when it was
@@ -166,7 +167,7 @@ async function load(sdkId: string, mode: string) {
   sessions.create({ id: rid, cwd: o.cwd, agent: 'claude', model: modelAlias(o.model), permission_mode: mode, effort: null, compact_window: null, title: o.title });
   sessions.update(rid, { sdk_session_id: o.id });
   const read = await outsideRead(o);
-  for (const e of read.events) if (e.type !== 'relay_title') events.append(rid, e.type, withImages(e)); // the title is o's
+  for (const e of read.events) if (e.type !== 'relay_title' && e.type !== 'relay_wake') events.append(rid, e.type, withImages(e)); // the title is o's
   sessions.setSynced(rid, read.size); // what was read: later additions (and a line half-written now) are picked up from here
   return sessions.get(rid)!;
 }
@@ -429,6 +430,17 @@ export function interruptBridge(sessionId: string): boolean {
   return true;
 }
 
+/** Ends a loop or a scheduled job in the computer's session (its mod does, no turn needed, and says how it went:
+ *  loops.endedThere). Returns why it can't, or null. */
+export function endLoopThere(sessionId: string, loop: string): string | null {
+  const b = holder(sessions.get(sessionId)?.sdk_session_id);
+  if (!b) return 'It runs on your computer without the Relay mod: stop it there';
+  if (b.v < 8) return b.seen ? 'The Relay mod on your computer is too old to stop it: type /reload-plugins in that session once, or stop it there' : "Your computer hasn't reconnected to Relay yet: try again in a moment";
+  b.queue.push({ id: randomUUID(), kind: 'endloop', loop });
+  b.wake?.();
+  return null;
+}
+
 /** A turn started or ended in the computer's session. */
 export async function turn(p: { session: string; phase: 'start' | 'end'; fromPhone?: boolean; text?: string; failed?: boolean; inst?: string; turns?: number }) {
   const b = bridges.get(p.session);
@@ -557,6 +569,7 @@ export async function takeOver(sessionId: string): Promise<{ ok: true } | { erro
   const prompts = [...b.later, ...(b.held?.prompts ?? []), ...queued].sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
   b.held = undefined;
   emit(sessionId, 'relay_takeover', { surface: b.surface });
+  loops.takenOver(sessionId);
   for (const p of prompts) settleEcho(sessionId, p.text.trim(), 'ran', p.seq);
   if (prompts.length) sendPrompt(sessionId, prompts.map((p) => p.text).join('\n\n'), 'user', [], true);
   return { ok: true };

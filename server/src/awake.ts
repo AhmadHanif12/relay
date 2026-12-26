@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { busySessions } from './drain.js';
 import { bridgeRunning } from './bridge.js';
+import { soon } from './loops.js';
 import { keepAwake } from './update.js';
 
 // A laptop that idle-sleeps mid-turn stops the work and drops off the tailnet, so the phone can't reach Relay. While
@@ -48,7 +49,7 @@ export function release() {
 export function startAwake(log: (m: string) => void, everyMs = 10_000) {
   let last = 0;
   const check = () => {
-    const now = Date.now(), busy = busySessions().length > 0 || bridgeRunning();
+    const now = Date.now(), busy = busySessions().length > 0 || bridgeRunning() || soon(now);
     if (busy) last = now;
     if (keepAwake() && hold(busy, last, now)) acquire(log); else release();
   };

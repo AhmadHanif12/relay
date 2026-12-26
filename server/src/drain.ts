@@ -1,6 +1,7 @@
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir, sessions } from './db.js';
+import { holdGoals } from './loops.js';
 import { bgTasks, isLive } from './runner.js';
 
 // Updating Relay must not kill running work: every Claude process is a child of this server, so restarting it
@@ -14,7 +15,8 @@ const EXIT = 75; // non-zero so systemd's Restart=on-failure starts us again
 
 /** Sessions with a turn in flight here (incl. waiting on an approval) or background tasks still going. A session
  *  running in a terminal or the desktop app shows as running too, but it's not our process: a restart can't hurt it,
- *  so it doesn't hold back an update (a long workflow there would otherwise keep the old version forever). */
+ *  so it doesn't hold back an update (a long workflow there would otherwise keep the old version forever). Nor does
+ *  something scheduled: the new version starts it again (loops.ts). */
 export const busySessions = () => sessions.list().filter((s) => (s.status === 'running' && isLive(s.id)) || bgTasks(s.id) > 0);
 
 /** idleTicks: consecutive idle checks; two in a row so a reply that just ended doesn't race the next prompt. */
@@ -28,6 +30,7 @@ export function watchForUpdate(log: (msg: string) => void, everyMs = 10_000) {
   rmSync(FLAG, { force: true }); // we are the new version
   let idle = 0;
   const check = () => {
+    if (supervised && existsSync(FLAG)) holdGoals(); // else its turns follow each other for days
     const busy = busySessions().length;
     // Installers read this: drain = this server restarts itself when idle; busy = what an update would interrupt.
     try { writeFileSync(STATE, JSON.stringify({ pid: process.pid, busy, drain: supervised, pending: existsSync(FLAG), at: Date.now() })); } catch {}
