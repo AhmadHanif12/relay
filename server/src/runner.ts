@@ -481,7 +481,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   // second copy of the session that drifts from the one on the computer.
   if (!shown && bridge.sendToBridge(sessionId, text, images, from, files)) return;
   turnStarting(sessionId);
-  const note = takeNotes(sessionId);
+  const note = /^\s*\/[\w.:-]+(\s|$)/.test(text) ? '' : takeNotes(sessionId); // a /command has to come first: the notes wait for the next prompt
   const shownAs = { text, from, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) };
   if (sessions.get(sessionId)?.agent === 'codex') {
     if (from === 'user') codex.dropCards(sessionId);

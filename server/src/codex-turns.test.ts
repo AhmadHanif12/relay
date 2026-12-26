@@ -1,7 +1,8 @@
 // Turns, against a stand-in for `codex app-server` on Relay's socket: stopping, mode changes, restarts, /compact.
 import { test, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,12 +13,13 @@ import { WebSocketServer, type WebSocket } from 'ws';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-turns-'));
 process.env.CODEX_BIN = 'false';
 const codex = await import('./codex.ts');
-const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, RANK } = await import('./runner.ts');
-const { sessions, events } = await import('./db.ts');
+const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, noteForAgent, RANK } = await import('./runner.ts');
+const { sessions, events, db } = await import('./db.ts');
 const limit = await import('./limit.ts');
+const { promptsOf } = await import('./rewind.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
 
-type Turn = { id: string; status: string; items: any[]; completedAt?: number };
+type Turn = { id: string; shown?: string; status: string; items: any[]; completedAt?: number };
 type FakeThread = { id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string }[]; settings?: any; asking?: string };
 /** Behaves as Codex 0.179 did when tried: a turn can't be stopped before it began, an interrupt leaves commands and sub-agents running. */
 class Fake {
@@ -48,13 +50,13 @@ class Fake {
   end(t: FakeThread, status = 'completed') {
     const turn = this.running(t)!;
     turn.status = status; turn.completedAt = Math.floor(Date.now() / 1000);
-    this.say('turn/completed', { threadId: t.id, turn });
+    this.say('turn/completed', { threadId: t.id, turn: { ...turn, id: turn.shown ?? turn.id } });
   }
   ask(t: FakeThread, itemId: string) { this.sock!.send(JSON.stringify({ id: `ask-${itemId}`, method: 'item/commandExecution/requestApproval', params: { threadId: t.id, itemId, command: 'x' } })); t.asking = `ask-${itemId}`; }
   command(t: FakeThread, id: string) {
     const item = { id, type: 'commandExecution', command: 'sleep 99', status: 'inProgress', processId: `p-${id}` }, turn = this.running(t)!;
     turn.items.push(item); t.terminals.push({ itemId: id, processId: item.processId });
-    this.say('item/started', { threadId: t.id, turnId: turn.id, item });
+    this.say('item/started', { threadId: t.id, turnId: turn.shown ?? turn.id, item });
   }
   limits: any = {}; // account/rateLimits/read
   handle(method: string, p: any): any {
@@ -72,6 +74,18 @@ class Fake {
         t!.turns.push(turn);
         setTimeout(() => { turn.status = 'inProgress'; this.say('turn/started', { threadId: t!.id, turn: { id: turn.id } }); }, this.startDelay);
         return { turn: { id: turn.id } };
+      }
+      // A review runs under one id (turn/started, interrupt) and is told of under another: its items' and its end's.
+      case 'review/start': {
+        const shown = randomUUID(), turn: Turn = { id: randomUUID(), shown, status: 'inProgress', items: [] };
+        t!.turns.push(turn);
+        const item = (x: any) => this.say('item/completed', { threadId: t!.id, turnId: shown, item: x });
+        setTimeout(() => {
+          this.say('item/started', { threadId: t!.id, turnId: shown, item: { id: 'e', type: 'enteredReviewMode', review: 'current changes' } });
+          this.say('turn/started', { threadId: t!.id, turn: { id: turn.id, rootTurnId: shown } });
+          item({ id: 'q', type: 'userMessage', clientId: null, content: [{ type: 'text', text: 'Review the current code changes' }] });
+        }, this.startDelay);
+        return { turn: { id: shown }, reviewThreadId: t!.id };
       }
       case 'turn/steer': if (this.running(t!)?.id !== p.expectedTurnId) throw new Error('no active turn to steer'); return {};
       case 'turn/interrupt': {
@@ -233,6 +247,94 @@ it('/compact during a turn runs when it ends', async () => {
   assert.match(said(id), /compacts the conversation when this turn ends/);
   fake.end(thread);
   await until('compacting', () => compacts() === 1);
+});
+
+const reviews = (t: FakeThread) => fake.calls.filter((c) => c.method === 'review/start' && c.params.threadId === t.id).map((c) => c.params.target);
+
+it('/review is Codex\'s own: its result is the answer, and Stop ends it with its command', async () => {
+  const { id, thread } = session('plan');
+  sessions.update(id, { effort: 'high' });
+  await codex.send(id, '/review', []);
+  assert.deepEqual(reviews(thread), [{ type: 'uncommittedChanges' }]);
+  assert.equal(starts(thread).length, 0);
+  const set = fake.calls.find((c) => c.method === 'thread/settings/update' && c.params.threadId === thread.id)!.params;
+  assert.deepEqual([set.model, set.effort, set.sandboxPolicy.type], ['gpt-5', 'high', 'readOnly'], 'as the session is set now');
+  const { shown } = fake.running(thread)!;
+  fake.say('item/started', { threadId: thread.id, turnId: shown, item: { id: 'x', type: 'exitedReviewMode', review: 'fine' } });
+  fake.say('item/completed', { threadId: thread.id, turnId: shown, item: { id: 'm', type: 'agentMessage', text: 'fine' } });
+  fake.end(thread);
+  await until('over', () => data(id, 'result').length);
+  assert.equal(data(id, 'result')[0].result, 'fine');
+  assert.equal(sessions.get(id)!.status, 'idle');
+  assert.equal(data(id, 'relay_prompt').length, 0, 'not what Codex asks its reviewer');
+  assert.match(said(id), /Review started: current changes/);
+
+  await codex.send(id, '/review  is it\nfast?', []);
+  assert.deepEqual(reviews(thread)[1], { type: 'custom', instructions: 'is it\nfast?' });
+  assert.deepEqual((await codex.commands(tmpdir())).map((c) => [c.name, c.builtin]), [['compact', true], ['review', true]]);
+  fake.command(thread, 'r1');
+  await until('its command', () => data(id, 'assistant').some((d) => d.message.content[0].id === 'r1'));
+  await codex.interrupt(id);
+  assert.deepEqual([fake.running(thread), thread.terminals], [undefined, []]);
+  assert.doesNotMatch(said(id), /didn't stop/);
+});
+
+it('/review names a branch or a commit when git knows it, else it is instructions', async () => {
+  const { id, thread } = session(), cwd = mkdtempSync(join(tmpdir(), 'relay-review-'));
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=a', '-c', 'user.email=a@b', ...a], { cwd, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main'); writeFileSync(join(cwd, 'a'), 'a'); git('add', '.'); git('commit', '-qm', 'one'); git('branch', 'feat/x');
+  const sha = git('rev-parse', 'HEAD');
+  db.prepare('UPDATE sessions SET cwd = ? WHERE id = ?').run(cwd, id);
+  for (const arg of ['feat/x', sha.slice(0, 8), 'security', '--all']) {
+    await codex.send(id, `/review ${arg}`, []);
+    await until('running', () => sessions.get(id)!.status === 'running');
+    fake.end(thread);
+    await until('over', () => sessions.get(id)!.status === 'idle');
+  }
+  assert.deepEqual(reviews(thread), [{ type: 'baseBranch', branch: 'feat/x' }, { type: 'commit', sha, title: null },
+    { type: 'custom', instructions: 'security' }, { type: 'custom', instructions: '--all' }]);
+});
+
+it('/review during a turn waits for its end, as /compact does: one after the other, and Stop drops them', async () => {
+  const { id, thread } = session();
+  const compacts = () => fake.calls.filter((c) => c.method === 'thread/compact/start' && c.params.threadId === thread.id).length;
+  await codex.send(id, 'go', []);
+  for (const x of ['/compact', '/review', '/review']) await codex.send(id, x, []);
+  assert.ok(fake.running(thread), 'not cut off');
+  assert.match(said(id), /starts the review when this turn ends/);
+  fake.end(thread);
+  await until('compacting', () => compacts() === 1 && fake.running(thread));
+  await until('the review waits again', () => said(id).match(/starts the review/g)!.length === 3);
+  assert.equal(reviews(thread).length, 0);
+  fake.end(thread);
+  await until('reviewing', () => reviews(thread).length === 1);
+  await until('begun', () => said(id).includes('Review started'));
+  await codex.send(id, '/compact', []);
+  await codex.interrupt(id);
+  await until('stopped', () => sessions.get(id)!.status === 'idle');
+  await sleep(50);
+  assert.deepEqual([compacts(), reviews(thread).length], [1, 1]);
+});
+
+it('a restart does not run /review again', async () => {
+  const { id, thread } = cutOff([prompt('r', '/review'), prompt('r2', '/review main')]);
+  thread.turns.push({ id: 'rev', status: 'interrupted', items: [{ id: 'm', type: 'agentMessage', text: 'Review was interrupted.' }] });
+  await resumeCutOff([id]);
+  assert.deepEqual([got(thread), reviews(thread)], [[], []]);
+  assert.match(said(id), /Send a message to carry on/);
+});
+
+it('a commit made in the app does not turn a command into a message: its note waits for the next prompt', async () => {
+  const { id, thread } = session();
+  noteForAgent(id, 'The user committed.');
+  sendPrompt(id, '/review');
+  await until('reviewing', () => reviews(thread).length === 1 && said(id).includes('Review started'));
+  fake.end(thread);
+  await until('over', () => data(id, 'result').length);
+  sendPrompt(id, 'next');
+  await until('sent', () => starts(thread).length);
+  assert.deepEqual(promptsOf(id).map((p) => p.text), ['next'], 'a review has no prompt in its history to rewind to');
+  assert.match(starts(thread)[0].input[0].text, /^\[Relay: The user committed\.\]\n\nnext$/);
 });
 
 it('retries show once, warnings once per chat', async () => {
