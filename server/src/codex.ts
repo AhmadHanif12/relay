@@ -423,7 +423,7 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
     if (await halt(t, true) === 'failed') throw new Error(`${STUCK} Your message wasn't sent.`);
     if (!stricter(t.mode, mode)) note(sessionId, 'Stopped the running turn: your message starts a new one in the mode you picked');
   } else if (turn) {
-    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); emit(sessionId, 'relay_steered', { cid: clientUserMessageId }); return; }
+    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); t.foreign = false; emit(sessionId, 'relay_steered', { cid: clientUserMessageId }); return; }
     catch (e) {
       if (draining(e)) throw e;
       // It just ended, or takes no messages (compacting): a new turn, once this one is over.
@@ -1245,7 +1245,8 @@ function finish(t: Thread, turn: any) {
   emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, turn_id: turn.id, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
-  turnEnded(t.sessionId, t.lastText, failed);
+  // Begun and still open in a terminal: whoever typed it sees it end there (bridge.ts turn, for Claude Code). Approvals still tell the phone.
+  turnEnded(t.sessionId, t.lastText, failed, !!t.foreign && inTerminal.has(t.threadId));
   if (failed && turn.error?.codexErrorInfo === 'usageLimitExceeded')
     void limitReset().then((resetsAt) => { if (resetsAt && sessions.get(t.sessionId)?.status !== 'running') emit(t.sessionId, 'relay_limit', { resetsAt }); }).catch(() => {});
   t.lastText = t.plan = undefined; t.usageAtStart = undefined;

@@ -32,9 +32,11 @@ function model(): Promise<Server> {
     const say = (type: string, o: object) => r.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...o })}\n\n`);
     r.writeHead(200, { 'content-type': 'text/event-stream' });
     say('response.created', { response: { id } });
-    const run = /(?:RUN|ESC) (.+)/.exec(text), out = `echo: ${text.slice(0, 80)}`;
+    const run = /(?:RUN|ESC) (.+)/.exec(text), asks = /ASK (\w+)/.exec(text), out = `echo: ${text.slice(0, 80)}`;
     let item: any = { type: 'message', role: 'assistant', id: `m${n}`, content: [{ type: 'output_text', text: out }] };
-    if (run && !String(input.at(-1)?.type).includes('call_output'))
+    if (asks && !String(input.at(-1)?.type).includes('call_output'))
+      item = { type: 'function_call', id: `f${n}`, call_id: `c${n}`, name: 'request_user_input', arguments: JSON.stringify({ questions: [{ id: 'q', header: 'Colour', question: `Which ${asks[1]}?`, options: [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: 'cold' }] }] }) };
+    else if (run && !String(input.at(-1)?.type).includes('call_output'))
       item = { type: 'function_call', id: `f${n}`, call_id: `c${n}`, name: 'exec_command', arguments: JSON.stringify({ cmd: run[1], ...(text.includes('ESC ') && { sandbox_permissions: 'require_escalated', justification: 'needs it' }) }) };
     else {
       say('response.output_item.added', { item: { ...item, content: [] } });
@@ -191,6 +193,45 @@ screen_reader_detection_done = true
     await idle(id);
   });
 
+  await t.test('a question is answered on either side, and clears on the other', async () => {
+    await api('PATCH', `/sessions/${id}`, { permission_mode: 'plan' }); // Codex asks in plan mode only
+    await type('one', 'ASK first');
+    const q = await approval(id);
+    await until('the terminal asks too', () => /Which first\?/.test(screen('one')));
+    assert.equal((await api('POST', `/sessions/${id}/approvals/${q}`, { decision: 'allow', answers: { 'Which first?': 'Blue' } })).status, 200);
+    await until('the terminal goes on', () => /echo: ASK first/.test(screen('one')));
+    await idle(id);
+
+    await send(id, 'ASK second');
+    await approval(id);
+    await until('the terminal asks', () => /Which second\?/.test(screen('one')));
+    await sleep(500); key('one', 'Enter');
+    await until('the card is gone', async () => !(await get(id)).waiting.length);
+    await until('it goes on', () => answers(id, 'ASK second'));
+    await idle(id);
+    await api('PATCH', `/sessions/${id}`, { permission_mode: 'acceptEdits' });
+  });
+
+  await t.test('the phone hears of a turn it began and of any approval, not of a turn typed in the terminal', async () => {
+    const heard: any[] = [], ws = new WebSocket(`ws://127.0.0.1:${port}/ws/notices`, { headers: { 'tailscale-user-login': OWNER } });
+    ws.on('message', (d) => heard.push(JSON.parse(String(d))));
+    await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
+    const kinds = () => heard.splice(0).map((n) => n.kind);
+    await type('one', 'typed here'); await until('answered', () => answers(id, 'typed here')); await idle(id);
+    assert.deepEqual(kinds(), []);
+    await send(id, 'sent from the phone'); await until('answered', () => answers(id, 'sent from the phone')); await idle(id);
+    assert.deepEqual(kinds(), ['done']);
+    await type('one', `ESC touch ${work}/c`); await approval(id);
+    assert.deepEqual(kinds(), ['approval']);
+    await until('the terminal asks', () => screen('one').split('\n').slice(-14).some((l) => /Yes, proceed/.test(l)));
+    key('one', 'y'); await idle(id);
+    assert.deepEqual(kinds(), ['approval_done']);
+    await type('one', 'SLOW joined'); await until('it runs', async () => (await get(id)).bridge?.running);
+    await send(id, 'me too'); await idle(id);
+    assert.deepEqual(kinds(), ['done'], 'the phone joined in');
+    ws.close();
+  });
+
   await t.test('Stop works from both sides', async () => {
     const stopped = async () => (await events(id)).filter((e) => e.type === 'result' && e.data.subtype === 'error_during_execution').length;
     await type('one', 'SLOW one');
@@ -342,6 +383,16 @@ screen_reader_detection_done = true
     await until('answered', () => answers(copy.json.id, 'in the copy'));
     assert.equal((await get(copy.json.id)).bridge, null);
     close('apart');
+  });
+
+  await t.test('and so does one started with -c', async () => {
+    await terminal('config', `${BIN} -c model_reasoning_effort=low`);
+    await type('config', 'with my own settings');
+    await until('answered', () => /echo: with my own settings/.test(screen('config')));
+    const out = await until('listed', async () => (await api('GET', '/outside-sessions')).json.find((x: any) => /with my own settings/.test(x.title)));
+    assert.match(out.open_in, /^terminal, which runs it apart/);
+    assert.equal((await api('POST', `/outside-sessions/${out.id}/resume`, {})).status, 409);
+    close('config');
   });
 
   await t.test('archived or deleted while it is open there: it stays so', async () => {

@@ -347,9 +347,9 @@ function callDone(sessionId: string, c: Calls, id: string) {
   }).catch(() => {});
 }
 
-/** A turn finished (either agent): idle, tell the parent session, notify the phone. */
-export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean) {
-  const quiet = loops.quiet(sessionId, failed);
+/** A turn finished (either agent): idle, tell the parent session, notify the phone. there: it's the computer's own, so neither. */
+export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean, there = false) {
+  const quiet = loops.quiet(sessionId, failed) || there;
   turnChanges(sessionId);
   setStatus(sessionId, 'idle');
   if (quiet) return;
