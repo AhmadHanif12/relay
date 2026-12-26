@@ -11,7 +11,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
-import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
+import { sessions, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
@@ -258,8 +258,17 @@ export async function planUsage() {
 // ---------------------------------------------------------------- Codex -> Relay events
 const assistant = (t: Thread, content: unknown[]) =>
   emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: t.agent ?? null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
-const toolResult = (t: Thread, id: string, content: string, isError: boolean, parent: string | null = t.agent ?? null) =>
+const toolResult = (t: Thread, id: string, content: string | object[], isError: boolean, parent: string | null = t.agent ?? null) =>
   emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+
+// As Claude Code's: the apps get it as a picture from Relay's uploads (db.ts slim), not as base64.
+const image = (media_type: string, data: string) => ({ type: 'image', source: { type: 'base64', media_type, data } });
+/** What an MCP tool returned: its text, plus its images as images. */
+function mcpContent(content: any[]): string | object[] {
+  const text = (c: any): string => c?.text ?? (typeof c?.data === 'string' ? `[${c.mimeType ?? c.type}]` : JSON.stringify(c));
+  const blocks = content.map((c) => (c?.type === 'image' && IMAGE_TYPES[c.mimeType] && typeof c.data === 'string' ? image(c.mimeType, c.data) : { type: 'text', text: text(c) }));
+  return blocks.some((b) => b.type === 'image') ? blocks : content.map(text).join('\n');
+}
 
 type Change = { path: string; diff: string; kind?: { type: string; move_path?: string | null } };
 const movedTo = (c: Change) => (c.kind?.move_path && c.kind.move_path !== c.path ? c.kind.move_path : undefined);
@@ -368,7 +377,7 @@ function completed(t: Thread, item: any) {
       return;
     case 'mcpToolCall':
       use(t, item);
-      return toolResult(t, item.id, item.error?.message ?? (item.result?.content ?? []).map((c: any) => c?.text ?? JSON.stringify(c)).join('\n'), !!item.error);
+      return toolResult(t, item.id, item.error?.message ?? mcpContent(item.result?.content ?? []), !!item.error || item.status === 'failed'); // failed by the tool itself: no error, its words are the content
     case 'webSearch':
       use(t, item);
       return toolResult(t, item.id, '', false);
@@ -469,10 +478,16 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       // Relay's own tools (start_session, message_session, read_session), run for this session.
       return void relayTool(t.sessionId, p.tool, p.arguments).catch((e) => ({ text: String((e as Error)?.message ?? e), isError: true }))
         .then((r) => rpc.reply(id, { contentItems: [{ type: 'inputText', text: r.text }], success: !r.isError }));
-    case 'mcpServer/elicitation/request':
+    case 'mcpServer/elicitation/request': {
+      // Codex asks this way whether an MCP tool may run (an empty form, the call in _meta): an approval like any other.
+      const m = p._meta;
+      if (m?.codex_approval_kind === 'mcp_tool_call' && m.tool_name && !Object.keys(p.requestedSchema?.properties ?? {}).length)
+        return go(`mcp__${p.serverName}__${m.tool_name}`, m.tool_params ?? {}, [m.persist].flat().includes('session'),
+          (a) => (a.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: a.always ? { persist: 'session' } : null }));
       // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
       emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
       return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+    }
     default:
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
       return rpc.reply(id, undefined, { code: -32601, message: `Relay does not handle ${method}` });

@@ -129,6 +129,7 @@ test('a plan-mode turn ends in a plan card; approving switches mode and starts t
   assert.match(last(id, 'relay_prompt').text, /plan is approved/);
 });
 
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 // The changes of one real patch, as Codex 0.179 sends them.
 const PATCH = [
   { path: '/w/a.txt', kind: { type: 'update', move_path: null }, diff: '@@ -2,2 +2,2 @@\n two\n--- sql\n+++count;\n' },
@@ -206,4 +207,33 @@ test('a sub-agent: a row until its turn ends, its approvals reach the user, its 
     onNotify('turn/completed', { threadId, turn: { status: 'completed' } });
     assert.equal(sessions.get(id)!.status, 'idle');
   }
+});
+
+test('an MCP tool that needs approval asks the user; "always" lasts the session, and only when Codex offers it', () => {
+  const { id, threadId } = session();
+  const { rpc, replies } = fakeRpc();
+  const ask = (n: number, meta = {}) => onRequest(rpc, n, 'mcpServer/elicitation/request', { threadId, serverName: 'github', mode: 'form', message: 'Allow it?',
+    requestedSchema: { type: 'object', properties: {} }, _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'], tool_name: 'create_issue', tool_params: { title: 'x' }, ...meta } });
+  ask(1);
+  const card = last(id, 'relay_approval');
+  assert.deepEqual([card.tool, card.input, card.canAlways], ['mcp__github__create_issue', { title: 'x' }, true]);
+  answerApproval(id, card.id, { decision: 'allow' });
+  ask(2); answerApproval(id, approvalId(id), { decision: 'allow', always: true });
+  ask(3, { persist: undefined });
+  assert.equal(last(id, 'relay_approval').canAlways, false);
+  answerApproval(id, approvalId(id), { decision: 'deny' });
+  assert.deepEqual(replies.map((r) => r.result), [{ action: 'accept', content: {}, _meta: null }, { action: 'accept', content: {}, _meta: { persist: 'session' } }, { action: 'decline', content: null, _meta: null }]);
+});
+
+test('an MCP tool that failed shows as failed, and its images as images', () => {
+  const { id, threadId } = session();
+  const done = (extra: object) => onNotify('item/completed', { threadId, item: { id: randomUUID(), type: 'mcpToolCall', server: 's', tool: 't', arguments: {}, error: null, ...extra } });
+  done({ status: 'failed', result: { content: [{ type: 'text', text: 'it broke' }] } });
+  let r = last(id, 'user').message.content[0];
+  assert.deepEqual([r.content, r.is_error], ['it broke', true]);
+  done({ status: 'completed', result: { content: [{ type: 'text', text: 'a dot' }, { type: 'image', data: PNG, mimeType: 'image/png' }] } });
+  r = (events.shownAfter(id, 0).at(-1)!.data as any).message.content[0]; // as the apps get it
+  assert.equal(r.is_error, false);
+  assert.deepEqual(r.content[0], { type: 'text', text: 'a dot' });
+  assert.match(r.content[1].file, /^[0-9a-f-]{36}\.png$/);
 });
