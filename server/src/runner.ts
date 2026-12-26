@@ -77,7 +77,8 @@ function approvalNotice(sessionId: string, approvalId: string, tool: string, inp
   const arg = String(named ?? (Object.keys(input).length ? JSON.stringify(input) : '')).replace(/\s+/g, ' ');
   const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
-    summary: `${label}${arg ? `: ${cut(arg, 160)}` : ''}${reason ? ` · ${cut(reason, 200)}` : ''}`,
+    // The reason first (a file gets deleted, a sub-agent asks): a collapsed notification shows one line, with Allow under it.
+    summary: `${reason ? `${cut(reason, 200)} · ` : ''}${label}${arg ? `: ${cut(arg, 160)}` : ''}`,
     // simple = Allow/Deny right from the notification; cut text gets Open instead (the apps' other choice).
     simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' && arg.length <= 160 && (reason?.length ?? 0) <= 200 };
 }

@@ -491,7 +491,10 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
         renaming?.let { s -> RenameSheet(s.label, onDismiss = { renaming = null }) { vm.rename(s, it) } }
 
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 80.dp)) {
-            Snackbar(it, containerColor = Relay.Ink, contentColor = Relay.Ivory, actionColor = Relay.Clay, shape = RoundedCornerShape(14.dp))
+            // Type.body carries its own Ink colour, which would win over contentColor: Ink on Ink.
+            androidx.compose.material3.MaterialTheme(typography = androidx.compose.material3.Typography(bodyMedium = Type.body.copy(color = Relay.Ivory))) {
+                Snackbar(it, containerColor = Relay.Ink, contentColor = Relay.Ivory, actionColor = Relay.Clay, shape = RoundedCornerShape(14.dp))
+            }
         }
     }
 }

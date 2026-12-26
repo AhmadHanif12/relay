@@ -355,6 +355,10 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     BackHandler(finding) { finding = false; findQ = "" }
 
     val waitingAt = state.items.indexOfFirst { it is ChatItem.Approval && it.result == null && !it.expired(state.waiting) }
+    // Its buttons are on screen already: the pill would only cover them.
+    val waitingSeen by remember(waitingAt) {
+        derivedStateOf { list.layoutInfo.run { visibleItemsInfo.any { it.index == waitingAt && it.offset + it.size <= viewportEndOffset } } }
+    }
     // Buzz for approvals that arrive live (not on replay).
     val seenApprovals = remember { HashSet<String>() }
     LaunchedEffect(state.items.size, everCaught) {
@@ -440,7 +444,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             }
 
             androidx.compose.animation.AnimatedVisibility(
-                everCaught && waitingAt >= 0, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                everCaught && waitingAt >= 0 && !waitingSeen, Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
                 enter = slideInVertically(Motion.bouncy()) { it } + scaleIn(Motion.bouncy(), 0.9f) + fadeIn(Motion.snappy()),
                 exit = slideOutVertically(Motion.snappy()) { it } + scaleOut(Motion.snappy(), 0.9f) + fadeOut(Motion.snappy()),
             ) {

@@ -30,7 +30,7 @@ test('a notification offers Allow only when it shows all that would be allowed',
   assert.equal(seen('Permissions', { fileSystem: { write: ['/'.padEnd(200, 'x')] } }).simple, false);
 
   const why = seen('Edit', { file_path: 'a.ts' }, 'This will delete a.ts');
-  assert.match(why.summary, /delete a\.ts/);
+  assert.match(why.summary, /^This will delete a\.ts/, 'first: a collapsed notification shows one line');
   assert.equal(why.simple, true);
   assert.equal(seen('MultiEdit', { file_path: 'a, b' }, `9 files: ${'delete x; '.repeat(40)}`).simple, false, 'a cut reason too');
   off();
