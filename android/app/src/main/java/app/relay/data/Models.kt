@@ -224,6 +224,9 @@ sealed interface ChatItem {
     data class Checks(val seq: Long, val branch: String, val sha: String, val pr: Int?, val url: String, val ok: Boolean, val failed: List<String>, val sent: Boolean = false) : ChatItem
     /** The desktop app's next-step box (wrap_up); [open] = no prompt since, so its buttons still answer. */
     data class Next(val recap: String, val ask: String, val actions: List<String>, val open: Boolean) : ChatItem
+    /** A plan limit stopped the turn (relay_limit at [seq]); [resetsAt], [at] in ms. [open] = nothing said since, so it can still
+     *  be scheduled. [state] (relay_limit_set): scheduled (goes out [at]; [again] = the one second try) | cancelled | sent. */
+    data class Limit(val seq: Long, val resetsAt: Long, val open: Boolean = true, val state: String? = null, val at: Long = 0, val again: Boolean = false) : ChatItem
 }
 @Serializable
 data class Step(val content: String = "", val status: String = "pending", val id: String? = null)

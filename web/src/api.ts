@@ -107,6 +107,9 @@ export const relay = (base: string) => {
     takeOver: (id: string) => r(`/api/sessions/${id}/takeover`, {}),
     /** A prompt still waiting for the computer, taken back (409 once it's there). */
     cancelQueued: (id: string, seq: number) => r(`/api/sessions/${id}/queued/${seq}`, undefined, 'DELETE'),
+    /** Carry on by itself once the plan limit (the relay_limit event at seq) resets, or not after all. */
+    continueAtReset: (id: string, seq: number) => r(`/api/sessions/${id}/limit/${seq}`, {}),
+    cancelContinue: (id: string) => r(`/api/sessions/${id}/limit`, undefined, 'DELETE'),
     copyResume: (id: string) => r(`/api/sessions/${id}/copy-resume`, {}),
     prompts: (id: string) => r<{ seq: number; text: string; first: boolean }[]>(`/api/sessions/${id}/prompts`),
     rewind: (id: string, seq: number, code: boolean) => r<{ text: string; files?: string[] }>(`/api/sessions/${id}/rewind`, { seq, code }),

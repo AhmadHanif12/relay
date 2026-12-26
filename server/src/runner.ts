@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
-import { transcriptExists, transcriptFile, transcriptEvents, heldOnComputer, type TranscriptEvent } from './terminal.js';
+import { transcriptExists, transcriptFile, transcriptEvents, heldOnComputer, limitReset, type TranscriptEvent } from './terminal.js';
 import { tasksOf } from './tasks.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -16,6 +16,7 @@ import { sessions, events, unsettledQueued, dir as dataDir, UPLOADS, IMAGE_TYPES
 import { snapshotOf, snapshot, treeDiff, treePatch } from './git.js';
 import * as codex from './codex.js';
 import * as bridge from './bridge.js';
+import * as limit from './limit.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -36,6 +37,7 @@ export function subscribe(sessionId: string, fn: Listener) {
 
 export function emit(sessionId: string, type: string, data: unknown) {
   if (!sessions.get(sessionId)) return; // deleted: a closing CLI's last words go nowhere
+  limit.before(sessionId, type, data);
   // The task list it leads to, from the list before it (planOf may rebuild from history, which mustn't include it yet).
   if (type === 'assistant') trackPlan(data);
   const plan = type === 'user' && touchesPlan(data) ? nextPlan(planOf(sessionId), data) : null;
@@ -43,6 +45,7 @@ export function emit(sessionId: string, type: string, data: unknown) {
   if (type === 'assistant' || type === 'user') trackCalls(sessionId, type, data);
   listeners.get(sessionId)?.forEach((fn) => fn(e));
   if (plan) emit(sessionId, 'relay_plan', { steps: plan.steps, n: plan.n });
+  if (type === 'relay_limit') limit.hit(sessionId, e.seq, (data as { resetsAt: number }).resetsAt);
   return e;
 }
 
@@ -95,7 +98,8 @@ function inbox() {
   };
 }
 
-type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string };
+type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string;
+  limit?: unknown; limited?: boolean }; // the last rate_limit_event (sent only when it changes); its last reply was "you've hit your limit"
 const runners = new Map<string, Runner>();
 
 /** Frees a slot for one more live CLI: closes the longest-idle one, or refuses when all are busy. */
@@ -183,13 +187,18 @@ async function pump(sessionId: string, r: Runner) {
         inflight = '';
         const text = m.message.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
         if (text) r.lastText = text;
+        if (!m.parent_tool_use_id) r.limited = m.error === 'rate_limit';
       }
+      if (m.type === 'rate_limit_event') r.limit = m.rate_limit_info;
       // An interrupt ends the turn without an assistant message; keep what the phone already saw.
       if (m.type === 'result' && inflight.trim()) { emit(sessionId, 'relay_partial_text', { text: inflight }); inflight = ''; }
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
         turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
+        const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
+        if (resetsAt) emit(sessionId, 'relay_limit', { resetsAt });
+        r.limited = false;
         closeWhenIdle(sessionId, r);
       }
     }
@@ -437,6 +446,7 @@ function closeWhenIdle(sessionId: string, r: Runner) {
 function stop(sessionId: string) {
   const r = runners.get(sessionId);
   runners.delete(sessionId);
+  clearTimeout(r?.idleTimer);
   r?.q.close();
 }
 
@@ -628,6 +638,7 @@ export async function removeTree(rootId: string): Promise<{ sessions: number; im
 }
 
 export async function interrupt(sessionId: string) {
+  limit.cancel(sessionId);
   if (sessions.get(sessionId)?.agent === 'codex') return codex.interrupt(sessionId);
   await runners.get(sessionId)?.q.interrupt();
 }

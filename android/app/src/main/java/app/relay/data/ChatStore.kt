@@ -484,6 +484,10 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     }
     for ((n, e) in events.withIndex()) {
         val d = e.data.obj
+        if ((e.type == "relay_prompt" && d.str("from") != "child") || e.type == "relay_rewind" || e.type == "relay_limit") {
+            val i = items.indexOfLast { it is ChatItem.Limit }
+            if (i >= 0) items[i] = (items[i] as ChatItem.Limit).copy(open = false)
+        }
         val ran = if (e.type == "relay_unqueued") d?.get("seq")?.jsonPrimitive?.longOrNull?.takeIf { unqueued[it] == "ran" }?.let { prompts[it] } else null
         val how = e.seq?.let { unqueued[it] }
         if (isQueued(e) && how != "dropped" && how != "cancelled") {
@@ -499,6 +503,12 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
             "relay_prompt" -> items += prompt(e, cancelled = how == "cancelled")
             "relay_held" -> items += if (d.bool("detached") == true) ChatItem.Note(DETACHED) else ChatItem.Note("Stopped in the ${if (d.str("surface") == "desktop") "desktop app" else "terminal"} on your computer. " +
                 "Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.")
+            "relay_limit" -> items += ChatItem.Limit(e.seq ?: continue, d?.get("resetsAt")?.jsonPrimitive?.longOrNull ?: continue)
+            "relay_limit_set" -> {
+                val of = d?.get("seq")?.jsonPrimitive?.longOrNull
+                val i = items.indexOfFirst { it is ChatItem.Limit && it.seq == of }
+                if (i >= 0) items[i] = (items[i] as ChatItem.Limit).copy(state = d.str("state"), at = d?.get("at")?.jsonPrimitive?.longOrNull ?: 0, again = d.bool("again") == true)
+            }
             "relay_takeover" -> items += ChatItem.Note("Taken over from your computer: Claude runs it here now")
             "relay_rewind" -> {
                 val n = (d?.get("files") as? JsonArray)?.size

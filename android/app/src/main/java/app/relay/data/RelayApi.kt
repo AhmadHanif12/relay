@@ -152,6 +152,9 @@ class RelayApi private constructor(val base: String) {
     suspend fun takeOver(id: String) { call("/api/sessions/$id/takeover", empty, client = slowHttp) }
     /** A prompt still waiting for the computer, taken back (409 once it's there). */
     suspend fun cancelQueued(id: String, seq: Long) { call("/api/sessions/$id/queued/$seq", null, "DELETE") }
+    /** Carry on by itself once the plan limit (the relay_limit event at [seq]) resets, or not after all. */
+    suspend fun continueAtReset(id: String, seq: Long) { call("/api/sessions/$id/limit/$seq", empty) }
+    suspend fun cancelContinue(id: String) { call("/api/sessions/$id/limit", null, "DELETE") }
     /** Puts the session's resume command on the computer's clipboard too. */
     suspend fun copyResume(id: String) { call("/api/sessions/$id/copy-resume", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }

@@ -28,6 +28,7 @@ import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from '.
 import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer, heldWhere, desktopFamily } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
+import * as limit from './limit.js';
 import type { Agent } from './db.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -562,9 +563,18 @@ app.delete('/api/sessions/:id/queued/:seq', async (req, reply) => {
     ? "Claude Code on your computer already has it: it runs when this turn ends and can't be taken back from there"
     : "It isn't waiting anymore: it ran, or was dropped" });
 });
+// A turn stopped by a plan limit: carry on once it resets (limit.ts), or not after all.
+app.post('/api/sessions/:id/limit/:seq', async (req, reply) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  const why = limit.schedule(id, Number(seq));
+  return why ? reply.code(409).send({ error: why }) : { ok: true };
+});
+app.delete('/api/sessions/:id/limit', async (req, reply) =>
+  limit.cancel((req.params as { id: string }).id) ? { ok: true } : reply.code(409).send({ error: "It isn't scheduled anymore" }));
 app.post('/api/sessions/:id/interrupt', async (req) => {
   const { id } = req.params as { id: string };
-  if (!isLive(id) && bridge.interruptBridge(id)) return { ok: true };
+  if (!isLive(id) && bridge.interruptBridge(id)) { limit.cancel(id); return { ok: true }; }
   await interrupt(id);
   return { ok: true };
 });
@@ -796,6 +806,7 @@ rmSync(KEPT, { force: true });
 if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
 stopLostTasks();
 codex.restoreCards();
+limit.restore();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);
@@ -819,7 +830,8 @@ if (SOCKET) {
 } else await app.listen({ host: '127.0.0.1', port: PORT });
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
+// What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => limit.start());
 ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
