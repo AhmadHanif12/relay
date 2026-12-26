@@ -12,7 +12,7 @@ process.env.CODEX_BIN = 'false'; // never a real one
 const HOME = process.env.CODEX_HOME = mkdtempSync(join(homedir(), '.relay-test-codex-')); // under home, as a session's folder must be
 after(() => rmSync(HOME, { recursive: true, force: true }));
 const codex = await import('./codex.ts');
-const { answerApproval, ask, sendPrompt, waitingOn } = await import('./runner.ts');
+const { answerApproval, ask, sendPrompt, subscribe, waitingOn } = await import('./runner.ts');
 const { rewind } = await import('./rewind.ts');
 const { sessions, events, db } = await import('./db.ts');
 const { shownPlan } = await import('./plan.ts');
@@ -70,6 +70,25 @@ test('a failed command becomes a Bash tool_use and an error tool_result', () => 
   assert.deepEqual([use.type, use.name, use.input.command], ['tool_use', 'Bash', 'npm test']);
   const res = last(id, 'user').message.content[0];
   assert.deepEqual([res.tool_use_id, res.content, res.is_error], ['c1', 'boom', true]);
+});
+
+test('a running command shows the end of its output until its result is in', async () => {
+  const { id, threadId } = session();
+  const got: any[] = [];
+  after(subscribe(id, (e) => { if (e.type === 'partial') got.push(e.data); }));
+  const say = (delta: string) => onNotify('item/commandExecution/outputDelta', { threadId, turnId: 'u1', itemId: 'c1', delta });
+  onNotify('item/started', { threadId, item: { id: 'c1', type: 'commandExecution', command: 'npm test', status: 'inProgress' } });
+  say('one\r\n10%'); say('\r50%\r'); say('\x1b[32m90%\x1b[0m\n');
+  assert.deepEqual(codex.liveOutputs(id), [{ type: 'tool_output', id: 'c1', text: 'one\n90%\n' }]); // a chat opened now
+  await new Promise((r) => setTimeout(r, 400));
+  assert.deepEqual(got, [{ type: 'tool_output', id: 'c1', text: 'one\n90%\n' }]); // once, not per piece
+  say('x'.repeat(50_000));
+  assert.equal(codex.liveOutputs(id)[0].text.length, 4000);
+  onNotify('item/completed', { threadId, item: { id: 'c1', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0, aggregatedOutput: 'all' } });
+  say('late');
+  await new Promise((r) => setTimeout(r, 400));
+  assert.deepEqual([codex.liveOutputs(id), got.length], [[], 1]);
+  assert.equal(last(id, 'user').message.content[0].content, 'all');
 });
 
 test('a finished turn reports its own tokens and duration, then goes idle', () => {

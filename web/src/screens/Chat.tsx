@@ -182,7 +182,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const qc = useQueryClient();
   const { data: session, dataUpdatedAt } = useQuery({ queryKey: [base, 'session', id], queryFn: () => relay(base).session(id), refetchInterval: 10_000 });
   const { data: parent } = useQuery({ queryKey: [base, 'session', session?.parent_id], queryFn: () => relay(base).session(session!.parent_id!), enabled: !!session?.parent_id });
-  const { events, streaming, pending, connected, connects, caughtUp, sessionId, older, head } = useChat();
+  const { events, streaming, output, pending, connected, connects, caughtUp, sessionId, older, head } = useChat();
   const mine = sessionId === `${base}|${id}`;
   const models = useModels(base, session?.agent);
   const items = useMemo(() => (mine ? toItems(events, models, base) : []), [events, mine, models, base]);
@@ -222,7 +222,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const nSessionEvents = events.filter((e) => e.type === 'relay_held' || e.type === 'relay_takeover' || e.type === 'relay_status').length;
   useEffect(() => { if (mine) qc.invalidateQueries({ queryKey: [base, 'session', id] }); }, [nApprovals, connects, nSessionEvents]);
   const firstPending = items.findIndex((it) => it.k === 'approval' && !it.result && isPending(it.id));
-  useEffect(() => { if (caughtUp && pinnedRef.current) toBottom(true); }, [items.length, streaming.length, pending.length, running, firstPending]);
+  useEffect(() => { if (caughtUp && pinnedRef.current) toBottom(true); }, [items.length, streaming.length, output, pending.length, running, firstPending]);
 
   const scroller = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
@@ -516,6 +516,7 @@ function ToolCard({ t, task, openTask, base, home }: { t: Tool; task?: Task; ope
   const [open, setOpen] = useState(false);
   // A background Bash or Agent/Task call: the card mirrors its task and opens the task's detail.
   const shell = t.name === 'Bash';
+  const live = useChat((s) => (t.result ? undefined : s.output[t.id]))?.trimEnd(); // a running command's output so far
   const linked = task && (shell ? !!t.input?.run_in_background : /^(Task|Agent)$/.test(t.name)) ? task : undefined;
   const state = linked ? taskState(linked) : !t.result ? 'running' : t.result.error ? 'error' : 'done';
   // A command that changed files reads as the edit it was (relay_tool_changes), else by the look of it.
@@ -530,6 +531,7 @@ function ToolCard({ t, task, openTask, base, home }: { t: Tool; task?: Task; ope
             <span className="shrink-0 text-[13px] font-semibold">{ch ? `Changed ${ch.files.length}${ch.truncated ? '+' : ''} file${ch.files.length === 1 ? '' : 's'}` : shell && isEdit ? 'Edit' : toolLabel(t.name)}</span>
             <span className={cn('min-w-0 flex-1 truncate text-muted', !ch && t.name === 'Bash' && t.input?.description ? 'text-[13px]' : 'font-mono text-xs')}>{ch ? filesLine(ch.files) : summary(t.input, t.name)}</span>
           </span>
+          {live && !open && <span className="truncate font-mono text-[11.5px] text-muted">{live.slice(live.lastIndexOf('\n') + 1)}</span>}
           {linked && (
             <AnimatePresence mode="popLayout" initial={false}>
               <motion.span key={taskLine(linked, shell)} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }}
@@ -555,6 +557,8 @@ function ToolCard({ t, task, openTask, base, home }: { t: Tool; task?: Task; ope
             className="overflow-hidden border-t border-sand">
             {ch && <div className="max-h-72 overflow-y-auto border-b border-sand"><CallFiles c={ch} base={base} /></div>}
             <div className="flex flex-col gap-2 px-3 py-2.5"><ToolInput tool={t.name} input={t.input} home={home} /></div>
+            {/* Reversed: stays at the newest line, unless scrolled up. */}
+            {live && <div className="flex max-h-96 flex-col-reverse overflow-auto bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)]"><pre className="m-0 px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-code-ink">{live}</pre></div>}
             {t.result && <pre className="m-0 max-h-96 overflow-auto bg-code shadow-[inset_0_0_0_1px_var(--color-code-line)] px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-code-ink">{t.result.text || '(no output)'}</pre>}
           </motion.div>
         )}

@@ -9,6 +9,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import WebSocket from 'ws';
 
 const ON = process.env.RELAY_E2E === '1';
 const SERVER = resolve(import.meta.dirname, '..');
@@ -90,4 +91,17 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
   assert.doesNotMatch(words, /BANANA/i);
 
   assert.match(await ask('/fruit-word'), /PINEAPPLE-42/);
+
+  // A command's output shows while it runs, before its result. Not tick-1: Codex never sends what came before it announced the command.
+  const seen: string[] = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/sessions/${id}?limit=1`, { headers: { 'tailscale-user-login': OWNER } });
+  ws.on('message', (d) => {
+    const e = JSON.parse(String(d));
+    if (e.type === 'partial' && e.data.type === 'tool_output') seen.push(e.data.text);
+    else if (e.type === 'user' && JSON.stringify(e.data).includes('tick-5')) seen.push('RESULT');
+  });
+  await ask('Run exactly this shell command once and wait for it to finish, then reply ok: for i in 1 2 3 4 5; do echo tick-$i; sleep 1; done');
+  ws.close();
+  assert.ok(seen.findIndex((x) => x.includes('tick-2') && !x.includes('tick-5')) >= 0, `nothing while it ran: ${JSON.stringify(seen)}`);
+  assert.equal(seen.at(-1), 'RESULT', JSON.stringify(seen));
 });

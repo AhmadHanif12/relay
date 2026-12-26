@@ -235,7 +235,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
     }
     val viewportH by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
-    LaunchedEffect(end, state.streaming.length, viewportH) { if (everCaught && pinned) toBottom() }
+    LaunchedEffect(end, state.streaming.length, state.output, viewportH) { if (everCaught && pinned) toBottom() }
 
     // Near the top with more history on the server: fetch the next older page.
     LaunchedEffect(list) {
@@ -404,7 +404,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                             { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
                             rewindTo,
                             Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)),
-                            onLimit = { l -> runCatching { if (l.state == "scheduled") api.cancelContinue(sessionId) else api.continueAtReset(sessionId, l.seq) }.onFailure { e -> flash(e.message ?: "Couldn't reach Relay") } }) { seq ->
+                            onLimit = { l -> runCatching { if (l.state == "scheduled") api.cancelContinue(sessionId) else api.continueAtReset(sessionId, l.seq) }.onFailure { e -> flash(e.message ?: "Couldn't reach Relay") } },
+                            live = (it as? ChatItem.Tool)?.takeIf { t -> t.result == null }?.let { t -> state.output[t.id]?.trimEnd()?.ifEmpty { null } }) { seq ->
                             scope.launch { runCatching { store.cancelQueued(seq) }.onFailure { e -> flash(if ((e as? RelayException)?.code == 409) "Already on your computer" else "Couldn't cancel: ${e.message}") } }
                         }
                     }
@@ -799,14 +800,14 @@ private fun Modifier.entrance(
 
 @Composable
 private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean,
-                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onLimit: suspend (ChatItem.Limit) -> Unit = {}, onCancel: (Long) -> Unit = {}) {
+                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onLimit: suspend (ChatItem.Limit) -> Unit = {}, live: String? = null, onCancel: (Long) -> Unit = {}) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, files = it.files, onRewind = onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
             it.queued, it.cancelled, it.seq?.takeIf { _ -> it.queued && !it.sent }?.let { s -> { onCancel(s) } },
             later = it.queued && !it.sent && session?.bridge?.let { b -> b.running && "midturn" in b.lacks } == true)
         is ChatItem.Text -> Column(modifier) { SelectionContainer { Markdown(it.text) }; CopyButton(it.text, Modifier.offset(x = (-8).dp)) }
-        is ChatItem.Tool -> ToolCard(api, it, taskFor(it, tasks), onTask, onImage, onDiff, modifier.entrance(fresh))
+        is ChatItem.Tool -> ToolCard(api, it, live, taskFor(it, tasks), onTask, onImage, onDiff, modifier.entrance(fresh))
         is ChatItem.Note -> if (it.mono) Text(
             it.text, modifier.fillMaxWidth().entrance(fresh).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -1072,8 +1073,9 @@ internal fun readable(s: String): String {
 }
 private fun filesLine(files: List<ChangedFile>) = files.map { baseName(it.path) }.let { n -> if (n.size > 3) n.take(3).joinToString(", ") + " +${n.size - 3}" else n.joinToString(", ") }
 
+/** [live]: what a command still running has printed so far. */
 @Composable
-private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (String) -> Unit, onImage: (String) -> Unit, onDiff: (DiffTarget) -> Unit, modifier: Modifier) {
+private fun ToolCard(api: RelayApi, t: ChatItem.Tool, live: String?, task: BgTask?, onTask: (String) -> Unit, onImage: (String) -> Unit, onDiff: (DiffTarget) -> Unit, modifier: Modifier) {
     // A command that changed files reads as the edit it was (relay_tool_changes), else by the look of it.
     val ch = t.changes
     val label = if (ch != null) "Changed ${ch.files.size}${if (ch.truncated) "+" else ""} file${if (ch.files.size == 1) "" else "s"}" else if (t.writes) "Edit" else t.name
@@ -1105,6 +1107,8 @@ private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (St
             Text(line, Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, bottom = 9.dp).offset(y = (-4).dp),
                 style = Type.small.copy(fontSize = 12.sp, color = if (task.running) Relay.Rust else Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        if (live != null && !open) Text(live.substringAfterLast('\n'), Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, bottom = 9.dp).offset(y = (-4).dp),
+            style = Type.code.copy(fontSize = 11.5.sp, color = Relay.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
         // Images the tool returned (screenshots, image reads) stay visible without expanding the card.
         t.result?.images?.takeIf { it.isNotEmpty() }?.let { BubbleImages(api, it, onImage, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp), Alignment.Start) }
         AnimatedVisibility(
@@ -1120,6 +1124,16 @@ private fun ToolCard(api: RelayApi, t: ChatItem.Tool, task: BgTask?, onTask: (St
                         .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
                     style = Type.code.copy(color = Relay.Body),
                 )
+                if (live != null) {
+                    // Stays at the newest line, unless scrolled up.
+                    val scroll = rememberScrollState()
+                    var seen by remember { mutableStateOf(0) }
+                    LaunchedEffect(scroll.maxValue) { if (scroll.maxValue != Int.MAX_VALUE) { if (scroll.value >= seen - 40) scroll.scrollTo(scroll.maxValue); seen = scroll.maxValue } }
+                    Text(
+                        live, Modifier.fillMaxWidth().heightIn(max = 380.dp).background(Relay.Code).verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
+                        style = Type.code.copy(color = Relay.CodeText),
+                    )
+                }
                 t.result?.let { r ->
                     // ponytail: capped so a 1MB log can't stall layout; add "show all" if anyone misses the tail.
                     Text(

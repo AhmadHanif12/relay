@@ -72,7 +72,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         retry?.cancel()
         val s = ws; ws = null
         s?.close(1000, null)
-        _state.update { it.copy(connected = false, streaming = "") }
+        _state.update { it.copy(connected = false, streaming = "", output = emptyMap()) }
     }
 
     /** Reconnect now if the socket is down (call on app resume). */
@@ -160,7 +160,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     private fun dropped(s: WebSocket, err: String?) {
         if (ws !== s) return
         ws = null
-        _state.update { it.copy(connected = false, streaming = "", error = err ?: it.error) }
+        _state.update { it.copy(connected = false, streaming = "", output = emptyMap(), error = err ?: it.error) }
         retry?.cancel()
         val wait = backoff
         backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF)
@@ -178,6 +178,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
                 val d = e.data.obj ?: return
                 when (d.str("type")) {
                     "message_start" -> _state.update { it.copy(streaming = "") }
+                    "tool_output" -> { val id = d.str("id") ?: return; _state.update { it.copy(output = it.output + (id to d.str("text").orEmpty())) } }
                     "content_block_delta" -> {
                         val delta = d["delta"].obj
                         if (delta.str("type") == "text_delta") {

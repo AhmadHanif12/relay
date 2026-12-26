@@ -11,6 +11,7 @@ type ChatState = {
   events: RelayEvent[];
   lastSeq: number;
   streaming: string[]; // live text deltas of the assistant message in flight (not persisted)
+  output: Record<string, string>; // tool call id -> the end of what a running command has printed (not persisted)
   pending: { id: number; text: string; images?: string[] }[]; // optimistic user bubbles awaiting their relay_prompt event
   connected: boolean;
   connects: number; // bumps on every (re)connect so the header dot can pulse
@@ -20,7 +21,7 @@ type ChatState = {
 };
 
 export const useChat = create<ChatState>(() => ({
-  sessionId: null, events: [], lastSeq: 0, streaming: [], pending: [], connected: false, connects: 0, caughtUp: false, older: 0, head: 0,
+  sessionId: null, events: [], lastSeq: 0, streaming: [], output: {}, pending: [], connected: false, connects: 0, caughtUp: false, older: 0, head: 0,
 }));
 const PAGE = 150;
 
@@ -55,6 +56,7 @@ function connect() {
       if (ev.type === 'message_start') useChat.setState({ streaming: [] });
       else if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta')
         useChat.setState((s) => ({ streaming: [...s.streaming, ev.delta.text] }));
+      else if (ev.type === 'tool_output') useChat.setState((s) => ({ output: { ...s.output, [ev.id]: ev.text } }));
       return;
     }
     if (e.type === 'relay_prompt' && e.data.images?.length) {
@@ -80,7 +82,7 @@ function connect() {
     if (ws !== sock) return;
     ws = null;
     if (useChat.getState().connected) { dropped = true; toast.loading('Reconnecting…', { id: 'conn' }); }
-    useChat.setState({ connected: false, streaming: [] });
+    useChat.setState({ connected: false, streaming: [], output: {} });
     clearTimeout(retry);
     retry = setTimeout(connect, 1500);
   };
@@ -143,7 +145,7 @@ export function openSession(base: string, id: string) {
   apiBase = base;
   const u = new URL(base || location.origin);
   wsUrl = `${u.protocol === 'https:' ? 'wss' : 'ws'}://${u.host}/ws/sessions/${id}`;
-  useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], pending: [], caughtUp: false, older: 0, head: 0 });
+  useChat.setState({ sessionId: key, events: [], lastSeq: 0, streaming: [], output: {}, pending: [], caughtUp: false, older: 0, head: 0 });
   connect();
 }
 
