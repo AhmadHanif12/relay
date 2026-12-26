@@ -9,11 +9,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
-import { db, sessions, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
+import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { mimeOf } from './fsguard.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
+import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -23,7 +25,8 @@ const TOKEN_FILE = join(dataDir, 'codex.token');
 // ponytail: Windows gets loopback TCP + a token, as Relay itself does there; another local account could squat the port first.
 const LISTEN = UNIX ? ['--listen', `unix://${SOCKET}`] : ['--listen', `ws://127.0.0.1:${PORT}`, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE];
 
-// Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a mode change applies to the next one.
+// Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a looser mode waits for the next one;
+// a stricter one stops the turn that runs (modeChanged).
 // approvalsReviewer is always stated: left out, the user's Codex config could let Codex's own reviewer approve without asking the phone.
 const WRITE = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
 const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string; approvalsReviewer: string }> = {
@@ -34,12 +37,26 @@ const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalP
   bypassPermissions: { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
 const policy = (mode: string) => POLICY[mode] ?? POLICY.default;
+/** Whether work begun under `from` may do more, or do it with fewer questions, than `to` allows. Each mode is its own
+ *  sandbox, approval policy or reviewer in POLICY, so every step down in RANK counts. */
+export const stricter = (from: string, to: string) => (RANK[to] ?? 0) < (RANK[from] ?? 9);
 
 // ---------------------------------------------------------------- connection
 export type Rpc = { call: (method: string, params?: unknown) => Promise<any>; reply: (id: unknown, result?: unknown, error?: { code: number; message: string }) => void };
 let conn: Promise<Rpc> | undefined;
 let child: ChildProcess | undefined;
-let stderrTail = '';
+let stderrTail = '', stderrAt = 0;
+let closed: Promise<void> = Promise.resolve(), closedAt = 0; // the current connection's end
+let quitting = false;
+
+/** What Codex said as it went down: its last stderr line, without its log's (old, coloured and usually unrelated). */
+export const lastWords = (tail: string) =>
+  stripVTControlCharacters(tail).split('\n').map((l) => l.trim()).filter((l) => l && !/^\d{4}-\d\d-\d\dT\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\b/.test(l)).pop() ?? '';
+
+/** Codex got a stop signal: it finishes the turns it runs, refuses anything new, then exits. */
+const draining = (e: unknown) => (e as { reason?: string })?.reason === 'serverShuttingDown';
+// ponytail: 2 min, then the message fails with a reason; a draining Codex that waits on an approval nobody can see never exits.
+const drained = () => Promise.race([closed.then(() => true), sleep(120_000, false, { ref: false })]);
 
 /** Windows only: the token a client needs for the loopback port. Created once, readable only by this user. */
 function token(): string {
@@ -55,6 +72,8 @@ const dial = () => new Promise<WebSocket | null>((res) => {
 const connect = () => (conn ??= open().catch((e) => { conn = undefined; throw e; }));
 
 async function open(): Promise<Rpc> {
+  // The one that just went away removes its socket file as it exits: not the next one's.
+  await sleep(Math.max(0, closedAt + 500 - Date.now()));
   // On a unix socket, a server that answers is this user's own (left by a dev run or a restart): reuse it.
   let ws = UNIX ? await dial() : null;
   if (!ws) {
@@ -64,15 +83,17 @@ async function open(): Promise<Rpc> {
     let missing = false;
     const p = spawn(BIN, ['app-server', ...LISTEN], { stdio: ['ignore', 'ignore', 'pipe'] });
     child = p;
-    p.stderr!.on('data', (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+    p.stderr!.on('data', (d) => { stderrTail = (stderrTail + d).slice(-2000); stderrAt = Date.now(); });
     // Not installed / not on PATH: fail now, not after the 15 s start-up wait.
     p.once('error', (e: NodeJS.ErrnoException) => { stderrTail += String(e); if (child === p) child = undefined; if (e.code === 'ENOENT') missing = true; });
     p.once('exit', () => { if (child === p) child = undefined; });
     for (let i = 0; i < 60 && !ws && child === p; i++) { await new Promise((r) => setTimeout(r, 250)); ws = await dial(); }
     if (missing) throw new Error(`Codex isn't installed on this computer (Relay looked for "${BIN}" on its PATH). Install it with npm install -g @openai/codex, run codex login, then try again.`);
-    if (!ws) { p.kill(); throw new Error(`Codex didn't start (${BIN} app-server). ${stderrTail.trim().split('\n').pop() ?? ''}`.trim()); }
+    if (!ws) { p.kill(); throw new Error(`Codex didn't start (${BIN} app-server). ${lastWords(stderrTail)}`.trim()); }
   }
   const sock = ws;
+  let over!: () => void;
+  closed = new Promise((r) => { over = r; });
   let next = 0;
   const waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
   const rpc: Rpc = {
@@ -87,16 +108,17 @@ async function open(): Promise<Rpc> {
     try { m = JSON.parse(String(data)); } catch { return; }
     if (m.id !== undefined && !m.method) {
       const w = waiting.get(m.id); waiting.delete(m.id);
-      return m.error ? w?.rej(new Error(m.error.message ?? 'Codex error')) : w?.res(m.result);
+      return m.error ? w?.rej(Object.assign(new Error(m.error.message ?? 'Codex error'), { reason: m.error.data?.reason })) : w?.res(m.result);
     }
     if (m.id !== undefined) return onRequest(rpc, m.id, m.method, m.params ?? {});
     onNotify(m.method, m.params ?? {});
   });
   sock.on('close', () => {
-    conn = undefined;
+    conn = undefined; closedAt = Date.now();
     for (const w of waiting.values()) w.rej(new Error('Codex connection closed'));
     waiting.clear();
     lost();
+    over();
   });
   await rpc.call('initialize', { clientInfo: { name: 'relay', title: 'Relay', version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } });
   sock.send(JSON.stringify({ method: 'initialized' }));
@@ -105,6 +127,9 @@ async function open(): Promise<Rpc> {
 
 // ---------------------------------------------------------------- threads
 type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string>;
+  mode?: string;                              // the mode the running (or last) turn began with; unknown for one begun elsewhere
+  next?: { mode?: string; stops: number };    // a turn asked for that Codex hasn't begun
+  began?: () => void; done?: string; compact?: boolean; retrying?: boolean; // done: the last turn that ended
   effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const kids = new Map<string, Thread>();             // threadId -> a sub-agent's thread; its `agent` is the tool_use that started it
@@ -116,10 +141,13 @@ const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
 
 function load(rpc: Rpc, s: Session): Promise<Thread> {
-  const have = threadOf(s.id);
-  if (have) return Promise.resolve(have);
   let p = loading.get(s.id);
+  const have = threadOf(s.id);
+  if (have && !p) return Promise.resolve(have);
   if (!p) {
+    // Followed before it's resumed: one with a turn still running sends that turn's items and waiting approvals along.
+    const old = s.sdk_session_id ? track(s.id, s.sdk_session_id) : undefined;
+    if (old) for (const b of blocksIn(events.after(s.id, 0))) if (b.type === 'tool_use') old.used.add(itemOf(b.id));
     const { sandbox, approvalPolicy } = policy(s.permission_mode);
     // The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can fall back if that's refused.
     // update_plan: Codex's to-do list, off by default for some models; the apps pin it (turn/plan/updated).
@@ -128,10 +156,20 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
       ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
       : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
-    ).then((r) => {
-      if (!s.sdk_session_id) sessions.update(s.id, { sdk_session_id: r.thread.id });
-      return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort });
-    }).finally(() => loading.delete(s.id));
+    ).then(async (r) => {
+      if (old) old.effort = r.reasoningEffort;
+      if (!old) { sessions.update(s.id, { sdk_session_id: r.thread.id }); return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort }); }
+      if (r.thread?.status?.type !== 'active') return old;
+      // Still running (only Relay went away, or a laptop started it), under the settings it began with.
+      const turn = await lastTurn(rpc, old.threadId);
+      if (turn?.status !== 'inProgress' || old.done === turn.id) return old;
+      old.turnId ??= turn.id;
+      old.mode ??= Object.keys(POLICY).find((m) => (POLICY[m].sandboxPolicy as { type: string }).type === r.sandbox?.type && POLICY[m].approvalPolicy === r.approvalPolicy && POLICY[m].approvalsReviewer === r.approvalsReviewer);
+      const now = sessions.get(s.id)?.permission_mode;
+      if (old.mode && now && stricter(old.mode, now)) await tighten(old);
+      return old;
+    }).catch((e) => { if (old && threads.get(old.threadId) === old) threads.delete(old.threadId); throw e; })
+      .finally(() => loading.delete(s.id));
     loading.set(s.id, p);
   }
   return p;
@@ -144,49 +182,226 @@ export function track(sessionId: string, threadId: string): Thread {
   return t;
 }
 
-/** Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown. */
-export async function send(sessionId: string, text: string, images: Image[], clientUserMessageId: string = randomUUID()) {
-  try {
-    const s = sessions.get(sessionId);
-    if (!s) return;
-    const rpc = await connect();
-    const t = await load(rpc, s);
-    // The apps' "Compact conversation" sends /compact, a Claude Code command; Codex has its own call.
-    if (text.trim() === '/compact' && !images.length && !t.turnId) { await rpc.call('thread/compact/start', { threadId: t.threadId }); return; }
-    // A /skill named anywhere in the message goes along as a skill input, as Codex's own $skill does.
-    const named = new Set([...text.matchAll(/(?:^|\s)\/([\w.:-]+)(?=\s|$)/g)].map((m) => m[1]));
-    const picked = named.size ? (await skillsIn(rpc, s.cwd).catch(() => [])).filter((k) => named.has(k.name)) : [];
-    const input = [
-      ...images.map((i) => ({ type: 'localImage', path: uploadPath(i) })),
-      ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
-      ...picked.map((k) => ({ type: 'skill', name: k.name, path: k.path })),
-    ];
-    t.mine.add(clientUserMessageId);
-    if (t.turnId) {
-      try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: t.turnId, clientUserMessageId }); return; }
-      catch { /* the turn ended meanwhile: start a new one */ }
+/** One thing at a time per session: messages reach Codex in the order they were sent, each once the turn before it is known. */
+const lines = new Map<string, Promise<unknown>>();
+function inLine<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  const p = (lines.get(sessionId) ?? Promise.resolve()).then(fn);
+  const end: Promise<unknown> = p.catch(() => {}).then(() => { if (lines.get(sessionId) === end) lines.delete(sessionId); });
+  lines.set(sessionId, end);
+  return p;
+}
+// Stops pressed per session: one pressed after a message was sent is for that message too, even before its turn exists.
+const stops = new Map<string, number>();
+const stopsOf = (sessionId: string) => stops.get(sessionId) ?? 0;
+
+const setRunning = (sessionId: string) => { if (sessions.get(sessionId)?.status !== 'running') setStatus(sessionId, 'running'); };
+const blocksIn = (list: { data: unknown }[]): any[] => list.flatMap((e) => { const c = (e.data as any)?.message?.content; return Array.isArray(c) ? c : []; });
+const itemOf = (id: unknown) => String(id).replace(/:\d+$/, ''); // a file change has a row per file: <item>:<n>
+const lastTurn = async (rpc: Rpc, threadId: string) =>
+  (await rpc.call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' })).data?.[0];
+
+/**
+ * Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown.
+ * cid: the message's id in Codex's history, the same however often it takes (rewindTo).
+ * typed: the user's own message, which takes a looser mode picked meanwhile into effect at once (a new turn).
+ */
+export async function send(sessionId: string, text: string, images: Image[], cid: string = randomUUID(), typed = true) {
+  const asOf = stopsOf(sessionId);
+  await inLine(sessionId, async () => {
+    for (;;) try { return await deliver(sessionId, text, images, cid, typed, asOf); }
+    catch (e) {
+      if (quitting) return; // still marked running: the next Relay says what became of it
+      const down = draining(e);
+      if (down && await drained()) { setRunning(sessionId); continue; }
+      emit(sessionId, 'relay_error', { message: down ? "Codex is shutting down and hasn't finished yet, so your message didn't go through. Send it again in a moment." : (e as Error).message });
+      if (!threadOf(sessionId)?.turnId) setStatus(sessionId, 'idle');
+      return;
     }
-    const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(s.permission_mode);
-    // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
-    // mode it is; its settings win over model and effort (null there would drop the effort set in the user's Codex config).
-    const collaborationMode = { mode: s.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: s.model, reasoning_effort: s.effort ?? t.effort ?? null, developer_instructions: null } };
-    const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, collaborationMode,
-      approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(s.effort ? { effort: s.effort } : {}) });
-    const r = await start().catch((e: Error) => {
-      if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
-      noReviewer(t, e.message); // not allowed for this account, or a Codex without it
-      return start();
-    });
-    t.turnId ??= r.turn?.id;
-  } catch (e) {
-    emit(sessionId, 'relay_error', { message: (e as Error).message });
-    setStatus(sessionId, 'idle');
+  });
+}
+
+async function deliver(sessionId: string, text: string, images: Image[], clientUserMessageId: string, typed: boolean, asOf: number) {
+  const s = sessions.get(sessionId);
+  if (!s || quitting) return;
+  const rpc = await connect();
+  const t = await load(rpc, s);
+  for (const w of general) { general.delete(w); note(sessionId, w); }
+  const stopped = () => stopsOf(sessionId) !== asOf;
+  // The apps' "Compact conversation" sends /compact, a Claude Code command; Codex has its own call, between turns only.
+  if (text.trim() === '/compact' && !images.length) {
+    if (t.turnId) { t.compact = true; note(sessionId, 'Codex is working: it compacts the conversation when this turn ends'); return; }
+    if (stopped()) return finish(t, { status: 'interrupted' });
+    return begin(t, { stops: asOf }, () => rpc.call('thread/compact/start', { threadId: t.threadId }));
   }
+  // A /skill named anywhere in the message goes along as a skill input, as Codex's own $skill does.
+  const named = new Set([...text.matchAll(/(?:^|\s)\/([\w.:-]+)(?=\s|$)/g)].map((m) => m[1]));
+  const picked = named.size ? (await skillsIn(rpc, s.cwd).catch(() => [])).filter((k) => named.has(k.name)) : [];
+  const input = [
+    ...images.map((i) => ({ type: 'localImage', path: uploadPath(i) })),
+    ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+    ...picked.map((k) => ({ type: 'skill', name: k.name, path: k.path })),
+  ];
+  // Codex keeps a thread's last effort when none is sent: "Model default" has to name it.
+  const list = await modelList().catch(() => []);
+  t.mine.add(clientUserMessageId);
+  const mode = sessions.get(sessionId)?.permission_mode;
+  const turn = t.turnId;
+  if (turn && stopped()) return; // it was for the turn being stopped
+  if (turn && t.mode && mode && t.mode !== mode && (typed || stricter(t.mode, mode))) {
+    // A running turn keeps the mode it began with, and a steered message would run under that one.
+    if (await halt(t, true) === 'failed') throw new Error(`${STUCK} Your message wasn't sent.`);
+    if (!stricter(t.mode, mode)) note(sessionId, 'Stopped the running turn: your message starts a new one in the mode you picked');
+  } else if (turn) {
+    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); return; }
+    catch (e) {
+      if (draining(e)) throw e;
+      // It just ended, or takes no messages (compacting): a new turn, once this one is over.
+      while (t.turnId === turn && threads.get(t.threadId) === t) await sleep(100);
+    }
+  }
+  if (stopped()) return finish(t, { status: 'interrupted' });
+  // Settings as they are now, not as they were before all the waiting above.
+  const now = sessions.get(sessionId);
+  if (!now) return;
+  const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(now.permission_mode);
+  const effort = now.effort ?? list.find((m) => m.value === now.model)?.defaultEffort ?? t.effort ?? null;
+  // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
+  // mode it is; its settings win over model and effort.
+  const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
+  const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode,
+    approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(effort ? { effort } : {}) });
+  await begin(t, { mode: now.permission_mode, stops: asOf }, () => start().catch((e: Error) => {
+    if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
+    noReviewer(t, e.message); // not allowed for this account, or a Codex without it
+    return start();
+  }));
+}
+
+/** Starts a turn and waits until it runs: before that Codex can neither steer nor stop it. */
+async function begin(t: Thread, next: NonNullable<Thread['next']>, start: () => Promise<unknown>) {
+  t.next = next;
+  const began = new Promise<void>((r) => { t.began = r; });
+  try { await start(); } catch (e) { t.next = undefined; throw e; }
+  await Promise.race([began, sleep(10_000, undefined, { ref: false })]);
+}
+
+const STUCK = "Codex didn't stop: what it was doing may still be running, with the permissions it started with.";
+
+/**
+ * Stops what the session's Codex is doing. turn/interrupt alone leaves two things running: the turn's command and the
+ * turns of its sub-agents (threads of their own). all: also commands still running from earlier turns; otherwise
+ * those stay (a dev server the user had it start). failed = something may still run.
+ */
+async function halt(t: Thread, all: boolean): Promise<'idle' | 'stopped' | 'failed'> {
+  const turn = t.turnId, end = Date.now() + 8000;
+  const work = async () => {
+    const rpc = await connect();
+    const stop = (threadId: string, turnId: string) => rpc.call('turn/interrupt', { threadId, turnId }).catch(() => {});
+    let did = false, family: any[];
+    for (;; await sleep(100)) {
+      const mine = !!turn && t.turnId === turn; // not a turn begun since, by the next message
+      if (mine) { did = true; await stop(t.threadId, turn); }
+      family = await familyOf(rpc, t.threadId);
+      const busy = family.filter((x) => x.id !== t.threadId && x.status?.type === 'active');
+      if (!busy.length && !(turn && t.turnId === turn)) break;
+      did = true;
+      if (Date.now() > end) return 'failed';
+      await Promise.all(busy.map((x) => stop(x.id, ''))); // '' = whichever turn it runs
+    }
+    if (!did) return 'idle';
+    for (;; await sleep(100)) {
+      const left = (await Promise.all(family.map(async ({ id }) =>
+        ((await rpc.call('thread/backgroundTerminals/list', { threadId: id })).data ?? [])
+          .filter((c: any) => all || id !== t.threadId || t.items.get(c.itemId)?.turnId === turn)
+          .map((c: any) => ({ threadId: id, processId: c.processId }))))).flat();
+      if (!left.length) return 'stopped';
+      if (Date.now() > end) return 'failed';
+      await Promise.all(left.map((c) => rpc.call('thread/backgroundTerminals/terminate', c).catch(() => {})));
+    }
+  };
+  return Promise.race([work(), sleep(10_000, 'failed' as const, { ref: false })]).catch(() => 'failed' as const);
+}
+
+/** The thread and its sub-agents', as far as Codex has them loaded (only those can be running). */
+async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
+  const ids: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: any = await rpc.call('thread/loaded/list', { cursor });
+    ids.push(...(page.data ?? []));
+    cursor = page.nextCursor ?? null;
+  } while (cursor);
+  const all = (await Promise.all(ids.map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter(Boolean);
+  const tree = all.find((x) => x.id === root)?.sessionId ?? root; // shared by a thread and its sub-agents
+  return all.filter((x) => x.id === root || (x.parentThreadId && x.sessionId === tree));
 }
 
 export async function interrupt(sessionId: string) {
+  stops.set(sessionId, stopsOf(sessionId) + 1);
   const t = threadOf(sessionId);
-  if (t?.turnId) await (await connect()).call('turn/interrupt', { threadId: t.threadId, turnId: t.turnId }).catch(() => {});
+  if (t) await stopTurn(t);
+}
+async function stopTurn(t: Thread) {
+  t.compact = false;
+  if (await halt(t, false) === 'failed') emit(t.sessionId, 'relay_error', { message: STUCK });
+}
+
+/** The user picked another mode. A stricter one can't wait: Codex can't change a running turn's sandbox, so it stops. */
+export async function modeChanged(sessionId: string, mode: string) {
+  const t = threadOf(sessionId);
+  if (t && stricter(t.mode ?? 'bypassPermissions', mode)) await tighten(t);
+}
+async function tighten(t: Thread) {
+  // Turns nobody here starts (a sub-agent reporting back, a laptop) take the thread's settings, not Relay's.
+  const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(sessions.get(t.sessionId)?.permission_mode ?? '');
+  void connect().then((rpc) => rpc.call('thread/settings/update', { threadId: t.threadId, sandboxPolicy, approvalPolicy, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer })).catch(() => {});
+  const r = await halt(t, true);
+  if (r === 'stopped') note(t.sessionId, 'Stopped what Codex was doing: it began in a looser mode. Your next message runs in the new one');
+  if (r === 'failed') emit(t.sessionId, 'relay_error', { message: `${STUCK} Press Stop to try again.` });
+}
+
+/** After Relay lost sight of a turn (it restarted): follows it on if it still runs, or tells how it ended, with what it
+ *  said meanwhile. false = it was cut off, or never began. */
+export const pickUp = (sessionId: string) => inLine(sessionId, () => follow(sessionId));
+async function follow(sessionId: string): Promise<boolean> {
+  const s = sessions.get(sessionId);
+  if (!s?.sdk_session_id) return false;
+  for (;;) try {
+    const rpc = await connect();
+    const t = await load(rpc, s);
+    const turn = await lastTurn(rpc, t.threadId);
+    if (turn && t.done === turn.id) return true; // ended while we looked, and was told
+    const runs = !!turn && t.turnId === turn.id;
+    // Cut off, or the turn before the one we lost (updated_at: when the prompt set the session running).
+    if (!turn || (!runs && (!['completed', 'failed'].includes(turn.status) || (turn.completedAt + 1) * 1000 <= s.updated_at))) return false;
+    const log = events.after(sessionId, 0);
+    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
+    for (const i of turn.items ?? []) {
+      const item = { ...i, turnId: turn.id };
+      if (item.type === 'userMessage') continue;
+      const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
+      if (said.has(text ?? item.id)) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
+      if (item.status === 'inProgress') started(t, item); else completed(t, item);
+    }
+    if (runs) setRunning(sessionId); else finish(t, turn);
+    return true;
+  } catch (e) {
+    if (draining(e) && await drained()) continue;
+    return false;
+  }
+}
+
+/** Relay and Codex are being stopped together. Codex would finish its turns first, holding up the restart, with nobody
+ *  to answer it: they end now, and the next Relay tells the chats. */
+export async function quit() {
+  const busy = [...threads.values()].some((t) => t.turnId || t.next);
+  quitting = true;
+  if (!conn || !busy) return;
+  await Promise.race([sleep(3000), (async () => {
+    const rpc = await conn!;
+    const ids: string[] = (await rpc.call('thread/loaded/list', {})).data ?? [];
+    await Promise.all(ids.map((threadId) => rpc.call('turn/interrupt', { threadId, turnId: '' }).catch(() => {})));
+  })()]).catch(() => {});
 }
 
 /** Deletes the Codex thread for good (best effort: a missing Codex install or thread is fine). */
@@ -248,13 +463,13 @@ export async function rewindTo(sessionId: string, p: { cid?: string; text: strin
   return true;
 }
 
-export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean };
+export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean; defaultEffort?: string };
 let models: Promise<CodexModel[]> | undefined;
 /** Models this Codex login can use. Cached for the life of the server. */
 export function modelList(): Promise<CodexModel[]> {
   models ??= connect().then((rpc) => rpc.call('model/list', {})).then((r) => (r.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({
     value: m.id, displayName: m.displayName, description: m.description, isDefault: !!m.isDefault,
-    efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort),
+    efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort), defaultEffort: m.defaultReasoningEffort,
   }))).catch((e) => { models = undefined; throw e; });
   return models;
 }
@@ -276,6 +491,18 @@ const assistant = (t: Thread, content: unknown[]) =>
   emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: t.agent ?? null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
 const toolResult = (t: Thread, id: string, content: string | object[], isError: boolean, parent: string | null = t.agent ?? null) =>
   emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+
+/** A quiet grey line in the chat (relay_error is the red one), in a shape the apps already draw: a command's output. */
+const note = (sessionId: string, text: string) =>
+  emit(sessionId, 'user', { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: `<local-command-stdout>${text}</local-command-stdout>` } });
+const told = new Set<string>(); // warnings already shown: Codex repeats them with every thread it loads
+const general = new Set<string>(); // those about no thread in particular: shown once, in the next chat that runs something
+function warn(sessionId: string | undefined, text: string) {
+  const key = `${sessionId ?? ''}:${text}`;
+  if (told.has(key)) return;
+  told.add(key);
+  if (sessionId) note(sessionId, text); else general.add(text);
+}
 
 // As Claude Code's: the apps get it as a picture from Relay's uploads (db.ts slim), not as base64.
 const image = (media_type: string, data: string) => ({ type: 'image', source: { type: 'base64', media_type, data } });
@@ -366,6 +593,11 @@ function spawned(t: Thread, item: any) {
   for (const id of ids) if (!threads.has(id) && !kids.has(id)) kids.set(id, { sessionId: t.sessionId, threadId: id, agent: item.id, mine: new Set(), items: new Map(), used: new Set() });
 }
 
+/** A turn's items, once it's over. A command can outlive its turn: its result still belongs to the row it already has. */
+function forgetDone(t: Thread) {
+  for (const [id, item] of t.items) if (item.status !== 'inProgress') { t.items.delete(id); t.used.delete(id); }
+}
+
 /** What a sub-agent does. Its calls are logged under the Agent row that started it, as Claude Code's are: the apps don't
  *  draw them, but its files aren't credited to the parent's commands. Its turn ending fills in that row, never ends the parent's. */
 function kidNotify(t: Thread, method: string, p: any) {
@@ -379,7 +611,7 @@ function kidNotify(t: Thread, method: string, p: any) {
   } else if (method === 'turn/completed') {
     const s = p.turn?.status;
     toolResult(t, t.agent!, s === 'completed' ? t.lastText ?? '' : p.turn?.error?.message ?? s ?? 'failed', s !== 'completed', null);
-    t.items.clear(); t.used.clear(); t.lastText = undefined;
+    forgetDone(t); t.lastText = undefined;
   }
 }
 
@@ -459,17 +691,20 @@ export function turnUsage(now: any, before: any) {
   return { input_tokens: Math.max(0, d('inputTokens') - d('cachedInputTokens')), cache_read_input_tokens: d('cachedInputTokens'), output_tokens: d('outputTokens') };
 }
 
+const turnUsageBase = (u: any) => Object.fromEntries(['inputTokens', 'cachedInputTokens', 'outputTokens'].map((k) => [k, Math.max(0, (u?.total?.[k] ?? 0) - (u?.last?.[k] ?? 0))]));
+
 function finish(t: Thread, turn: any) {
-  t.turnId = undefined;
-  t.items.clear(); t.used.clear();
+  t.turnId = undefined; t.done = turn.id;
+  forgetDone(t);
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });
-  const usage = turnUsage(t.usage?.total, t.usageAtStart);
+  const usage = t.usageAtStart && turnUsage(t.usage?.total, t.usageAtStart);
   emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   turnEnded(t.sessionId, t.lastText, failed);
-  t.lastText = t.plan = undefined;
+  t.lastText = t.plan = undefined; t.usageAtStart = undefined;
+  if (t.compact) { t.compact = false; void send(t.sessionId, '/compact', []); }
   if (planned) card(t.sessionId, 'ExitPlanMode', { plan: planned });
 }
 
@@ -514,29 +749,55 @@ async function reviewFailed(t: Thread, turnId: string, why: string) {
   noReviewer(t, why);
   try {
     await (await connect()).call('turn/settings/update', { threadId: t.threadId, turnId, approvalsReviewer: 'user' });
-    if (t.turnId === turnId) await send(t.sessionId, 'Automatic approval review is unavailable, so approval requests now go to the user. Request the refused action again if it is still needed.', []);
+    if (t.turnId === turnId) await send(t.sessionId, 'Automatic approval review is unavailable, so approval requests now go to the user. Request the refused action again if it is still needed.', [], undefined, false);
   } catch { /* the turn ended, or an older Codex: the next turn asks */ }
 }
 
 export function onNotify(method: string, p: any) {
+  if (quitting) return; // the next Relay tells the chat what became of the turn
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
   const kid = kids.get(p.threadId);
   if (kid) return kidNotify(kid, method, p);
+  if (!p.threadId || t) switch (method) {
+    case 'warning': return warn(t?.sessionId, `Codex: ${p.message}`);
+    case 'configWarning': return warn(undefined, `Codex: ${p.summary}${p.details ? ` (${p.details})` : ''}`);
+    case 'mcpServer/startupStatus/updated':
+      if (p.status === 'failed') warn(t?.sessionId, `Codex couldn't start its MCP server ${p.name}, so its tools are missing${p.error ? `: ${p.error}` : ''}`);
+      return;
+  }
   if (!t) return;
   switch (method) {
-    case 'turn/started':
-      t.turnId = p.turn?.id; t.lastText = t.plan = undefined; t.usageAtStart = t.usage?.total;
+    case 'turn/started': {
+      const next = t.next;
+      t.next = undefined; t.mode = next?.mode; t.retrying = false;
+      t.turnId = p.turn?.id; t.lastText = t.plan = undefined; t.usageAtStart = undefined;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
+      t.began?.();
+      // Stopped, or made stricter, between asking for the turn and its start: Codex had no turn to stop until now.
+      const mode = sessions.get(t.sessionId)?.permission_mode;
+      if (next && next.stops !== stopsOf(t.sessionId)) void stopTurn(t);
+      else if (next?.mode && mode && stricter(next.mode, mode)) void tighten(t);
       return;
-    case 'item/started': return started(t, p.item);
+    }
+    // Codex says so at every attempt: once is enough, until something gets through again.
+    case 'error':
+      if (p.willRetry && !t.retrying) { t.retrying = true; note(t.sessionId, `Codex is having trouble reaching its model and keeps trying${p.error?.additionalDetails ? `: ${String(p.error.additionalDetails).slice(0, 200)}` : ''}`); }
+      return; // the last one ends the turn as failed, which says why
+    case 'model/rerouted': return void note(t.sessionId, `Codex answers this turn with ${p.toModel} instead of ${p.fromModel}`);
+    case 'item/started': return started(t, { ...p.item, turnId: p.turnId });
     case 'item/plan/delta':
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
-    case 'item/completed': return completed(t, p.item);
+    case 'item/completed': t.retrying = false; return completed(t, { ...p.item, turnId: p.turnId });
     case 'item/autoApprovalReview/completed':
       if (!t.noReviewer && ['denied', 'timedOut'].includes(p.review?.status) && !p.review.riskLevel) void reviewFailed(t, p.turnId, p.review.rationale ?? '');
       return;
-    case 'thread/tokenUsage/updated': t.usage = p.tokenUsage; return;
+    case 'thread/tokenUsage/updated':
+      t.usage = p.tokenUsage;
+      // Totals are the thread's, and a rewind or a resume moves them: the turn counts from just before its first request.
+      // ponytail: a turn picked up after a restart counts from there, not from its real start.
+      if (t.turnId && (p.turnId ?? t.turnId) === t.turnId) t.usageAtStart ??= turnUsageBase(p.tokenUsage);
+      return;
     case 'turn/plan/updated': // the whole list each time
       emit(t.sessionId, 'relay_plan', { steps: (p.plan ?? []).map((x: any) => ({ content: x.step, status: x.status === 'inProgress' ? 'in_progress' : x.status })), n: 0 });
       return;
@@ -555,7 +816,7 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       asks.delete(id);
       rpc.reply(id, answer(a));
       // Codex's decline carries no text: the reason the user typed goes in as a message to the running turn.
-      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined ${t.agent ? 'what the sub-agent asked for' : 'that'}. ${a.message.trim()}`, []);
+      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined ${t.agent ? 'what the sub-agent asked for' : 'that'}. ${a.message.trim()}`, [], undefined, false);
     }, [t.agent && 'Asked by a sub-agent', reason].filter(Boolean).join(' · ') || undefined));
   switch (method) {
     case 'item/commandExecution/requestApproval':
@@ -599,12 +860,25 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
 
 /** The connection dropped (Codex exited): running turns end, waiting approvals expire. */
 function lost() {
+  if (quitting) return;
   for (const aid of asks.values()) cancelAsk(aid);
   asks.clear();
-  for (const t of threads.values()) if (t.turnId) {
-    emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${stderrTail.trim().split('\n').pop() ?? ''}`.trim() });
-    turnEnded(t.sessionId, t.lastText, true);
-  }
+  const all = [...threads.values()];
   threads.clear();
   kids.clear();
+  const why = Date.now() - stderrAt < 2000 ? lastWords(stderrTail) : '';
+  for (const t of all) {
+    t.began?.();
+    if (!t.turnId) continue;
+    t.turnId = undefined;
+    // Only the connection broke and Codex is still there: its turn goes on, so Relay must keep following it.
+    void inLine(t.sessionId, async () => {
+      await sleep(500);
+      const ws = UNIX ? await dial() : null;
+      ws?.close();
+      if (ws && await follow(t.sessionId)) return;
+      emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim() });
+      turnEnded(t.sessionId, t.lastText, true);
+    });
+  }
 }

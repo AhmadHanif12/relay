@@ -53,8 +53,8 @@ export function startAwake(log: (m: string) => void, everyMs = 10_000) {
     if (keepAwake() && hold(busy, last, now)) acquire(log); else release();
   };
   process.on('exit', release);
-  // Release, then die of the signal as we would have without this handler.
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => { release(); process.kill(pid, sig); });
+  // Only release: index.ts ends the process, once it has stopped Codex's turns.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, release);
   check();
   setInterval(check, everyMs).unref();
 }

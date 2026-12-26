@@ -44,7 +44,9 @@ async function fakeCodex() {
     if (m.id === undefined) return;
     calls.push(m);
     try { ws.send(JSON.stringify({ id: m.id, result: answer(m.method, m.params) })); }
-    catch (e) { ws.send(JSON.stringify({ id: m.id, error: { code: 1, message: (e as Error).message } })); }
+    catch (e) { return ws.send(JSON.stringify({ id: m.id, error: { code: 1, message: (e as Error).message } })); }
+    // A turn that begins, as real ones do, and is over at once.
+    if (m.method === 'turn/start') for (const method of ['turn/started', 'turn/completed']) ws.send(JSON.stringify({ method, params: { threadId: m.params.threadId, turn: { id: `t${m.id}`, status: 'completed' } } }));
   }));
   await new Promise<void>((r) => http.listen(codex.SOCKET, r));
   after(() => { wss.clients.forEach((c) => c.terminate()); http.close(); });
@@ -70,10 +72,15 @@ test('a failed command becomes a Bash tool_use and an error tool_result', () => 
 
 test('a finished turn reports its own tokens and duration, then goes idle', () => {
   const { id, threadId } = session();
-  const usage = (i: number, c: number, o: number) => onNotify('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { inputTokens: i, cachedInputTokens: c, outputTokens: o } } });
-  usage(100, 40, 10);
+  // Thread totals, and the last request's own: [input, cached, output].
+  const usage = (total: number[], last: number[]) => {
+    const u = ([inputTokens, cachedInputTokens, outputTokens]: number[]) => ({ inputTokens, cachedInputTokens, outputTokens });
+    onNotify('thread/tokenUsage/updated', { threadId, tokenUsage: { total: u(total), last: u(last) } });
+  };
+  usage([900, 400, 90], [500, 200, 50]);
   onNotify('turn/started', { threadId, turn: { id: 'u1' } });
-  usage(300, 140, 30);
+  usage([200, 90, 20], [100, 50, 10]); // below the last total: the thread was rewound
+  usage([300, 140, 30], [100, 50, 10]);
   onNotify('item/completed', { threadId, item: { id: 'm1', type: 'agentMessage', text: 'done' } });
   onNotify('turn/completed', { threadId, turn: { status: 'completed', durationMs: 1234 } });
   const r = last(id, 'result');

@@ -470,7 +470,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
     const cid = randomUUID(); // names the message in Codex's history, so a rewind finds its turn
     if (!shown) emit(sessionId, 'relay_prompt', { ...shownAs, cid });
     setStatus(sessionId, 'running');
-    void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images, cid);
+    void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images, cid, from === 'user');
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
@@ -514,14 +514,19 @@ const RESUME = "[Relay restarted on the user's computer while you were working, 
 
 /** Sessions whose turn a restart cut off (db.cutOff): the chat says so, and a Claude one goes on, with what was queued. */
 export async function resumeCutOff(ids: string[], send = sendPrompt) {
+  const codexTurns: Promise<void>[] = [];
   for (const id of ids) {
     const s = sessions.get(id);
     if (!s) continue;
     // The computer's own turn (bridged): it never stopped. Its mod reports it running again at its next poll.
     if (s.agent === 'claude' && s.sdk_session_id && heldOnComputer(s.sdk_session_id)) continue;
     if (s.agent !== 'claude') {
-      emit(id, 'relay_error', { message: 'Relay restarted while Codex was working, which stopped it. Send a message to carry on.', restart: true });
-      setStatus(id, 'idle');
+      // Codex is a server of its own: its turn may still run, or have finished meanwhile.
+      codexTurns.push(codex.pickUp(id).then((ok) => {
+        if (ok) return;
+        emit(id, 'relay_error', { message: 'Relay restarted while Codex was working, which stopped it. Send a message to carry on.', restart: true });
+        setStatus(id, 'idle');
+      }));
       continue;
     }
     const file = s.sdk_session_id ? await transcriptFile(s.sdk_session_id) : null;
@@ -533,6 +538,7 @@ export async function resumeCutOff(ids: string[], send = sendPrompt) {
       setStatus(id, 'idle');
     }
   }
+  await Promise.all(codexTurns);
 }
 
 /** What a restart would otherwise forget here: prompts shown before their transcript copy lands (else they show twice),
@@ -607,7 +613,7 @@ export async function interrupt(sessionId: string) {
 
 // What a session's relay tools may touch: its own sub-sessions (any depth) and sessions the user tagged in it.
 // Never a session whose permission mode is looser than the caller's, so a tricked session can't borrow bypass.
-const RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 };
+export const RANK: Record<string, number> = { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 };
 function isDescendant(caller: string, id: string) {
   for (let s = sessions.get(id); s?.parent_id; s = sessions.get(s.parent_id)) if (s.parent_id === caller) return true;
   return false;
@@ -884,6 +890,8 @@ const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never
 
 /** Apply new settings to the running CLI, if any; the DB row is the source of truth for the next start. */
 export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null }) {
+  // Codex takes a mode with each turn: a turn begun under a looser one is stopped before the chat shows the new one.
+  if (p.permission_mode && sessions.get(sessionId)?.agent === 'codex') await codex.modeChanged(sessionId, p.permission_mode);
   const q = runners.get(sessionId)?.q;
   if (q) {
     if (p.model) await q.setModel(p.model);

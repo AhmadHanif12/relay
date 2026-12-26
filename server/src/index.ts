@@ -18,7 +18,7 @@ import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
-import { watchForUpdate, updatePending } from './drain.js';
+import { watchForUpdate, updatePending, supervisedRun } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { startAwake } from './awake.js';
@@ -751,7 +751,11 @@ codex.restoreCards();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);
-for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => { keep(); process.kill(process.pid, sig); });
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => {
+  keep();
+  // Under a supervisor Codex is stopped along with Relay; elsewhere its turns go on and the next Relay picks them up.
+  void (supervisedRun ? codex.quit() : Promise.resolve()).finally(() => { keep(); process.kill(process.pid, sig); });
+});
 
 // RELAY_SOCKET: listen on a Unix socket only this user (and root's tailscaled) can open, so other local accounts can't
 // connect and fake the owner header. Otherwise loopback TCP (Windows, dev).
