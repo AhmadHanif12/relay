@@ -16,6 +16,7 @@ import { saveUpload, attached, MAX_FILES, MAX_TOTAL } from './attach.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
+import * as ship from './ship.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending, supervisedRun } from './drain.js';
@@ -277,11 +278,19 @@ app.post('/api/bridge/ask', async (req, reply) => {
 app.post('/api/bridge/ask/:id/wait', async (req, reply) => bridge.waitAnswer((req.params as { id: string }).id, gone(reply)));
 app.post('/api/bridge/ask/:id/cancel', async (req) => { bridge.cancelPhone((req.params as { id: string }).id); return { ok: true }; });
 
-// Claude Code sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
-app.get('/api/outside-sessions', async (req) => outsideSessions(String((req.query as { q?: unknown }).q ?? '').slice(0, 200), sessions.sdkIds()));
+// Claude Code and Codex sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
+app.get('/api/outside-sessions', async (req) => {
+  const q = String((req.query as { q?: unknown }).q ?? '').slice(0, 200), inRelay = sessions.sdkIds();
+  return (await Promise.all([outsideSessions(q, inRelay), codex.outsideThreads(q, inRelay)])).flat().sort((a, b) => b.updated_at - a.updated_at);
+});
 app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
   // Already brought in: that one. Shared with the bridge's imports so the two never make a copy each.
-  return (await bridge.bringIn((req.params as { id: string }).id, 'acceptEdits')) ?? reply.code(404).send({ error: 'session not found' });
+  const { id } = req.params as { id: string };
+  const claude = await bridge.bringIn(id, 'acceptEdits');
+  if (claude) return claude;
+  // copy (Codex only): continue in a fork, for one that's still open on the computer.
+  try { return (await codex.bringIn(id, (req.body as { copy?: unknown } | null)?.copy === true)) ?? reply.code(404).send({ error: 'session not found' }); }
+  catch (e) { return reply.code((e as { statusCode?: number }).statusCode ?? 502).send({ error: (e as Error).message }); }
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));
@@ -311,7 +320,8 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
     renamedOnPhone(id, sessions.get(id)!.title);
     sessions.update(id, { title });
-    if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
+    if (sessions.get(id)!.agent === 'codex') void codex.rename(id, title);
+    else if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
   }
   const p: Parameters<typeof applySettings>[1] = {};
   const { agent, model: curModel } = sessions.get(id)!;
@@ -564,7 +574,7 @@ app.delete('/api/sessions/:id/limit', async (req, reply) =>
   limit.cancel((req.params as { id: string }).id) ? { ok: true } : reply.code(409).send({ error: "It isn't scheduled anymore" }));
 app.post('/api/sessions/:id/interrupt', async (req) => {
   const { id } = req.params as { id: string };
-  if (!isLive(id) && bridge.interruptBridge(id)) return { ok: true };
+  if (!isLive(id) && bridge.interruptBridge(id)) { limit.cancel(id); return { ok: true }; }
   await interrupt(id);
   return { ok: true };
 });
@@ -590,7 +600,6 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   // Archive the whole subtree with it.
   const ids = [id];
   for (let i = 0; i < ids.length; i++) ids.push(...sessions.children(ids[i]).map((c) => c.id));
-  ids.forEach(limit.cancel);
   await Promise.all(ids.map((x) => interrupt(x)));
   ids.slice(1).forEach((x) => sessions.archive(x));
   return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
@@ -639,6 +648,39 @@ app.post('/api/git/commit', async (req) => {
   if (!root) throw bad('not a git repository under home');
   if (!message) throw bad('need a commit message');
   return { commit: await commitAll(root, message) };
+});
+
+// Push, pull request, CI (ship.ts). The bodies name what the user saw; ship.ts checks it's still so.
+const shipRoot = async (dir: unknown) => { const d = gitDir(dir), root = d && await repoRoot(d); if (!root) throw bad('not a git repository under home'); return root; };
+app.get('/api/git/push', async (req) => ship.target(await shipRoot((req.query as { dir?: unknown }).dir)));
+app.get('/api/git/pr', async (req) => ship.prInfo(await shipRoot((req.query as { dir?: unknown }).dir)));
+app.get('/api/git/branch', async (req) => { const q = req.query as { dir?: unknown; base?: unknown }; return ship.branchChanges(await shipRoot(q.dir), q.base); });
+app.post('/api/git/push', async (req) => {
+  const b = (req.body ?? {}) as ship.Confirmed & { dir?: unknown; session?: unknown }, root = await shipRoot(b.dir);
+  const t = await ship.push(root, b);
+  if (typeof b.session === 'string' && sessions.get(b.session)) {
+    noteForAgent(b.session, `The user pushed branch ${t.branch} (${t.head.slice(0, 7)}) to ${t.remote}.`);
+    void ship.followPush(b.session, root, t); // not awaited: it asks GitHub
+  }
+  return { remote: t.remote, branch: t.branch, head: t.head };
+});
+app.post('/api/git/pr', async (req) => {
+  const b = (req.body ?? {}) as ship.Confirmed & { dir?: unknown; session?: unknown }, root = await shipRoot(b.dir);
+  const { pr, existing, w } = await ship.createPr(root, b);
+  if (!existing && typeof b.session === 'string' && sessions.get(b.session)) {
+    noteForAgent(b.session, `The user opened pull request #${pr.number} from branch ${w.t.branch}: ${pr.url}`);
+    ship.follow(b.session, root, w.repo, w.t, pr);
+  }
+  return { pr, existing };
+});
+app.post('/api/sessions/:id/checks/:seq/fix', async (req) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  if (!sessions.get(id) || !Number.isInteger(Number(seq))) throw bad('not found', 404);
+  const text = await ship.fixPrompt(id, Number(seq));
+  await syncOutside(id);
+  emit(id, 'relay_checks_sent', { seq: Number(seq) });
+  sendPrompt(id, text); // or to the computer, when it's open there
+  return { ok: true };
 });
 
 const fileList = (p: string[]) => (p.length > 10 ? `${p.length} files` : p.join(', '));
@@ -764,7 +806,7 @@ rmSync(KEPT, { force: true });
 if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
 stopLostTasks();
 codex.restoreCards();
-limit.start();
+limit.restore();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);
@@ -787,6 +829,10 @@ if (SOCKET) {
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
+// Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
+// What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => limit.start());
+ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
 startAwake((m) => app.log.warn(m));
@@ -811,8 +857,6 @@ try {
   }
   app.log.info({ preview: previewAt }, 'previews listening');
 } catch (err) { app.log.warn({ err }, 'previews unavailable'); }
-// Turns a restart cut off: told in their chats, and carried on (runner.ts).
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 // Old archived history out, and a weekly VACUUM (db.ts prune): a minute after start, then daily.

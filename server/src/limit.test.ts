@@ -34,7 +34,7 @@ createInterface({ input: process.stdin }).on('line', (l) => {
 `);
 chmodSync(bin, 0o755);
 const { sessions, events } = await import('./db.ts');
-const { sendPrompt, removeTree, subscribeNotices, emit } = await import('./runner.ts');
+const { sendPrompt, interrupt, removeTree, subscribeNotices, emit } = await import('./runner.ts');
 const { transcriptEvents, limitReset } = await import('./terminal.ts');
 const limit = await import('./limit.ts');
 const skip = process.platform === 'win32' && 'runs a script as claude';
@@ -92,7 +92,7 @@ test('nothing goes out unasked; once asked, one message after the reset, with a 
   assert.match(limit.schedule(id, offer(id).n)!, /moved on/);
 });
 
-test('cancelled by hand, by a message, a rewind or archiving; not by a sub-session', { skip }, async () => {
+test('cancelled by hand, by a message, Stop, a rewind or archiving; not by a sub-session', { skip }, async () => {
   const id = await stopped(), { n } = offer(id);
   limit.schedule(id, n);
   emit(id, 'relay_prompt', { text: 'report', from: 'child' });
@@ -106,6 +106,10 @@ test('cancelled by hand, by a message, a rewind or archiving; not by a sub-sessi
   limit.schedule(other, offer(other).n);
   emit(other, 'relay_rewind', { from: 1 });
   assert.equal(states(other).at(-1), 'cancelled');
+  const halted = await stopped();
+  limit.schedule(halted, offer(halted).n);
+  await interrupt(halted);
+  assert.equal(states(halted).at(-1), 'cancelled', 'Stop, while a report runs');
   const put = await stopped();
   limit.schedule(put, offer(put).n);
   sessions.archive(put);
@@ -149,7 +153,7 @@ test('scheduled survives a restart; cancelled or sent does not come back', { ski
   limit.schedule(id, offer(id).n); limit.schedule(off, offer(off).n); limit.cancel(off);
   const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
     const { events } = await import('./db.ts'); const runner = await import('./runner.ts'); const limit = await import('./limit.ts');
-    limit.start(); await limit.tick(${soon * 1000 + HOUR});
+    limit.restore(); await limit.tick(${soon * 1000 + HOUR});
     for (const id of ['${id}', '${off}']) console.log(events.after(id, 0).filter((e) => e.type === 'relay_prompt').length);
     process.exit(0);`], { env: { ...process.env, CLAUDE_BIN: '/bin/false' }, cwd: import.meta.dirname, encoding: 'utf8' });
   assert.deepEqual(out.trim().split('\n'), ['2', '1']);

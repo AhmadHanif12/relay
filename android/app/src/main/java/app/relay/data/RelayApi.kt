@@ -66,8 +66,8 @@ class RelayApi private constructor(val base: String) {
     suspend fun sessions(): List<Session> = get("/api/sessions")
     suspend fun peers(): List<Peer> = get("/api/peers")
     suspend fun outsideSessions(q: String): List<Outside> = get("/api/outside-sessions?q=${java.net.URLEncoder.encode(q, "UTF-8")}")
-    /** Brings an outside session into Relay (or returns the one already brought in). */
-    suspend fun resumeOutside(id: String): Session = json.decodeFromString(call("/api/outside-sessions/$id/resume", JsonObject(emptyMap())))
+    /** Brings an outside session into Relay (or returns the one already brought in). [copy] (Codex): a fork, for one still open elsewhere. */
+    suspend fun resumeOutside(id: String, copy: Boolean = false): Session = json.decodeFromString(call("/api/outside-sessions/$id/resume", buildJsonObject { put("copy", copy) }))
     suspend fun prompts(id: String): List<PromptRef> = get("/api/sessions/$id/prompts")
     suspend fun search(q: String): List<Session> = get("/api/search?q=${java.net.URLEncoder.encode(q, "UTF-8")}")
     suspend fun session(id: String): Session = get("/api/sessions/$id")
@@ -188,6 +188,21 @@ class RelayApi private constructor(val base: String) {
         json.decodeFromString<Committed>(call("/api/sessions/$id/changes/$seq/commit", buildJsonObject { put("message", message) })).commit
     suspend fun commitAll(dir: String, message: String): String =
         json.decodeFromString<Committed>(call("/api/git/commit", buildJsonObject { put("dir", dir); put("message", message) })).commit
+    // slowHttp: these ask GitHub or push, with the user's hooks.
+    suspend fun pushInfo(dir: String): PushInfo = json.decodeFromString(call("/api/git/push?dir=" + q(dir), null, client = slowHttp))
+    suspend fun prInfo(dir: String): PrInfo = json.decodeFromString(call("/api/git/pr?dir=" + q(dir), null, client = slowHttp))
+    suspend fun branchChanges(dir: String, base: String?): BranchChanges =
+        json.decodeFromString(call("/api/git/branch?dir=" + q(dir) + (base?.let { "&base=" + q(it) } ?: ""), null, client = slowHttp))
+    /** Pushes what [p] showed; refused when it's no longer so. */
+    suspend fun push(dir: String, session: String, p: PushInfo) {
+        call("/api/git/push", buildJsonObject { put("dir", dir); put("session", session); put("remote", p.remote); put("url", p.url); put("branch", p.branch); put("head", p.head) }, client = slowHttp)
+    }
+    suspend fun createPr(dir: String, session: String, p: PushInfo, base: String, title: String, body: String, draft: Boolean): PrMade =
+        json.decodeFromString(call("/api/git/pr", buildJsonObject {
+            put("dir", dir); put("session", session); put("branch", p.branch); put("head", p.head); put("base", base); put("title", title); put("body", body); put("draft", draft)
+        }, client = slowHttp))
+    /** Sends the failing checks and their logs to the session as a prompt. */
+    suspend fun fixChecks(id: String, seq: Long) { call("/api/sessions/$id/checks/$seq/fix", empty, client = slowHttp) }
     suspend fun secondOpinion(id: String, seq: Long? = null): Started =
         json.decodeFromString(call("/api/sessions/$id/second-opinion", buildJsonObject { if (seq != null) put("seq", seq) }))
     suspend fun previews(): Previews = get("/api/previews")

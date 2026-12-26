@@ -452,6 +452,7 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
     val children = HashMap<String, Int>() // child session id -> index of its card
     val approvals = HashMap<String, Int>() // approval id -> index of its card
     val changes = HashMap<Long, Int>() // relay_changes seq -> index of its card
+    val checks = HashMap<Long, Int>() // relay_checks seq -> index of its card
     var planFile: String? = null // last Write to ~/.claude/plans/*, for an ExitPlanMode that arrives without `plan`
     var next: ChatItem.Next? = null // shown at the end of its turn, like the desktop app's box
     fun flushNext() { next?.let { items += it }; next = null }
@@ -546,6 +547,15 @@ internal fun toItems(events: List<Event>): List<ChatItem> {
             "relay_changes_done" -> {
                 val i = (d?.get("seq") as? JsonPrimitive)?.longOrNull?.let { changes[it] } ?: continue
                 items[i] = (items[i] as ChatItem.Changes).copy(done = ChangesDone(d.str("action") ?: continue, d.str("commit")))
+            }
+            "relay_checks" -> {
+                checks[e.seq ?: continue] = items.size
+                items += ChatItem.Checks(e.seq, d.str("branch").orEmpty(), d.str("sha").orEmpty(), (d?.get("pr") as? JsonPrimitive)?.intOrNull, d.str("url").orEmpty(),
+                    d.bool("ok") == true, (d?.get("failed") as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull })
+            }
+            "relay_checks_sent" -> {
+                val i = (d?.get("seq") as? JsonPrimitive)?.longOrNull?.let { checks[it] } ?: continue
+                items[i] = (items[i] as ChatItem.Checks).copy(sent = true)
             }
             "relay_tool_changes" -> {
                 val i = d.str("id")?.let { tools[it] } ?: continue

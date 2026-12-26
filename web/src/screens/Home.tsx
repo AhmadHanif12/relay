@@ -3,7 +3,7 @@ import { useQueries, useQueryClient, type UseQueryResult } from '@tanstack/react
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
 import { create } from 'zustand';
-import { relay, useHome, useModels, modelLabel, type Session, bridgeWhere } from '@/api';
+import { relay, useHome, useModels, modelLabel, type Outside, type Session, bridgeWhere } from '@/api';
 import { useMachines, useInfo, machineName, type Machine } from '@/machines';
 import { ago, baseName, cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring, soft, buzz } from '@/motion';
@@ -393,7 +393,7 @@ export const RunningRing = () => (
   </>
 );
 
-/** Claude Code sessions started outside Relay on every machine, searchable; picking one brings it into Relay. */
+/** Claude Code and Codex sessions started outside Relay on every machine, searchable; picking one brings it into Relay. */
 export function Resume() {
   const machines = useMachines((s) => s.machines);
   const multi = machines.length > 1;
@@ -403,9 +403,12 @@ export function Resume() {
   const [busy, setBusy] = useState<string | null>(null);
   const rs = useQueries({ queries: machines.map((m) => ({ queryKey: [m.url, 'outside', q], queryFn: () => relay(m.url).outsideSessions(q), staleTime: 5000 })) });
   const hits = rs.flatMap((r, i) => (r.data ?? []).map((o) => ({ o, m: machines[i] }))).sort((a, b) => b.o.updated_at - a.o.updated_at);
-  const open = async (m: Machine, id: string) => {
+  const open = async (m: Machine, { id, agent, open_in }: Outside) => {
+    // Codex lets one program at a time have a conversation open; a copy works right away.
+    const copy = agent === 'codex' && !!open_in;
+    if (copy && !confirm(`This is still open in the ${open_in}. Continue in a copy? The original stays as it is there.\n\nTo continue the original, close it there and wait about two minutes.`)) return;
     setBusy(id);
-    try { const s = await relay(m.url).resumeOutside(id); location.hash = `#/m/${m.id}/s/${s.id}`; }
+    try { const s = await relay(m.url).resumeOutside(id, copy); location.hash = `#/m/${m.id}/s/${s.id}`; }
     catch (e) { toast.error((e as Error).message); setBusy(null); }
   };
   return (
@@ -413,13 +416,13 @@ export function Resume() {
       <header className="flex items-center pt-5 pr-2 pb-1 pl-4" style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}>
         <SearchBar value={query} onChange={setQuery} placeholder="Search terminal sessions" onClose={() => history.back()} />
       </header>
-      <p className="px-5 py-2 text-[13px] text-muted">Claude Code sessions from your terminal or desktop app. Close it there before continuing here.</p>
+      <p className="px-5 py-2 text-[13px] text-muted">Claude Code and Codex sessions from your terminal or desktop app. Close it there before continuing here.</p>
       <main className="no-scrollbar flex flex-1 flex-col overflow-y-auto px-5 pb-10">
         {rs.some((r) => r.isPending) && !hits.length ? <List><Skeleton className="m-3.5 h-10" /><Skeleton className="m-3.5 h-10" /></List>
           : !hits.length ? <p className="rounded-2xl border border-line bg-surface p-4 text-[13px] text-muted">
             {rs.length && rs.every((r) => r.isError) ? `Couldn't load: ${(rs[0].error as Error)?.message ?? 'error'}` : q ? `Nothing matches "${q}".` : 'No sessions outside Relay yet.'}</p>
           : <List>{hits.map(({ o, m }) => (
-            <button key={`${m.id}/${o.id}`} disabled={!!busy} onClick={() => open(m, o.id)}
+            <button key={`${m.id}/${o.id}`} disabled={!!busy} onClick={() => open(m, o)}
               className={cn('flex flex-col gap-0.5 bg-surface p-3.5 text-left text-ink active:bg-paper', busy && busy !== o.id && 'opacity-50')}>
               <span className="flex w-full items-center gap-2">
                 <span className="min-w-0 flex-1 truncate text-[14.5px] font-medium"><Mark text={o.title} q={q} /></span>
@@ -427,7 +430,7 @@ export function Resume() {
               </span>
               <span className="w-full truncate font-mono text-[11.5px] text-muted">{o.source}{multi ? ` · ${machineName(m)}` : ''} · {o.cwd}</span>
               {o.snippet && <span className="line-clamp-2 text-[13px] text-body"><Mark text={o.snippet} q={q} /></span>}
-              {o.open_in && <span className="text-[12.5px] text-amber">Open in the {o.open_in}. Close it there before continuing here.</span>}
+              {o.open_in && <span className="text-[12.5px] text-amber">Open in the {o.open_in}. {o.agent === 'codex' ? 'Close it there, or continue in a copy.' : 'Close it there before continuing here.'}</span>}
             </button>
           ))}</List>}
       </main>

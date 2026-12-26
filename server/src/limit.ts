@@ -32,8 +32,9 @@ export function schedule(id: string, seq: number, now = Date.now()): string | nu
   return null;
 }
 
-/** false = nothing was scheduled (it went out, or was cancelled). */
+/** Also what Stop does (runner.ts interrupt). false = nothing was scheduled (it went out, or was cancelled). */
 export function cancel(id: string): boolean {
+  sentHere.delete(id);
   const d = due.get(id);
   if (!d) return false;
   due.delete(id);
@@ -43,7 +44,7 @@ export function cancel(id: string): boolean {
 
 /** Every event about to be logged (runner.ts emit), wherever it came from: the phone, the computer, a laptop on Codex. */
 export function before(id: string, type: string, data: any) {
-  if ((type === 'relay_prompt' && data?.from !== 'child') || type === 'relay_rewind') { cancel(id); sentHere.delete(id); }
+  if ((type === 'relay_prompt' && data?.from !== 'child') || type === 'relay_rewind') cancel(id);
   else if (type === 'assistant' && !data?.parent_tool_use_id && !data?.error && data?.message?.model !== '<synthetic>') sentHere.delete(id); // it got through
 }
 
@@ -80,8 +81,12 @@ export async function tick(now = Date.now()) {
   }
 }
 
-/** At startup. A clock looked at every few seconds, not one long timer: those stand still while the computer sleeps. */
-export function start(everyMs = 15_000) {
+/** At startup, before anything can be said that cancels one. */
+export function restore() {
   for (const r of left.all() as { id: string; json: string }[]) { const { seq, at, again } = JSON.parse(r.json); due.set(r.id, { seq, at, again }); }
+}
+
+/** A clock looked at every few seconds, not one long timer: those stand still while the computer sleeps. */
+export function start(everyMs = 15_000) {
   setInterval(() => void tick().catch((e) => console.error('limit', e)), everyMs).unref();
 }

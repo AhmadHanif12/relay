@@ -19,8 +19,8 @@ export type Session = {
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
   wf?: number; // of those, workflows
 };
-/** A Claude Code session started outside Relay (terminal, desktop app). */
-export type Outside = { id: string; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
+/** A Claude Code or Codex session started outside Relay (terminal, desktop app). agent: missing = Claude, or an older server. */
+export type Outside = { id: string; agent?: Agent; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
@@ -46,6 +46,11 @@ export type InImage = { media_type: string; data: string }; // base64, no data: 
 export type Dir = { path: string; parent: string | null; dirs: string[]; roots?: string[]; files?: { name: string; size: number }[] };
 export type GitFile = { path: string; status: 'A' | 'M' | 'D' | 'R'; add: number | null; del: number | null; old?: string }; // add/del null = binary
 export type Git = { root: string | null; branch: string | null; head: string | null; worktrees: { path: string; branch: string | null; current: boolean }[]; files: GitFile[]; truncated?: boolean };
+/** What a push would do: exactly what's shown to confirm, and sent back. */
+export type Push = { remote: string; url: string; branch: string; head: string; ahead: number; behind: number; isNew: boolean; isDefault: boolean };
+export type PR = { number: number; title: string; url: string; draft: boolean; base: string; checks: { total: number; pending: number; failed: string[] } };
+/** pr: the branch's open one, else null with what a new one starts from. isBase: it's the branch others merge into. */
+export type PRInfo = { pr: PR | null; repo: string; bases: string[]; title: string; body: string; isBase: boolean };
 export type Port = { port: number; name: string };
 /** Thrown by every call: `conflicts` on a 409 revert, `fix` on a refused preview. */
 export type ApiError = Error & { status?: number; conflicts?: string[]; fix?: string };
@@ -77,8 +82,8 @@ export const relay = (base: string) => {
     sessions: () => r<Session[]>('/api/sessions'),
     search: (q: string) => r<Session[]>(`/api/search?q=${encodeURIComponent(q)}`),
     outsideSessions: (q: string) => r<Outside[]>(`/api/outside-sessions?q=${encodeURIComponent(q)}`),
-    /** Brings an outside session into Relay (or returns the one already brought in). */
-    resumeOutside: (id: string) => r<Session>(`/api/outside-sessions/${id}/resume`, {}),
+    /** Brings an outside session into Relay (or returns the one already brought in). copy (Codex): a fork, for one still open elsewhere. */
+    resumeOutside: (id: string, copy = false) => r<Session>(`/api/outside-sessions/${id}/resume`, { copy }),
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string, files = false) => r<Dir>(`/api/fs?${[path && `path=${encodeURIComponent(path)}`, files && 'files=1'].filter(Boolean).join('&')}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),
@@ -136,6 +141,14 @@ export const relay = (base: string) => {
     revert: (id: string, seq: number) => r<{ reverted: string[] }>(`/api/sessions/${id}/changes/${seq}/revert`, {}),
     commitTurn: (id: string, seq: number, message: string) => r<{ commit: string }>(`/api/sessions/${id}/changes/${seq}/commit`, { message }),
     commitAll: (dir: string, message: string) => r<{ commit: string }>('/api/git/commit', { dir, message }),
+    pushInfo: (dir: string) => r<Push>(`/api/git/push?${q({ dir })}`),
+    push: (dir: string, session: string, { remote, url, branch, head }: Push) => r('/api/git/push', { dir, session, remote, url, branch, head }),
+    prInfo: (dir: string) => r<PRInfo>(`/api/git/pr?${q({ dir })}`),
+    createPr: (dir: string, session: string, { branch, head }: Push, b: { base: string; title: string; body: string; draft: boolean }) => r<{ pr: PR; existing: boolean }>('/api/git/pr', { dir, session, branch, head, ...b }),
+    /** Everything on the branch since its base, uncommitted work included. */
+    branchChanges: (dir: string, base?: string) => r<{ base: string; commits: number; from: string; to: string; files: GitFile[]; truncated?: boolean }>(`/api/git/branch?${q({ dir, base })}`),
+    /** Sends the failing checks and their logs to the session as a prompt. */
+    fixChecks: (id: string, seq: number) => r(`/api/sessions/${id}/checks/${seq}/fix`, {}),
     secondOpinion: (id: string, seq?: number) => r<{ id: string; agent: Agent }>(`/api/sessions/${id}/second-opinion`, seq ? { seq } : {}),
     /** Listening dev servers; `fix` = the one-time setup command, when it's missing. */
     previews: () => r<{ ports: Port[]; url?: string; error?: string; fix?: string }>('/api/previews'),

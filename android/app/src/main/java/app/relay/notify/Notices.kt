@@ -39,7 +39,7 @@ import okhttp3.WebSocketListener
 data class Notice(
     val kind: String, val sessionId: String, val title: String = "Session", val approvalId: String = "",
     val tool: String = "", val summary: String = "", val canAlways: Boolean = false, val simple: Boolean = false,
-    val preview: String = "", val error: Boolean = false,
+    val preview: String = "", val error: Boolean = false, val checks: Boolean = false, // done: CI on a pushed branch, not a turn
 )
 
 /** Settings, foreground tracking, and notification building for background notices. */
@@ -119,7 +119,7 @@ object Notices {
 
     fun postDone(ctx: Context, machineId: String, n: Notice) {
         val text = if (n.error) "Stopped with an error" else n.preview.ifBlank { "Finished" }
-        post(ctx, n.sessionId, ID_DONE, NotificationCompat.Builder(ctx, CH_DONE).setSmallIcon(R.drawable.ic_notify)
+        post(ctx, if (n.checks) "${n.sessionId}/checks" else n.sessionId, ID_DONE, NotificationCompat.Builder(ctx, CH_DONE).setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(n.title).setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true).setContentIntent(openChat(ctx, machineId, n.sessionId)).build())
     }
@@ -185,7 +185,7 @@ class NoticeService : Service() {
                 Notices.postApproval(this, m.id, n)
             }
             "approval_done" -> { posted.remove(n.approvalId); Notices.nm(this).cancel(n.approvalId, Notices.ID_APPROVAL) }
-            "done" -> if (Notices.started == 0 && Notices.finished(this)) Notices.postDone(this, m.id, n)
+            "done" -> if ((Notices.started == 0 || (n.checks && "${m.id}/${n.sessionId}" !in Notices.viewing)) && Notices.finished(this)) Notices.postDone(this, m.id, n)
         }
     }
 

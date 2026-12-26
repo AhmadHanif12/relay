@@ -66,7 +66,7 @@ db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run()
 export type Session = {
   id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string; agent: Agent;
   model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
-  synced_size?: number | null;
+  synced_size?: number | null; archived?: number;
 };
 export type Event = { seq: number; type: string; data: unknown };
 export type Agent = 'claude' | 'codex';
@@ -74,7 +74,7 @@ export type Agent = 'claude' | 'codex';
 // Event types a chat client draws (plus relay_status for the running dot). Everything else (system
 // init/hooks/thinking, rate limits, subagent traffic) is live-only noise and stays out of history.
 const SHOWN = `type IN ('relay_prompt', 'relay_child', 'relay_file', 'relay_approval', 'relay_approval_result', 'relay_partial_text',
-  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact', 'relay_changes', 'relay_changes_done', 'relay_tool_changes', 'relay_plan', 'relay_rewind', 'relay_unqueued', 'relay_queued', 'relay_held', 'relay_takeover', 'relay_delivered', 'relay_limit', 'relay_limit_set') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
+  'relay_error', 'relay_settings', 'relay_status', 'assistant', 'user', 'result', 'prompt_suggestion', 'relay_compact', 'relay_changes', 'relay_changes_done', 'relay_tool_changes', 'relay_checks', 'relay_checks_sent', 'relay_plan', 'relay_rewind', 'relay_unqueued', 'relay_queued', 'relay_held', 'relay_takeover', 'relay_delivered', 'relay_limit', 'relay_limit_set') AND json_extract(json, '$.parent_tool_use_id') IS NULL`;
 
 const q = {
   insert: db.prepare(`INSERT INTO sessions (id, parent_id, sdk_session_id, cwd, title, agent, model, permission_mode, effort, compact_window, status, created_at, updated_at)
