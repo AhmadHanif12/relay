@@ -183,6 +183,9 @@ export function track(sessionId: string, threadId: string): Thread {
   return t;
 }
 
+/** Loads a session's thread, so what a terminal joined to this server says in it reaches the chat too. */
+export const loadThread = async (s: Session) => { await load(await connect(), s); };
+
 /** One thing at a time per session: messages reach Codex in the order they were sent, each once the turn before it is known. */
 const lines = new Map<string, Promise<unknown>>();
 function inLine<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {

@@ -10,6 +10,7 @@ export type Session = {
   status: 'idle' | 'running' | 'error'; created_at: number; updated_at: number; live: boolean;
   effort: string | null; compact_window: string | null; parent_id: string | null;
   sdk_session_id?: string | null; // the CLI's own session/thread id, for resuming in a terminal
+  resume?: string | null; // GET /sessions/:id: the terminal command that continues it there; null = can't, missing = older server
   open_in?: string | null; // GET /sessions/:id: 'desktop app' | 'terminal' also has it open; that copy won't see messages sent here
   bridge?: Bridge | null; // open on the computer with Relay's mod connected: prompts sent here run there
   snippet?: string | null; // GET /api/search: matching chat text, null when only the title matched
@@ -51,10 +52,10 @@ export type ApiError = Error & { status?: number; conflicts?: string[]; fix?: st
 /** Download link for one file on a machine. */
 export const fileUrl = (base: string, path: string) => `${base}/api/file?path=${encodeURIComponent(path)}`;
 
-async function req<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
+async function req<T>(path: string, body?: unknown, method = 'POST', keepalive = false): Promise<T> {
   // No body: GET, unless a method is named (DELETE).
   const r = await fetch(path, body === undefined ? (method === 'POST' ? undefined : { method }) : {
-    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), keepalive, // keepalive: finishes even if the page closes
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(j.error ?? r.statusText), { status: r.status, conflicts: j.conflicts, fix: j.fix });
@@ -71,7 +72,7 @@ export type ServerUpdate = { version: string; managed: boolean; auto: boolean; k
 
 /** API client for one machine; base is its origin ("" or location.origin = same origin). */
 export const relay = (base: string) => {
-  const r = <T>(path: string, body?: unknown, method?: string) => req<T>(base + path, body, method);
+  const r = <T>(path: string, body?: unknown, method?: string, keepalive?: boolean) => req<T>(base + path, body, method, keepalive);
   return {
     sessions: () => r<Session[]>('/api/sessions'),
     search: (q: string) => r<Session[]>(`/api/search?q=${encodeURIComponent(q)}`),
@@ -104,7 +105,7 @@ export const relay = (base: string) => {
     copyResume: (id: string) => r(`/api/sessions/${id}/copy-resume`, {}),
     prompts: (id: string) => r<{ seq: number; text: string; first: boolean }[]>(`/api/sessions/${id}/prompts`),
     rewind: (id: string, seq: number, code: boolean) => r<{ text: string; files?: string[] }>(`/api/sessions/${id}/rewind`, { seq, code }),
-    archive: (id: string) => r(`/api/sessions/${id}/archive`, {}),
+    archive: (id: string) => r(`/api/sessions/${id}/archive`, {}, 'POST', true),
     /** Deletes the session and its sub-sessions for good, with their images. */
     remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
@@ -184,4 +185,14 @@ export const MODES = [
   { key: 'auto', label: 'Auto', desc: 'A classifier approves safe actions, blocks risky ones' },
   { key: 'bypassPermissions', label: 'Bypass', desc: 'Runs every tool without asking' },
 ];
+// Its own sandbox and reviewer, so the modes mean something else there.
+const CODEX_MODES: Record<string, string> = {
+  default: "Asks before most commands. No network, even for commands you allow",
+  acceptEdits: "Edits the project freely, asks before going outside it. No network unless you allow it",
+  auto: "Like Auto edits, but Codex's reviewer decides instead of you",
+  plan: "Read-only. Proposes a plan for you to approve",
+};
+export const modesOf = (agent?: Agent) => (agent === 'codex' ? MODES.map((m) => ({ ...m, desc: CODEX_MODES[m.key] ?? m.desc })) : MODES);
+/** What to call the agent in a sentence. */
+export const agentName = (agent?: Agent) => (agent === 'codex' ? 'Codex' : 'Claude');
 export const modeLabel = (k: string) => MODES.find((m) => m.key === k)?.label ?? k;

@@ -36,7 +36,9 @@ import app.relay.ui.card
 import kotlinx.serialization.json.put
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
@@ -69,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
@@ -79,6 +82,7 @@ import app.relay.data.Session
 import app.relay.data.TreeRow
 import app.relay.data.sessionTree
 import app.relay.data.topLevel
+import app.relay.data.withoutTrees
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.horizontalScroll
@@ -100,7 +104,10 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -109,6 +116,10 @@ import kotlinx.coroutines.launch
 
 /** One machine's last load. [error] set = offline (sessions are the last good list, if any). */
 data class MachineSessions(val sessions: List<Session>?, val error: String?, val home: String?)
+
+/** For calls that must go out whatever becomes of the screen. */
+private val outlive = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+private const val UNDO_MS = 5000L
 
 class SessionsViewModel : ViewModel() {
     var byMachine by mutableStateOf<Map<String, MachineSessions>>(emptyMap()); private set
@@ -125,6 +136,10 @@ class SessionsViewModel : ViewModel() {
     val entered = HashSet<String>()
     // ponytail: keys archived this session stay hidden so an in-flight poll can't resurrect them.
     private val archived = HashSet<String>()
+    /** Just archived, Undo still open. Archiving stops running work, so the call waits until that's over. */
+    var undo by mutableStateOf<Session?>(null); private set
+    private var undoTimer: Job? = null
+    private var beforeUndo: MachineSessions? = null
 
     /** All machines in parallel. */
     suspend fun load() {
@@ -144,7 +159,7 @@ class SessionsViewModel : ViewModel() {
         val prev = byMachine[m.id]
         return try {
             val home = prev?.home ?: m.api.home()
-            MachineSessions(m.api.sessions().map { it.copy(machineId = m.id) }.filter { it.key !in archived }, null, home)
+            MachineSessions(withoutTrees(m.api.sessions().map { it.copy(machineId = m.id) }, archived), null, home)
                 .also { fails.remove(m.id) }
         } catch (e: CancellationException) {
             throw e
@@ -160,9 +175,27 @@ class SessionsViewModel : ViewModel() {
     }
 
     fun archive(s: Session) {
+        archiveNow() // one Undo at a time
         archived += s.key
-        byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.filter { it.key != s.key }) }
-        viewModelScope.launch {
+        beforeUndo = byMachine[s.machineId]
+        byMachine = byMachine.mapValues { (_, v) -> v.copy(sessions = v.sessions?.let { withoutTrees(it, archived) }) }
+        undo = s
+        undoTimer = outlive.launch { delay(UNDO_MS); archiveNow() }
+    }
+
+    fun undoArchive() {
+        val s = undo ?: return
+        undo = null; undoTimer?.cancel()
+        archived -= s.key
+        beforeUndo?.let { byMachine = byMachine + (s.machineId to it) }
+        viewModelScope.launch { load() }
+    }
+
+    /** Undo is over: its time is up, another one was archived, or the screen or app is going away. */
+    fun archiveNow() {
+        val s = undo ?: return
+        undo = null; undoTimer?.cancel()
+        outlive.launch {
             try {
                 Machines[s.machineId].api.archive(s.id)
             } catch (e: CancellationException) {
@@ -237,6 +270,12 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
         }
     }
     val snack = remember { SnackbarHostState() }
+    LaunchedEffect(vm.undo) {
+        val s = vm.undo ?: return@LaunchedEffect
+        if (snack.showSnackbar("Archived \"${s.label.take(40)}\"", "Undo", duration = SnackbarDuration.Indefinite) == SnackbarResult.ActionPerformed) vm.undoArchive()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.archiveNow() }
+    DisposableEffect(vm) { onDispose { vm.archiveNow() } }
     LaunchedEffect(Unit) { for (m in vm.toasts) snack.showSnackbar(m) }
 
     val intro = remember { vm.intro.also { vm.intro = false } }
@@ -452,7 +491,7 @@ fun SessionsScreen(onOpen: (Session) -> Unit, onNew: (machineId: String?, cwd: S
         renaming?.let { s -> RenameSheet(s.label, onDismiss = { renaming = null }) { vm.rename(s, it) } }
 
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 80.dp)) {
-            Snackbar(it, containerColor = Relay.Ink, contentColor = Relay.Ivory, shape = RoundedCornerShape(14.dp))
+            Snackbar(it, containerColor = Relay.Ink, contentColor = Relay.Ivory, actionColor = Relay.Clay, shape = RoundedCornerShape(14.dp))
         }
     }
 }

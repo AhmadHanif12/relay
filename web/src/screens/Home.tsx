@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQueries, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
+import { create } from 'zustand';
 import { relay, useHome, useModels, modelLabel, type Session, bridgeWhere } from '@/api';
 import { useMachines, useInfo, machineName, type Machine } from '@/machines';
 import { ago, baseName, cn, tilde } from '@/lib/utils';
@@ -11,6 +12,23 @@ import { Mark, SearchBar } from '@/components/search';
 import * as Icon from '@/icons';
 
 type Q = UseQueryResult<Session[]>;
+
+// Archiving stops running work, so it waits out the Undo. Kept outside the screen: leaving it doesn't lose the call, and
+// hiding or closing the page makes it at once (keepalive outlives the page).
+const UNDO_MS = 5000;
+const archiving = new Map<string, () => void>(); // session id -> make the call now
+const flushArchives = () => { for (const go of [...archiving.values()]) go(); };
+addEventListener('pagehide', flushArchives);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushArchives(); });
+// Archived here (undo open or call under way), with their sub-sessions: a refetch meanwhile still lists them.
+const useGone = create<{ ids: string[] }>(() => ({ ids: [] }));
+const hide = (id: string, on: boolean) => useGone.setState((g) => ({ ids: on ? [...g.ids, id] : g.ids.filter((x) => x !== id) }));
+const kept = (list: Session[], gone: string[]) => {
+  if (!gone.length) return list;
+  const by = new Map(list.map((s) => [s.id, s]));
+  const hidden = (s?: Session): boolean => !!s && (gone.includes(s.id) || hidden(s.parent_id ? by.get(s.parent_id) : undefined));
+  return list.filter((s) => !hidden(s));
+};
 
 export default function Home() {
   const machines = useMachines((s) => s.machines);
@@ -123,14 +141,22 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
   const qc = useQueryClient();
   const info = useInfo(m);
   const key = [m.url, 'sessions'];
-  const { roots, kids } = tree(q.data ?? []);
+  const list = kept(q.data ?? [], useGone((g) => g.ids));
+  const { roots, kids } = tree(list);
   const name = machineName(m);
 
-  const archive = async (s: Session) => {
-    qc.setQueryData<Session[]>(key, (old) => old?.filter((x) => x.id !== s.id && x.parent_id !== s.id));
-    buzz();
-    try { await relay(m.url).archive(s.id); toast('Archived', { description: s.title, duration: 2000 }); }
-    catch (e) { toast.error((e as Error).message); qc.invalidateQueries({ queryKey: key }); }
+  const archive = (s: Session) => {
+    const settle = () => { clearTimeout(timer); archiving.delete(s.id); toast.dismiss(id); };
+    const go = async () => {
+      settle();
+      try { await relay(m.url).archive(s.id); await qc.refetchQueries({ queryKey: key }); }
+      catch (e) { toast.error(`Couldn't archive: ${(e as Error).message}`); }
+      hide(s.id, false);
+    };
+    hide(s.id, true); buzz();
+    const id = toast('Archived', { description: s.title, duration: Infinity, action: { label: 'Undo', onClick: () => { settle(); hide(s.id, false); } } });
+    const timer = setTimeout(go, UNDO_MS);
+    archiving.set(s.id, go);
   };
   const remove = async (s: Session) => {
     if (!confirm(`Delete "${s.title}"${kids.get(s.id)?.length ? ' and its sub-sessions' : ''}? Its chat and images are removed for good.`)) return;
@@ -158,7 +184,7 @@ function MachineSessions({ m, q, multi, stagger }: { m: Machine; q: Q; multi: bo
 
   if (multi) {
     const offline = q.isError || (info.isError && !q.data);
-    const nRun = (q.data ?? []).filter((s) => s.status === 'running').length;
+    const nRun = list.filter((s) => s.status === 'running').length;
     return (
       <section className="flex flex-col gap-2">
         <h2 className="flex items-center gap-2 px-1">
