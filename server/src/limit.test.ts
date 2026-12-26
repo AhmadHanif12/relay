@@ -23,7 +23,10 @@ let told = '';
 createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
   if (m.type === 'control_request') return say({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } });
+  const reply = (text) => { say({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] } }); say({ type: 'result', subtype: 'success', is_error: false }); };
   if (m.type !== 'user') return;
+  if (m.message.content === 'ARGS') return reply(JSON.stringify(process.argv));
+  if (m.message.content.startsWith('SAY')) return JSON.parse(m.message.content.slice(3)).forEach(say); // a test's own events
   const at = readFileSync(process.env.LIMIT_STATE, 'utf8');
   if (at && at !== told) say({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(at), rateLimitType: 'five_hour' } }); // only when it changed
   told = at;
@@ -195,4 +198,22 @@ test('a sub-session stopped with its archived parent does not start the parent a
   sessions.archive(parent);
   turnEnded(child, 'stopped', false);
   assert.deepEqual([prompts(parent), of(parent, 'relay_child').length, sessions.get(parent)!.status], [[], 1, 'idle']);
+});
+
+// ---- what else Claude Code sends (as 2.1.358 did), told by the same stand-in
+const told = (id: string) => of(id, 'user').map((d) => String(d.message.content).replace(/<\/?local-command-stdout>/g, ''));
+const done = { type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: '' };
+const play = async (id: string, list: object[], n: number) => { sendPrompt(id, `SAY${JSON.stringify(list)}`); await turns(id, n); };
+
+test('thinking comes with its text, by the setting that changes nothing else', { skip }, async () => {
+  for (const window of [null, '200000']) {
+    const id = create();
+    sessions.update(id, { compact_window: window });
+    sendPrompt(id, 'ARGS');
+    await turns(id, 1);
+    const args: string[] = JSON.parse(of(id, 'assistant')[0].message.content[0].text);
+    const at = args.findIndex((a) => a.startsWith('--settings'));
+    assert.deepEqual(JSON.parse(args[at].includes('=') ? args[at].slice(args[at].indexOf('=') + 1) : args[at + 1]), { showThinkingSummaries: true, ...(window && { autoCompactWindow: 200000 }) });
+    assert.ok(!args.some((a) => /^--(max-)?thinking/.test(a)));
+  }
 });

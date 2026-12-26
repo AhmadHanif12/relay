@@ -121,6 +121,10 @@ export function forgetDeleted(sessionId: string) {
   emit(sessionId, 'relay_error', { message: "This conversation was deleted on your computer, so Claude starts fresh from here: it won't remember the messages above." });
 }
 
+/** Thinking blocks come with their text (else empty). The setting, not the `thinking` option: that one also turns thinking
+ *  on for whoever turned it off, or gave it a budget. */
+const SHOW_THINKING = { showThinkingSummaries: true };
+
 function start(sessionId: string): Runner {
   makeRoom();
   forgetDeleted(sessionId);
@@ -149,7 +153,7 @@ function start(sessionId: string): Runner {
       // ponytail: set when the CLI starts; a rename in the app shows there after the next start.
       env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1', CLAUDE_CODE_SESSION_NAME: s.title },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
-      ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
+      settings: { ...SHOW_THINKING, ...(s.compact_window && { autoCompactWindow: compactValue(s.compact_window) }) },
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
@@ -883,6 +887,7 @@ export function ask(sessionId: string, tool: string, input: Record<string, unkno
   emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;
 }
+
 /** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */
 export const cancelAsk = (id: string, decision: 'cancelled' | 'elsewhere' = 'cancelled') => settle(id, decision, { behavior: 'deny', message: 'Cancelled' });
 
@@ -974,7 +979,7 @@ export async function btw(sessionId: string, text: string, history: BtwTurn[]): 
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       env: { ...process.env, RELAY_SESSION: '1' },
       mcpServers: { relay: relayTools(sessionId) },
-      settings: { disableAllHooks: true },
+      settings: { ...SHOW_THINKING, disableAllHooks: true },
       hooks: { PreToolUse: [{ hooks: [async () => BTW_DENY] }] },
       maxTurns: 3, // a refused tool call costs a turn; the answer comes in the next
     },
