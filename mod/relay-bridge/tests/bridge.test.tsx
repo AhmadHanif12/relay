@@ -465,7 +465,7 @@ test('a phone prompt is listed as being put in until it is, then Relay hears it 
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
   await clock.advance(1)
-  expect(polls[0]).toMatchObject({ v: 7, build: 6, delivering: [] })
+  expect(polls[0]).toMatchObject({ v: 7, build: 7, delivering: [] })
   expect(polls[1].delivering).toEqual(['c1']) // still going in: Relay keeps the phone's next waiting
   expect(taken).toEqual([])
   entered()
