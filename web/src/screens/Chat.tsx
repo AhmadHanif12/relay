@@ -259,6 +259,18 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   }, [caughtUp, mine]);
 
 
+  // The waiting card's buttons are on screen already: the pill would only take their room.
+  const [waitingSeen, setWaitingSeen] = useState(false);
+  const look = () => {
+    const el = scroller.current, card = el?.querySelector(`[data-index="${firstPending}"]`);
+    setWaitingSeen(!!card && card.getBoundingClientRect().bottom <= el!.getBoundingClientRect().bottom + 1);
+  };
+  // A bar above the composer came, went or grew: stay at the end.
+  const resized = useRef(() => {});
+  resized.current = () => { if (pinnedRef.current) toBottom(false); look(); };
+  useEffect(() => { const o = new ResizeObserver(() => resized.current()); o.observe(scroller.current!); return () => o.disconnect(); }, []);
+  useEffect(look, [firstPending, items.length, caughtUp]);
+
   // Find in chat: loads the whole history once, then steps through rows whose text contains the query.
   const [finding, setFinding] = useState(false);
   const [findQ, setFindQ] = useState('');
@@ -301,6 +313,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
     const p = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     pinnedRef.current = p;
     if (p !== pinned) setPinned(p);
+    look();
   };
 
   return (
@@ -376,7 +389,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       </AnimatePresence>
 
       <AnimatePresence>
-        {firstPending >= 0 && (
+        {firstPending >= 0 && !waitingSeen && (
           <motion.button key="needs" {...press} onClick={() => { buzz(10); v.scrollToIndex(firstPending, { align: 'center' }); }}
             initial={{ opacity: 0, y: 12, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.9 }}
             className="z-10 mx-auto mb-1 flex h-10 items-center gap-2 rounded-full border border-amber-line bg-amber-tint px-4 text-[13px] font-semibold text-amber shadow-[0_6px_20px_rgba(138,75,18,.15)]">
