@@ -216,5 +216,18 @@ test('a Bash call that changed files gets relay_tool_changes: what it wrote, not
   const e4 = await next(id, 'relay_tool_changes', e.seq);
   assert.equal((e4.data as any).id, 'b4');
   assert.deepEqual((e4.data as any).files.map((f: any) => f.path), ['b.txt']); // c.txt was the MCP call's window
+
+  // A subagent's command that outlives two of the parent's: what it writes is never theirs.
+  const kid = (type: string, b: object) => emit(id, type, { type, parent_tool_use_id: 'agent1', message: { content: [b] } });
+  kid('assistant', { type: 'tool_use', id: 'k1', name: 'Bash', input: { command: 'sleep 9; touch d.txt e.txt' } });
+  await call('b5', 'Bash', { command: 'ls' });
+  await call('b6', 'Bash', { command: 'ls' }, () => writeFileSync(join(dir, 'd.txt'), 'd\n'));
+  writeFileSync(join(dir, 'e.txt'), 'e\n');
+  kid('user', { type: 'tool_result', tool_use_id: 'k1', content: '' });
+  await call('b7', 'Bash', { command: 'ls' });
+  await sleep(500);
+  assert.equal(events.after(id, 0).filter((x) => x.type === 'relay_tool_changes').length, 2);
+  await call('b8', 'Bash', { command: 'touch f.txt' }, () => writeFileSync(join(dir, 'f.txt'), 'f\n'));
+  assert.deepEqual(((await next(id, 'relay_tool_changes', e4.seq)).data as any).files.map((f: any) => f.path), ['f.txt']);
   turnEnded(id, 'done', false);
 });

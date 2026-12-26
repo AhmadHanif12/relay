@@ -60,18 +60,18 @@ const noticeListeners = new Set<(n: Notice) => void>();
 export function subscribeNotices(fn: (n: Notice) => void) {
   noticeListeners.add(fn);
   // Catch the subscriber up on approvals still waiting (phone was offline / service restarted).
-  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length));
+  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length, p.reason));
   return () => noticeListeners.delete(fn);
 }
 const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
 
-function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean): Notice {
+function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean, reason?: string): Notice {
   const title = sessions.get(sessionId)?.title ?? 'Session';
   const q = input.questions?.[0]?.question;
   const arg = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0] ?? '';
   const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
-    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
+    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}${reason ? ` · ${reason.slice(0, 200)}` : ''}`,
     simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' }; // simple = Allow/Deny right from the notification
 }
 
@@ -243,10 +243,10 @@ export function turnChanges(sessionId: string) {
 // another session in the same repo) lands on the call too. Calls are skipped, never guessed, when the window held
 // a tool that may write elsewhere (Agent, MCP...) or a later call started before the snapshot was taken.
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
+const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'GenerateImage', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
   'TaskOutput', 'KillShell', 'TaskList', 'TaskGet', 'TaskCreate', 'TaskUpdate', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', ...EDIT_TOOLS]);
 const SLOW_SNAPSHOT_MS = 1500;
-type Calls = { last: Promise<Snap>; bash: Set<string>; edited: string[]; uses: number; unknown: boolean };
+type Calls = { last: Promise<Snap>; bash: Set<string>; theirs: Set<string>; edited: string[]; uses: number; unknown: boolean };
 const calls = new Map<string, Calls>();
 const slowRepo = new Set<string>(); // sessions whose repo snapshots too slowly to take one per call
 
@@ -255,20 +255,23 @@ function trackCalls(sessionId: string, type: string, data: any) {
   const base = turnBase.get(sessionId);
   if (!Array.isArray(content) || !base || slowRepo.has(sessionId)) return;
   let c = calls.get(sessionId);
-  if (!c) calls.set(sessionId, (c = { last: base, bash: new Set(), edited: [], uses: 0, unknown: false }));
+  if (!c) calls.set(sessionId, (c = { last: base, bash: new Set(), theirs: new Set(), edited: [], uses: 0, unknown: false }));
   for (const b of content) {
     if (type === 'assistant' && b?.type === 'tool_use') {
       c.uses++;
       if (b.name === 'Bash' && !data.parent_tool_use_id) c.bash.add(b.id);
-      else if (!QUIET_TOOLS.has(b.name) || b.name === 'Bash') c.unknown = true; // a subagent's command: not ours to show
+      else if (b.name === 'Bash') { c.unknown = true; c.theirs.add(b.id); } // a subagent's command: not ours to show, for as long as it runs
+      else if (!QUIET_TOOLS.has(b.name)) c.unknown = true;
       const p = EDIT_TOOLS.has(b.name) ? b.input?.file_path ?? b.input?.notebook_path : undefined;
       if (typeof p === 'string') c.edited.push(p);
-    } else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
+      if (EDIT_TOOLS.has(b.name) && b.input?.old_path && b.input.new_path) c.edited.push(b.input.old_path, b.input.new_path); // a Codex rename
+    } else if (type === 'user' && b?.type === 'tool_result' && c.theirs.delete(b.tool_use_id)) c.unknown = true;
+    else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
   }
 }
 
 function callDone(sessionId: string, c: Calls, id: string) {
-  const { uses, unknown } = c, edited = c.edited.splice(0);
+  const { uses } = c, unknown = c.unknown || c.theirs.size > 0, edited = c.edited.splice(0);
   c.unknown = false;
   const prev = c.last;
   const next: Promise<Snap> = prev.then((b) => {
@@ -805,7 +808,7 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
 // Anything the permission mode doesn't auto-allow lands here and waits for the phone.
 type Pending = {
   sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void;
-  canAlways?: boolean; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
+  canAlways?: boolean; reason?: string; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
 };
 const pending = new Map<string, Pending>();
 
@@ -824,12 +827,13 @@ function askPhone(sessionId: string): CanUseTool {
   });
 }
 
-/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. Returns its id. */
-export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void): string {
+/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. `reason`: what the input alone
+ *  doesn't say (a file is deleted, a sub-agent asks). Returns its id. */
+export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void, reason?: string): string {
   const id = randomUUID();
-  pending.set(id, { sessionId, tool, input, canAlways, respond, resolve: () => {} });
-  notice(approvalNotice(sessionId, id, tool, input, canAlways));
-  emit(sessionId, 'relay_approval', { id, tool, input, canAlways });
+  pending.set(id, { sessionId, tool, input, canAlways, reason, respond, resolve: () => {} });
+  notice(approvalNotice(sessionId, id, tool, input, canAlways, reason));
+  emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;
 }
 /** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */

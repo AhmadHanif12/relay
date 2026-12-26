@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,8 +10,9 @@ process.env.CODEX_BIN = 'false'; // a send that reaches Codex fails fast instead
 const codex = await import('./codex.ts');
 const { answerApproval } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
+const { shownPlan } = await import('./plan.ts');
 
-const { patchInput, onNotify, onRequest, track } = codex;
+const { patchInput, unwrapShell, onNotify, onRequest, track } = codex;
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** A Codex session whose thread is loaded, without a Codex server. */
@@ -127,4 +128,155 @@ test('a plan-mode turn ends in a plan card; approving switches mode and starts t
   assert.ok(answerApproval(id, card.id, { decision: 'allow', mode: 'default' }));
   assert.equal(sessions.get(id)!.permission_mode, 'default');
   assert.match(last(id, 'relay_prompt').text, /plan is approved/);
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+// The changes of one real patch, as Codex 0.179 sends them.
+const PATCH = [
+  { path: '/w/a.txt', kind: { type: 'update', move_path: null }, diff: '@@ -2,2 +2,2 @@\n two\n--- sql\n+++count;\n' },
+  { path: '/w/d.txt', kind: { type: 'delete' }, diff: 'del1\n-del2\n' },
+  { path: '/w/m.txt', kind: { type: 'update', move_path: '/w/m2.txt' }, diff: '@@ -1,3 +1,3 @@\n x\n-y\n+Y\n z\n\n\nMoved to: /w/m2.txt' },
+  { path: '/w/n.txt', kind: { type: 'add' }, diff: 'one\n+two\n' },
+];
+
+test('edit rows show new and deleted files, both names of a rename, and lines that start with -- or ++', () => {
+  const { id, threadId } = session();
+  onNotify('item/started', { threadId, item: { id: 'f1', type: 'fileChange', changes: PATCH } });
+  assert.deepEqual(last(id, 'assistant').message.content.map((b: any) => [b.name, b.input]), [
+    ['Edit', { file_path: '/w/a.txt', old_string: '-- sql', new_string: '++count;' }],
+    ['Edit', { title: 'delete /w/d.txt', file_path: '/w/d.txt', old_string: 'del1\n-del2', new_string: '' }],
+    ['Edit', { file_path: '/w/m.txt → /w/m2.txt', old_string: 'y', new_string: 'Y', old_path: '/w/m.txt', new_path: '/w/m2.txt' }],
+    ['Write', { file_path: '/w/n.txt', content: 'one\n+two\n' }],
+  ]);
+});
+
+test('the edit card tells what its patch does, file by file', () => {
+  const { id, threadId } = session();
+  const { rpc } = fakeRpc();
+  const card = (changes: unknown[], extra = {}) => {
+    onNotify('item/started', { threadId, item: { id: 'f', type: 'fileChange', changes } });
+    onRequest(rpc, randomUUID(), 'item/fileChange/requestApproval', { threadId, itemId: 'f', ...extra });
+    return last(id, 'relay_approval');
+  };
+  const all = card(PATCH);
+  assert.equal(all.tool, 'MultiEdit');
+  assert.deepEqual(all.input.edits.map((e: any) => [e.file_path, e.old_string, e.new_string]), [
+    ['/w/a.txt', '-- sql', '++count;'], ['/w/d.txt', 'del1\n-del2', ''], ['/w/m.txt → /w/m2.txt', 'y', 'Y'], ['/w/n.txt', '', 'one\n+two'],
+  ]);
+  assert.equal(all.reason, '4 files, in this order: edit /w/a.txt; delete /w/d.txt; rename /w/m.txt to /w/m2.txt; create /w/n.txt');
+  const add = card([PATCH[3]]);
+  assert.deepEqual([add.tool, add.input.content, add.reason], ['Write', 'one\n+two\n', undefined]);
+  assert.match(card([PATCH[1]]).reason, /delete \/w\/d\.txt/);
+  assert.match(card([PATCH[0]], { grantRoot: '/w' }).reason, /write anywhere under \/w/);
+  assert.match(card([]).reason, /didn't say which files/);
+});
+
+test('a sub-agent: a row until its turn ends, its approvals reach the user, its turn never ends the parent\'s', () => {
+  // The two ways Codex reports a start: collabAgentToolCall (gpt-5.6), subAgentActivity (gpt-6).
+  for (const v2 of [false, true]) {
+    const { id, threadId } = session();
+    const { rpc, replies } = fakeRpc();
+    const kid = randomUUID(), rows = () => events.shownAfter(id, 0);
+    onNotify('turn/started', { threadId, turn: { id: 'u1' } });
+    const item = v2 ? { id: 's1', type: 'subAgentActivity', kind: 'started', agentThreadId: kid, agentPath: '/root/tests' }
+      : { id: 's1', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'inProgress', receiverThreadIds: [], prompt: 'Write tests\nfor all' };
+    onNotify('item/started', { threadId, item });
+    onNotify('item/completed', { threadId, item: v2 ? item : { ...item, status: 'completed', receiverThreadIds: [kid] } });
+    const row = rows().filter((e) => e.type === 'assistant').at(-1)!.data as any;
+    assert.deepEqual([row.message.content[0].name, row.message.content[0].input.description], ['Agent', v2 ? '/root/tests' : 'Write tests']);
+
+    onNotify('turn/started', { threadId: kid, turn: { id: 'k1' } });
+    onNotify('item/started', { threadId: kid, item: { id: 'k-f', type: 'fileChange', changes: [PATCH[3]] } });
+    onRequest(rpc, 1, 'item/fileChange/requestApproval', { threadId: kid, itemId: 'k-f' });
+    const card = last(id, 'relay_approval');
+    assert.deepEqual([card.tool, card.input.file_path, card.reason], ['Write', '/w/n.txt', 'Asked by a sub-agent']);
+    assert.ok(answerApproval(id, card.id, { decision: 'allow' }));
+    assert.deepEqual(replies[0].result, { decision: 'accept' });
+    onNotify('item/completed', { threadId: kid, item: { id: 'k-f', type: 'fileChange', status: 'completed', changes: [PATCH[3]] } });
+    const call = last(id, 'assistant');
+    assert.deepEqual([call.message.content[0].name, call.parent_tool_use_id], ['Write', 's1'], 'logged, for crediting files');
+    // Its message back names the parent's thread: that one doesn't become a sub-agent of its own.
+    onNotify('item/started', { threadId: kid, item: { id: 'k-m', type: 'subAgentActivity', kind: 'interacted', agentThreadId: threadId, agentPath: '/root' } });
+    onNotify('item/completed', { threadId: kid, item: { id: 'k-t', type: 'agentMessage', text: 'tests written' } });
+    assert.ok(!rows().some((e) => e.type === 'user'), 'still running');
+    onNotify('turn/completed', { threadId: kid, turn: { status: 'completed' } });
+    const res = (rows().filter((e) => e.type === 'user').at(-1)!.data as any).message.content[0];
+    assert.deepEqual([res.tool_use_id, res.content, res.is_error], ['s1', 'tests written', false]);
+    assert.equal(rows().filter((e) => e.type === 'assistant').length, 1, "the sub-agent's own calls aren't drawn");
+    assert.equal(sessions.get(id)!.status, 'running');
+    assert.equal(last(id, 'result'), undefined);
+    onNotify('turn/completed', { threadId, turn: { status: 'completed' } });
+    assert.equal(sessions.get(id)!.status, 'idle');
+  }
+});
+
+test('an MCP tool that needs approval asks the user; "always" lasts the session, and only when Codex offers it', () => {
+  const { id, threadId } = session();
+  const { rpc, replies } = fakeRpc();
+  const ask = (n: number, meta = {}) => onRequest(rpc, n, 'mcpServer/elicitation/request', { threadId, serverName: 'github', mode: 'form', message: 'Allow it?',
+    requestedSchema: { type: 'object', properties: {} }, _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'], tool_name: 'create_issue', tool_params: { title: 'x' }, ...meta } });
+  ask(1);
+  const card = last(id, 'relay_approval');
+  assert.deepEqual([card.tool, card.input, card.canAlways], ['mcp__github__create_issue', { title: 'x' }, true]);
+  answerApproval(id, card.id, { decision: 'allow' });
+  ask(2); answerApproval(id, approvalId(id), { decision: 'allow', always: true });
+  ask(3, { persist: undefined });
+  assert.equal(last(id, 'relay_approval').canAlways, false);
+  answerApproval(id, approvalId(id), { decision: 'deny' });
+  assert.deepEqual(replies.map((r) => r.result), [{ action: 'accept', content: {}, _meta: null }, { action: 'accept', content: {}, _meta: { persist: 'session' } }, { action: 'decline', content: null, _meta: null }]);
+});
+
+test('an MCP tool that failed shows as failed, and its images as images', () => {
+  const { id, threadId } = session();
+  const done = (extra: object) => onNotify('item/completed', { threadId, item: { id: randomUUID(), type: 'mcpToolCall', server: 's', tool: 't', arguments: {}, error: null, ...extra } });
+  done({ status: 'failed', result: { content: [{ type: 'text', text: 'it broke' }] } });
+  let r = last(id, 'user').message.content[0];
+  assert.deepEqual([r.content, r.is_error], ['it broke', true]);
+  done({ status: 'completed', result: { content: [{ type: 'text', text: 'a dot' }, { type: 'image', data: PNG, mimeType: 'image/png' }] } });
+  r = (events.shownAfter(id, 0).at(-1)!.data as any).message.content[0]; // as the apps get it
+  assert.equal(r.is_error, false);
+  assert.deepEqual(r.content[0], { type: 'text', text: 'a dot' });
+  assert.match(r.content[1].file, /^[0-9a-f-]{36}\.png$/);
+});
+
+test('the shell wrapper goes only when what is left is exactly the script', () => {
+  const is = (cmd: string, want: string) => assert.equal(unwrapShell(cmd), want);
+  is(`/bin/bash -lc 'touch a && sleep 3'`, 'touch a && sleep 3');
+  is(`/bin/zsh -lc ls`, 'ls');
+  is(`/bin/bash -lc "echo \\"it's "'$HOME" .'`, `echo "it's $HOME" .`); // as Codex 0.179 quoted it
+  is(`/bin/bash -lc "printf '\\\\n' && sed -n '1,4p' a"`, `printf '\\n' && sed -n '1,4p' a`);
+  is(`/bin/bash -lc "/bin/bash -lc 'x'"`, `/bin/bash -lc 'x'`);
+  for (const as of [`/bin/bash -lc 'a' b`, `/bin/bash -lc 'a'; rm -rf x`, `/bin/bash -lc "echo $HOME"`, '/bin/bash -lc "`x`"', `/bin/bash -lc 'a`, `/bin/bash -lc ''`, `/bin/bash -c 'a'`,
+    `/tmp/bin/bash -lc 'a'`, `X=1 /bin/bash -lc 'a'`, `npm test`, `/bin/bash -lc 'a' && b`]) is(as, as);
+  const { id, threadId } = session();
+  onRequest(fakeRpc().rpc, 1, 'item/commandExecution/requestApproval', { threadId, command: `/bin/bash -lc 'rm -rf build'` });
+  assert.equal(last(id, 'relay_approval').input.command, 'rm -rf build');
+});
+
+test('a web search gets its row with its query and results; viewed and generated images show as pictures', () => {
+  const { id, threadId } = session();
+  const both = (start: object, end: object) => {
+    onNotify('item/started', { threadId, item: start });
+    onNotify('item/completed', { threadId, item: { ...start, ...end } });
+    return { use: last(id, 'assistant').message.content[0], res: (events.shownAfter(id, 0).at(-1)!.data as any).message.content[0] };
+  };
+  const s = both({ id: 'w1', type: 'webSearch', query: '' }, { query: 'sqlite version', action: { type: 'search' }, results: [{ title: 'SQLite', url: 'https://sqlite.org', snippet: '3.54' }] });
+  assert.deepEqual([s.use.input, s.res.content], [{ query: 'sqlite version' }, 'SQLite\nhttps://sqlite.org\n3.54']);
+  assert.equal(both({ id: 'w2', type: 'webSearch', query: '' }, { action: { type: 'other' }, results: [{ url: 'https://sqlite.org/x' }] }).use.input.query, 'https://sqlite.org/x');
+  const file = join(process.env.RELAY_DATA!, 'dot.png');
+  writeFileSync(file, Buffer.from(PNG, 'base64'));
+  const v = both({ id: 'i1', type: 'imageView', path: file }, {});
+  assert.deepEqual([v.use.name, v.use.input.file_path], ['Read', file]);
+  assert.match(v.res.content[0].file, /\.png$/);
+  assert.equal(both({ id: 'i2', type: 'imageView', path: '/etc/passwd' }, {}).res.content, '/etc/passwd', 'not an image: named, not read');
+  const g = both({ id: 'g1', type: 'imageGeneration', status: 'in_progress', result: '' }, { status: 'completed', result: PNG, revisedPrompt: 'a dot', savedPath: '/x/g1.png' });
+  assert.match(g.res.content[0].file, /\.png$/);
+  assert.equal(g.res.content[1].text, 'a dot\n\nSaved as /x/g1.png');
+  assert.equal(both({ id: 'g2', type: 'imageGeneration', status: 'in_progress', result: '' }, { status: 'failed', failure: { type: 'usageLimitExceeded' } }).res.is_error, true);
+});
+
+test("Codex's to-do list is the pinned one", () => {
+  const { id, threadId } = session();
+  onNotify('turn/plan/updated', { threadId, plan: [{ step: 'a', status: 'completed' }, { step: 'b', status: 'inProgress' }, { step: 'c', status: 'pending' }] });
+  assert.deepEqual(shownPlan(id), [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }, { content: 'c', status: 'pending' }]);
 });
