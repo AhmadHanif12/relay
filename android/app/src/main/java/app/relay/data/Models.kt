@@ -18,6 +18,7 @@ data class Session(
     @SerialName("permission_mode") val permissionMode: String,
     val effort: String? = null,              // null = model default
     @SerialName("compact_window") val compactWindow: String? = null, // null | auto | token count
+    val speed: String? = null,               // null = standard, else one of the model's tiers
     val status: String,                      // idle | running | error
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
@@ -108,7 +109,12 @@ data class PromptRef(val seq: Long, val text: String, val first: Boolean = false
 data class Command(val name: String, val description: String = "", val argumentHint: String = "", val builtin: Boolean = false)
 
 @Serializable
-data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList(), val isDefault: Boolean = false)
+data class ModelInfo(val value: String, val displayName: String, val description: String = "", val efforts: List<String> = emptyList(), val isDefault: Boolean = false,
+    val tiers: List<Tier> = emptyList()) // empty: the model has none, or an older server
+
+/** A faster speed the model offers; [description] says what it costs. */
+@Serializable
+data class Tier(val id: String, val name: String, val description: String = "")
 
 /** Agents a session can run: key -> label, description. */
 val AGENTS = listOf(Option("claude", "Claude Code", "Anthropic"), Option("codex", "Codex", "OpenAI, uses your ChatGPT plan"))
@@ -145,6 +151,12 @@ fun effortOptions(model: ModelInfo?) =
     listOf(Option("", "Model default", "Whatever the model normally uses")) +
         (model?.efforts ?: ALL_EFFORTS).map { Option(it, it.replaceFirstChar(Char::uppercase), if (it == "persistent") "Works for hours or days, sleeping between checks" else "") }
 fun effortLabel(e: String?) = e?.replaceFirstChar(Char::uppercase) ?: "Default"
+
+/** "" key = null (standard). */
+fun speedOptions(model: ModelInfo?) =
+    listOf(Option("", "Standard", "Normal speed and usage")) + model?.tiers.orEmpty().map { Option(it.id, it.name, it.description) }
+/** null = standard. Codex's id for Fast is priority. */
+fun speedLabel(v: String?) = when (v) { null -> "Standard"; "priority" -> "Fast"; else -> v.replaceFirstChar(Char::uppercase) }
 
 val WINDOWS = listOf(
     Option("auto", "Auto", "Compact when the model's window fills"),

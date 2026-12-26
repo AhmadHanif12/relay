@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModelList, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, modesOf, agentName, WINDOWS, AGENTS, type Agent } from '@/api';
+import { relay, fileUrl, useHome, useModelList, useCommands, modelLabel, effortLabel, speedLabel, windowLabel, defaultModel, modesOf, agentName, WINDOWS, AGENTS, type Agent, type Tier } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
@@ -17,12 +17,15 @@ export const EFFORT_DESC: Record<string, string> = {
 export const effortOptions = (efforts: string[]) =>
   [{ key: '', label: 'Model default', desc: 'Let the model pick' }, ...efforts.map((e) => ({ key: e, label: effortLabel(e), desc: EFFORT_DESC[e] }))];
 
-// The last session's agent, model, effort and mode, to start the next one with. Never Bypass: that's picked each time.
-type Last = { agent?: Agent; model?: string | null; effort?: string | null; mode?: string };
+export const speedOptions = (tiers: Tier[]) =>
+  [{ key: '', label: 'Standard', desc: 'Normal speed and usage' }, ...tiers.map((t) => ({ key: t.id, label: t.name, desc: t.description }))];
+
+// The last session's agent, model, effort, speed and mode, to start the next one with. Never Bypass: that's picked each time.
+type Last = { agent?: Agent; model?: string | null; effort?: string | null; speed?: string | null; mode?: string };
 const lastPicks = (): Last => {
   try {
     const l = JSON.parse(localStorage.getItem('relay.new') ?? '{}') ?? {};
-    return { agent: AGENTS.find((a) => a.key === l.agent)?.key, model: l.model, effort: l.effort, mode: modesOf().find((m) => m.key === l.mode && m.key !== 'bypassPermissions')?.key };
+    return { agent: AGENTS.find((a) => a.key === l.agent)?.key, model: l.model, effort: l.effort, speed: l.speed, mode: modesOf().find((m) => m.key === l.mode && m.key !== 'bypassPermissions')?.key };
   } catch { return {}; }
 };
 
@@ -41,7 +44,7 @@ export default function NewSession() {
   const recentQ = useQuery({ queryKey: [base, 'recent-folders'], queryFn: api.recentFolders });
   const recent = recentQ.data ?? [];
   const [cwd, setCwd] = useState<string | null>(pre.get('cwd'));
-  const [sheet, setSheet] = useState<'machine' | 'folder' | 'agent' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
+  const [sheet, setSheet] = useState<'machine' | 'folder' | 'agent' | 'model' | 'mode' | 'effort' | 'speed' | 'window' | 'skills' | null>(null);
   const [agent, setAgent] = useState<Agent>(last.agent ?? 'claude');
   const claude = agent === 'claude';
   const { models, error: modelsError } = useModelList(base, agent);
@@ -50,12 +53,16 @@ export default function NewSession() {
   const [mode, setMode] = useState(last.mode ?? 'acceptEdits');
   const modeInfo = modesOf(agent).find((m) => m.key === mode)!;
   const [wanted, setEffort] = useState<string | null>(last.effort ?? null);
+  const [wantSpeed, setSpeed] = useState<string | null>(last.speed ?? null);
   const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
   const first = useRef<HTMLTextAreaElement>(null);
   const att = useAttachments();
   const efforts = models.find((m) => m.value === model)?.efforts ?? [];
   const effort = wanted && efforts.includes(wanted) ? wanted : null;
+  const tiers = models.find((m) => m.value === model)?.tiers ?? [];
+  const tier = tiers.find((t) => t.id === wantSpeed);
+  const speed = tier?.id ?? null;
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
@@ -72,9 +79,9 @@ export default function NewSession() {
   };
 
   const start = useMutation({
-    mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), files: await att.upload(base, att.items), effort, compact_window: claude ? win : null }),
+    mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), files: await att.upload(base, att.items), effort, speed, compact_window: claude ? win : null }),
     onSuccess: (s) => {
-      try { localStorage.setItem('relay.new', JSON.stringify({ agent, model: picked, effort, mode: mode === 'bypassPermissions' ? last.mode : mode })); } catch { /* private mode */ }
+      try { localStorage.setItem('relay.new', JSON.stringify({ agent, model: picked, effort, speed, mode: mode === 'bypassPermissions' ? last.mode : mode })); } catch { /* private mode */ }
       att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`;
     },
   });
@@ -123,6 +130,7 @@ export default function NewSession() {
             <PickerRow label="Model" value={model ? modelLabel(models, model) : modelsError ? 'Unavailable' : 'Loading…'} hint={model ? undefined : modelsError?.message}
               onClick={() => setSheet('model')} />
             <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
+            {tiers.length > 0 && <PickerRow label="Speed" value={speedLabel(speed)} hint={tier?.description} onClick={() => setSheet('speed')} />}
             <PickerRow label="Permissions" value={modeInfo.label} hint={modeInfo.desc} onClick={() => setSheet('mode')} />
             {claude && <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />}
           </div>
@@ -179,14 +187,17 @@ export default function NewSession() {
           onPick={(k) => { if (k !== mid) { setMid(k); setCwd(null); } setSheet(null); }} />
       </Sheet>
       <Sheet open={sheet === 'agent'} onOpenChange={close} title="Agent">
-        <Options options={AGENTS} value={agent} onPick={(k) => { if (k !== agent) { setAgent(k as Agent); setModel(null); setEffort(null); } setSheet(null); }} />
+        <Options options={AGENTS} value={agent} onPick={(k) => { if (k !== agent) { setAgent(k as Agent); setModel(null); setEffort(null); setSpeed(null); } setSheet(null); }} />
       </Sheet>
       <Sheet open={sheet === 'model'} onOpenChange={close} title="Model">
         <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={model}
-          onPick={(k) => { setModel(k); if (effort && !models.find((m) => m.value === k)?.efforts.includes(effort)) setEffort(null); setSheet(null); }} />
+          onPick={(k) => { setModel(k); if (effort && !models.find((m) => m.value === k)?.efforts.includes(effort)) setEffort(null); if (speed && !models.find((m) => m.value === k)?.tiers?.some((t) => t.id === speed)) setSpeed(null); setSheet(null); }} />
       </Sheet>
       <Sheet open={sheet === 'effort'} onOpenChange={close} title="Effort">
         <Options options={effortOptions(efforts)} value={effort ?? ''} onPick={(k) => { setEffort(k || null); setSheet(null); }} />
+      </Sheet>
+      <Sheet open={sheet === 'speed'} onOpenChange={close} title="Speed">
+        <Options options={speedOptions(tiers)} value={speed ?? ''} onPick={(k) => { setSpeed(k || null); setSheet(null); }} />
       </Sheet>
       <Sheet open={sheet === 'window'} onOpenChange={close} title="Auto-compact at">
         <Options options={WINDOWS} value={win ?? 'auto'} onPick={(k) => { setWin(k); setSheet(null); }} />

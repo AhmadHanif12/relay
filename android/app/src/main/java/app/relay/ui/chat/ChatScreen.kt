@@ -95,6 +95,8 @@ import app.relay.data.WINDOWS
 import app.relay.data.effortLabel
 import app.relay.data.effortOptions
 import app.relay.data.modelOptions
+import app.relay.data.speedLabel
+import app.relay.data.speedOptions
 import app.relay.data.windowLabel
 import app.relay.data.insertCommand
 import app.relay.data.slashQuery
@@ -573,6 +575,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         change({ it.copy(title = t) }) { put("title", t) }
     }
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
+        onSpeed = { v -> change({ it.copy(speed = v) }) { put("speed", v) } },
         onMode = { m -> pickMode(m); if (m in s.bridge?.lacks.orEmpty()) settingsOpen = false },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
         onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true },
@@ -589,7 +592,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 @Composable
 private fun SettingsSheet(
     api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
-    onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
+    onModel: (String) -> Unit, onEffort: (String?) -> Unit, onSpeed: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
     onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit, onCompact: () -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -618,6 +621,10 @@ private fun SettingsSheet(
                 HorizontalDivider(color = Relay.LineSoft)
                 PickerRow("Effort", effortLabel(s.effort), null) { sub = "effort" }
                 HorizontalDivider(color = Relay.LineSoft)
+                if (s.bridge == null && !info?.tiers.isNullOrEmpty()) { // open on the computer: set there
+                    PickerRow("Speed", speedLabel(s.speed), info?.tiers?.find { it.id == s.speed }?.description) { sub = "speed" }
+                    HorizontalDivider(color = Relay.LineSoft)
+                }
                 PickerRow("Permissions", modeLabel(s.permissionMode), null) { sub = "mode" }
                 if (s.agent != "codex") {
                     HorizontalDivider(color = Relay.LineSoft)
@@ -679,6 +686,7 @@ private fun SettingsSheet(
     when (sub) {
         "model" -> OptionSheet("Model", modelOptions(models), s.model, onDismiss = { sub = null }, onPick = onModel)
         "effort" -> OptionSheet("Effort", effortOptions(info), s.effort.orEmpty(), onDismiss = { sub = null }) { onEffort(it.ifEmpty { null }) }
+        "speed" -> OptionSheet("Speed", speedOptions(info), s.speed.orEmpty(), onDismiss = { sub = null }) { onSpeed(it.ifEmpty { null }) }
         "mode" -> OptionSheet("Permissions", modesFor(s.bridge, s.agent), s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
         "window" -> OptionSheet("Auto-compact at", WINDOWS, s.compactWindow ?: "auto", onDismiss = { sub = null }, onPick = onWindow)
     }
@@ -744,7 +752,7 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
                 }
                 Text(
                     session?.let { s ->
-                        listOfNotNull(tilde(s.cwd, home), modelName ?: modelLabel(s.model), s.effort, modeLabel(s.permissionMode)).joinToString(" · ")
+                        listOfNotNull(tilde(s.cwd, home), modelName ?: modelLabel(s.model), s.effort, s.speed?.let { speedLabel(it).lowercase() }, modeLabel(s.permissionMode)).joinToString(" · ")
                     } ?: "",
                     style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )

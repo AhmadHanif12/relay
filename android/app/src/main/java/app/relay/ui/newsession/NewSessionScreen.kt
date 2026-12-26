@@ -113,6 +113,8 @@ import app.relay.data.effortLabel
 import app.relay.data.effortOptions
 import app.relay.data.modelLabel
 import app.relay.data.modelOptions
+import app.relay.data.speedLabel
+import app.relay.data.speedOptions
 import app.relay.data.windowLabel
 import app.relay.data.withCommand
 import app.relay.ui.G
@@ -148,7 +150,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class SheetKind { Machine, Agent, Model, Effort, Window, Mode, Folder }
+private enum class SheetKind { Machine, Agent, Model, Effort, Speed, Window, Mode, Folder }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -178,7 +180,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
         loading = false
     }
 
-    // Starts from the last session's agent, model, effort and mode. Never Bypass: that's picked each time.
+    // Starts from the last session's agent, model, effort, speed and mode. Never Bypass: that's picked each time.
     val ctx = LocalContext.current
     val last = remember { ctx.getSharedPreferences("relay.new", Context.MODE_PRIVATE) }
     var agent by rememberSaveable { mutableStateOf(last.getString("agent", null)?.takeIf { a -> AGENTS.any { it.key == a } } ?: "claude") }
@@ -186,6 +188,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     var wantModel by rememberSaveable { mutableStateOf(last.getString("model", null)) }   // null = the agent's default
     var mode by rememberSaveable { mutableStateOf(last.getString("mode", null)?.takeIf { m -> m != "bypassPermissions" && modesOf(agent).any { it.key == m } } ?: "acceptEdits") }
     var wantEffort by rememberSaveable { mutableStateOf(last.getString("effort", null)) } // null = model default
+    var wantSpeed by rememberSaveable { mutableStateOf(last.getString("speed", null)) }   // null = standard
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
     val (models, modelsError) = rememberModelsState(api, agent)
     // Not in the list (nothing picked, a remembered one that's gone, the list still loading): the agent's default.
@@ -217,6 +220,8 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     val canStart = folder != null && models.any { it.value == model } && (prompt.isNotBlank() || att.items.isNotEmpty() || att.files.isNotEmpty()) && !att.busy && !busy
     val modelInfo = models.find { it.value == model }
     val effort = wantEffort?.takeIf { it in modelInfo?.efforts.orEmpty() }
+    val tier = modelInfo?.tiers?.find { it.id == wantSpeed }
+    val speed = tier?.id
 
     var skills by remember { mutableStateOf<List<Command>?>(null) }
     var allSkills by remember { mutableStateOf(false) }
@@ -271,6 +276,10 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Effort", effortLabel(effort), null) { sheet = SheetKind.Effort }
                     HorizontalDivider(color = Relay.LineSoft)
+                    if (!modelInfo?.tiers.isNullOrEmpty()) {
+                        PickerRow("Speed", speedLabel(speed), tier?.description) { sheet = SheetKind.Speed }
+                        HorizontalDivider(color = Relay.LineSoft)
+                    }
                     if (claude) {
                         PickerRow("Context", windowLabel(window), "Auto-compact at") { sheet = SheetKind.Window }
                         HorizontalDivider(color = Relay.LineSoft)
@@ -354,8 +363,8 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 busy = true; error = null
                 scope.launch {
                     try {
-                        val id = api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList())).id
-                        last.edit().putString("agent", agent).putString("model", wantModel).putString("effort", effort)
+                        val id = api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList()), speed).id
+                        last.edit().putString("agent", agent).putString("model", wantModel).putString("effort", effort).putString("speed", speed)
                             .apply { if (mode != "bypassPermissions") putString("mode", mode) }.apply()
                         onStarted(machine.id, id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -369,9 +378,10 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
 
     when (sheet) {
         SheetKind.Machine -> OptionSheet("Machine", machines.map { Option(it.id, it.name, it.url.substringAfter("://")) }, machine.id, onDismiss = { sheet = null }) { machineId = it }
-        SheetKind.Agent -> OptionSheet("Agent", AGENTS, agent, onDismiss = { sheet = null }) { if (it != agent) { agent = it; wantModel = null; wantEffort = null } }
+        SheetKind.Agent -> OptionSheet("Agent", AGENTS, agent, onDismiss = { sheet = null }) { if (it != agent) { agent = it; wantModel = null; wantEffort = null; wantSpeed = null } }
         SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { wantModel = it }
         SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { wantEffort = it.ifEmpty { null } }
+        SheetKind.Speed -> OptionSheet("Speed", speedOptions(modelInfo), speed.orEmpty(), onDismiss = { sheet = null }) { wantSpeed = it.ifEmpty { null } }
         SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }
         SheetKind.Mode -> OptionSheet("Permissions", modesOf(agent), mode, onDismiss = { sheet = null }) { mode = it }
         SheetKind.Folder -> FolderSheet(api, start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }

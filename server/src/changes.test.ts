@@ -2,24 +2,24 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'relay-home-')));
-Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false', GIT_CONFIG_NOSYSTEM: '1' });
+Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', CLAUDE_BIN: join(HOME, 'claude.mjs'), RELAY_TS_BIN: 'false', GIT_CONFIG_NOSYSTEM: '1' });
 delete process.env.RELAY_SOCKET; delete process.env.RELAY_PREVIEW_SOCKET; // a shell inside Relay has the live server's sockets: never touch them
 delete process.env.XDG_CONFIG_HOME;
 writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
 const { app } = await import('./index.ts');
-const { sendPrompt, turnEnded, setStatus, transcriptOf, forgetDeleted, emit } = await import('./runner.ts');
+const { relayTool, removeTree, sendPrompt, turnEnded, setStatus, transcriptOf, forgetDeleted, emit } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 after(() => app.close());
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 const OWNER = { 'tailscale-user-login': 'me@example.com' };
-const api = (method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object, headers: Record<string, string> = OWNER) =>
+const api = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: object, headers: Record<string, string> = OWNER) =>
   app.inject({ method, url, payload, headers });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function next(id: string, type: string, afterSeq: number) {
@@ -230,4 +230,49 @@ test('a Bash call that changed files gets relay_tool_changes: what it wrote, not
   await call('b8', 'Bash', { command: 'touch f.txt' }, () => writeFileSync(join(dir, 'f.txt'), 'f\n'));
   assert.deepEqual(((await next(id, 'relay_tool_changes', e4.seq)).data as any).files.map((f: any) => f.path), ['f.txt']);
   turnEnded(id, 'done', false);
+});
+
+test('speed: only one the model lists, gone with the model, and Claude Code is told', { skip: process.platform === 'win32' && 'runs a script as claude' }, async () => {
+  const LOG = join(HOME, 'claude.log'), told = () => readFileSync(LOG, 'utf8');
+  writeFileSync(process.env.CLAUDE_BIN!, `#!${process.execPath}
+const { appendFileSync } = await import('node:fs'), say = (o) => process.stdout.write(JSON.stringify({ session_id: 's', uuid: 'u', ...o }) + '\\n');
+const log = (s) => appendFileSync(${JSON.stringify(LOG)}, s + '\\n');
+log(process.argv.join(' '));
+const models = [['opus'], ['claude-opus-5-5', true], ['claude-opus-4-8', true]].map(([value, supportsFastMode]) => ({ value, resolvedModel: value, displayName: value, description: '', supportsFastMode }));
+(await import('node:readline')).createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.type === 'control_request') { log(JSON.stringify(m.request)); say({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { models, commands: [] } } }); }
+  if (m.type === 'user') say({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'ok' });
+});
+`);
+  chmodSync(process.env.CLAUDE_BIN!, 0o755);
+  const list = (await api('GET', '/api/models')).json();
+  assert.deepEqual(list.map((m: any) => m.tiers.map((t: any) => t.id)), [[], ['fast'], []]);
+  assert.match(list[1].tiers[0].description, /Not included in your plan: billed extra/);
+
+  const start = (o: object) => api('POST', '/api/sessions', { cwd: HOME, prompt: 'hi', model: 'claude-opus-5-5', ...o });
+  for (const o of [{ speed: 'priority' }, { speed: 1 }, { model: 'opus', speed: 'fast' }]) assert.equal((await start(o)).statusCode, 400, JSON.stringify(o));
+  const plain = (await start({})).json(); // an older app
+  await next(plain.id, 'result', 0);
+  assert.equal(plain.speed, null);
+  assert.doesNotMatch(told(), /fastMode/);
+
+  const s = (await start({ speed: 'fast' })).json();
+  await next(s.id, 'result', 0);
+  assert.equal(s.speed, 'fast');
+  assert.match(told(), /"fastMode":true/);
+  await relayTool(s.id, 'start_session', { prompt: 'x' });
+  const kid = sessions.children(s.id)[0];
+  assert.deepEqual([kid.model, kid.speed], ['claude-opus-5-5', null], 'a sub-session starts at standard');
+
+  const patch = (o: object) => api('PATCH', `/api/sessions/${s.id}`, o);
+  assert.equal((await patch({ speed: 'nope' })).statusCode, 400);
+  assert.equal((await patch({ model: 'opus' })).json().speed, null);
+  assert.match(told(), /"fastMode":false/);
+  assert.equal((await patch({ speed: 'fast' })).statusCode, 400);
+  assert.equal((await patch({ model: 'claude-opus-5-5', speed: 'fast' })).json().speed, 'fast');
+  await patch({ speed: null });
+  assert.deepEqual(events.after(s.id, 0).filter((e) => e.type === 'relay_settings').map((e) => e.data),
+    [{ model: 'opus', speed: null }, { model: 'claude-opus-5-5', speed: 'fast' }, { model: 'claude-opus-5-5', speed: null }]);
+  for (const id of [plain.id, s.id]) await removeTree(id);
 });
