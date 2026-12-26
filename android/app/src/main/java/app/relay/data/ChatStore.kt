@@ -308,13 +308,14 @@ private fun blockText(c: JsonElement?): String = when (c) {
 
 private val LOCAL_OUT = Regex("<local-command-(stdout|stderr)>(.*?)</local-command-\\1>", RegexOption.DOT_MATCHES_ALL)
 
-/** {model?, permission_mode?, effort?, compact_window?} -> "Switched to Sonnet · effort high". A present null = model default. */
+/** {model?, permission_mode?, effort?, speed?, compact_window?} -> "Switched to Sonnet · effort high". A present null = model default. */
 private fun settingsNote(d: JsonObject?): String? {
     d ?: return null
     val parts = listOfNotNull(
         d.str("model")?.let { "switched to ${modelLabel(it)}" },
         d.str("permission_mode")?.let { "${modeLabel(it)} mode" },
         if ("effort" in d) "effort ${d.str("effort") ?: "default"}" else null,
+        if ("speed" in d) "${speedLabel(d.str("speed")).lowercase()} speed" else null,
         if ("compact_window" in d) "auto-compact ${windowLabel(d.str("compact_window"))}" else null,
     )
     return parts.joinToString(" · ").replaceFirstChar(Char::uppercase).ifEmpty { null }

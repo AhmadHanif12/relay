@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, speedLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -12,7 +12,7 @@ import { ChecksCard, type Checks } from '@/components/ship';
 import { CallFiles, ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type CallChanges, type Changes } from '@/components/changes';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
-import { effortOptions } from '@/screens/NewSession';
+import { effortOptions, speedOptions } from '@/screens/NewSession';
 import { RunningRing } from '@/screens/Home';
 import { CodeBox } from '@/screens/Machines';
 import { useMachine, type Machine } from '@/machines';
@@ -49,6 +49,7 @@ const settingsNote = (d: Settings, models: Model[]) => {
   const parts = [
     d.model !== undefined && `Switched to ${modelLabel(models, d.model)}`,
     d.effort !== undefined && `effort ${d.effort ?? 'default'}`,
+    d.speed !== undefined && `${speedLabel(d.speed).toLowerCase()} speed`,
     d.permission_mode !== undefined && `${modeLabel(d.permission_mode)} mode`,
     d.compact_window !== undefined && `auto-compact ${windowLabel(d.compact_window)}`,
   ].filter(Boolean).join(' · ');
@@ -327,7 +328,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
           <span className="flex w-full items-center gap-1.5 text-xs text-muted">
             <ConnDot connected={connected} connects={connects} />
             {session?.bridge && <BridgeTag b={session.bridge} />}
-            <span className="truncate">{session ? `${tilde(session.cwd, home)} · ${modelLabel(models, session.model)}${session.effort ? ` ${session.effort}` : ''} · ${modeLabel(session.permission_mode)}` : ''}</span>
+            <span className="truncate">{session ? `${tilde(session.cwd, home)} · ${modelLabel(models, session.model)}${session.effort ? ` ${session.effort}` : ''}${session.speed ? ` ${speedLabel(session.speed).toLowerCase()}` : ''} · ${modeLabel(session.permission_mode)}` : ''}</span>
             {session && <span className="shrink-0 rotate-90 scale-75"><Icon.Chevron /></span>}
           </span>
         </motion.button>
@@ -783,8 +784,8 @@ function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindLis
   );
 }
 
-type View = 'main' | 'rename' | 'model' | 'effort' | 'mode' | 'window';
-const TITLES: Record<View, string> = { main: 'Session settings', rename: 'Rename session', model: 'Model', effort: 'Effort', mode: 'Permissions', window: 'Auto-compact at' };
+type View = 'main' | 'rename' | 'model' | 'effort' | 'speed' | 'mode' | 'window';
+const TITLES: Record<View, string> = { main: 'Session settings', rename: 'Rename session', model: 'Model', effort: 'Effort', speed: 'Speed', mode: 'Permissions', window: 'Auto-compact at' };
 
 // Optimistic: the UI reflects the pick at once; a failed PATCH rolls back with a toast.
 function useSessionPatch(base: string, session: Session) {
@@ -837,6 +838,7 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
   const models = useModels(base, session.agent);
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
+  const tiers = session.bridge ? [] : models.find((m) => m.value === session.model)?.tiers ?? []; // open on the computer: set there
   const patch = useSessionPatch(base, session);
   // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.
   const resume = session.resume !== undefined ? session.resume : session.sdk_session_id && session.agent !== 'codex' ? `cd "${session.cwd}"; claude --resume ${session.sdk_session_id}` : null;
@@ -858,6 +860,7 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
                 <PickerRow label="Name" value={session.title.length > 22 ? `${session.title.slice(0, 21)}…` : session.title} onClick={() => setView('rename')} />
                 <PickerRow label="Model" value={modelLabel(models, session.model)} onClick={() => setView('model')} />
                 <PickerRow label="Effort" value={effortLabel(session.effort)} onClick={() => setView('effort')} />
+                {tiers.length > 0 && <PickerRow label="Speed" value={speedLabel(session.speed)} hint={tiers.find((t) => t.id === session.speed)?.description} onClick={() => setView('speed')} />}
                 <PickerRow label="Permissions" value={modeLabel(session.permission_mode)} onClick={() => setView('mode')} />
                 {session.agent !== 'codex' && <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />}
               </div>
@@ -885,6 +888,7 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
               {view === 'rename' && <RenameForm title={session.title} onSave={(t) => (t === session.title ? setView('main') : set({ title: t }))} />}
               {view === 'model' && <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={session.model} onPick={pickModel} />}
               {view === 'effort' && <Options options={effortOptions(efforts)} value={session.effort ?? ''} onPick={(k) => set({ effort: k || null })} />}
+              {view === 'speed' && <Options options={speedOptions(tiers)} value={session.speed ?? ''} onPick={(k) => set({ speed: k || null })} />}
               {view === 'mode' && <Options options={modesOf(session.agent).map((m) => ({ ...m, off: session.bridge?.lacks?.includes(m.key) ? `Not from the phone in ${bridgeWhere(session.bridge)}` : undefined }))} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
               {view === 'mode' && session.bridge?.lacks?.includes('plan') && <div className="mt-3"><HeldBanner base={base} id={session.id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
                 text={`Plan mode can't be set from the phone in ${bridgeWhere(session.bridge)}. Pick it there, or take this session over to use it here.`} /></div>}

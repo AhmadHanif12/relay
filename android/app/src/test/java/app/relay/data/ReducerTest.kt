@@ -82,6 +82,8 @@ class ReducerTest {
             ev(5, "user", """{"message":{"content":"<local-command-stderr>nope</local-command-stderr>"}}"""),
             ev(6, "user", """{"message":{"content":"plain echo"}}"""),
             ev(7, "assistant", """{"message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}"""),
+            ev(8, "relay_settings", """{"model":"sonnet","speed":"priority"}"""),
+            ev(9, "relay_settings", """{"speed":null}"""),
         ))
         assertEquals(listOf(
             ChatItem.Note("Switched to Sonnet · effort high"),
@@ -89,6 +91,8 @@ class ReducerTest {
             ChatItem.Note("Total cost: $0.01", mono = true),
             ChatItem.Note("nope", bad = true, mono = true),
             ChatItem.Text("No response requested."),
+            ChatItem.Note("Switched to Sonnet · fast speed"),
+            ChatItem.Note("Standard speed"),
         ), items)
     }
 

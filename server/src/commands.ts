@@ -57,17 +57,21 @@ export function planUsage(): Promise<PlanUsage | null> {
   return value;
 }
 
-export type Model = { value: string; displayName: string; description: string; efforts: string[] };
+/** A faster speed a model offers; description says what it costs, and both apps show it as it is. */
+export type Tier = { id: string; name: string; description: string };
+export type Model = { value: string; displayName: string; description: string; efforts: string[]; tiers: Tier[] };
+const FAST: Tier = { id: 'fast', name: 'Fast', description: "Up to 2.5x faster. Not included in your plan: billed extra to your usage credits (or API account), the chat so far too. Without credits it runs at standard speed" };
 let models: { key: string; at: number; list: Promise<Model[]> } | undefined;
 /** Which Claude Code is installed: an update swaps the binary the launcher points at. */
 const installed = () => { try { const p = realpathSync(CLAUDE); return `${p}:${statSync(p).mtimeMs}`; } catch { return ''; } };
-/** Models this account can use, with their effort levels. Asked again after a Claude Code update (a new model shows up
+/** Models this account can use, with their effort levels and speeds. Asked again after a Claude Code update (a new model shows up
  *  there first), and at least hourly (the account's plan can change). */
 export function modelList(): Promise<Model[]> {
   const key = installed();
   if (!models || models.key !== key || Date.now() - models.at > 3_600_000) {
     const list = withProbe(HOME, async (q) => (await q.supportedModels()).map((m) => ({
       value: m.value, displayName: m.displayName, description: m.description, efforts: m.supportedEffortLevels ?? [],
+      tiers: m.supportsFastMode && !/opus-4-8/.test(m.resolvedModel ?? m.value) ? [FAST] : [], // Opus 4.8: still listed, but the API now refuses it
     }))).catch((e) => { if (models?.list === list) models = undefined; throw e; });
     models = { key, at: Date.now(), list };
   }
