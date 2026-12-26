@@ -466,9 +466,11 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   const note = takeNotes(sessionId);
   const shownAs = { text, from, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) };
   if (sessions.get(sessionId)?.agent === 'codex') {
-    if (!shown) emit(sessionId, 'relay_prompt', shownAs);
+    if (from === 'user') codex.dropCards(sessionId);
+    const cid = randomUUID(); // names the message in Codex's history, so a rewind finds its turn
+    if (!shown) emit(sessionId, 'relay_prompt', { ...shownAs, cid });
     setStatus(sessionId, 'running');
-    void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images, from === 'user');
+    void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images, cid, from === 'user');
     return;
   }
   const r = runners.get(sessionId) ?? start(sessionId);
@@ -833,11 +835,13 @@ function askPhone(sessionId: string): CanUseTool {
   });
 }
 
-/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. `reason`: what the input alone
- *  doesn't say (a file is deleted, a sub-agent asks). Returns its id. */
-export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void, reason?: string): string {
-  const id = randomUUID();
+/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. Returns its id.
+ *  reason: what the input alone doesn't say (a file is deleted, a sub-agent asks).
+ *  again: the id of one the chat already shows (it was open when Relay stopped): it can be answered again. */
+export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void, reason?: string, again?: string): string {
+  const id = again ?? randomUUID();
   pending.set(id, { sessionId, tool, input, canAlways, reason, respond, resolve: () => {} });
+  if (again) return id;
   notice(approvalNotice(sessionId, id, tool, input, canAlways, reason));
   emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;

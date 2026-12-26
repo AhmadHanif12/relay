@@ -25,8 +25,9 @@ class Fake {
   sock?: WebSocket; draining = false; startDelay = 5; stubborn = false; replay: any[] = [];
   http = createServer(); wss = new WebSocketServer({ server: this.http });
   constructor() {
-    this.wss.on('connection', (ws) => { this.sock = ws; ws.on('message', (d) => {
+    this.wss.on('connection', (ws) => { ws.on('message', (d) => {
       const m = JSON.parse(String(d));
+      if (m.method === 'initialize') this.sock = ws; // not one that only looks whether Codex is there
       if (m.id === undefined || !m.method) return;
       this.calls.push(m);
       try { ws.send(JSON.stringify({ id: m.id, result: this.handle(m.method, m.params ?? {}) })); }
@@ -35,7 +36,7 @@ class Fake {
     }); });
   }
   listen = () => new Promise<void>((r) => this.http.listen(codex.SOCKET, r));
-  close = () => new Promise<void>((r) => { this.sock?.terminate(); this.wss.close(); this.http.close(() => r()); });
+  close = () => new Promise<void>((r) => { this.wss.clients.forEach((c) => c.terminate()); this.wss.close(); this.http.close(() => r()); });
   say(method: string, params: any) { this.sock!.send(JSON.stringify({ method, params })); }
   thread(id: string, parentThreadId: string | null = null, sessionId = id) {
     const t: FakeThread = { id, sessionId, parentThreadId, turns: [], terminals: [] };
@@ -61,7 +62,7 @@ class Fake {
       case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] }] };
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
-      case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy };
+      case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
       case 'thread/turns/list': return { data: t!.turns.slice(-1), nextCursor: null };
       case 'thread/compact/start': case 'turn/start': {
         const turn: Turn = { id: randomUUID(), status: 'pending', items: [] };
@@ -113,7 +114,7 @@ it('which mode changes stop a running turn: every pair', () => {
   const stops = Object.fromEntries(modes.map((from) => [from, modes.filter((to) => codex.stricter(from, to))]));
   assert.deepEqual(stops, {
     plan: [], default: ['plan'], acceptEdits: ['plan', 'default'],
-    auto: ['plan', 'default'], // not acceptEdits: Codex runs both alike
+    auto: ['plan', 'default', 'acceptEdits'], // its reviewer answers what the others ask the user
     bypassPermissions: ['plan', 'default', 'acceptEdits', 'auto'],
   });
 });
@@ -168,7 +169,7 @@ it('a looser mode waits for the next message, which starts a new turn; a sub-ses
   await codex.send(id, 'go', []);
   await setMode(id, 'acceptEdits');
   assert.ok(fake.running(thread));
-  await codex.send(id, 'report', [], false);
+  await codex.send(id, 'report', [], undefined, false);
   assert.equal(starts(thread).length, 1);
   await codex.send(id, 'do it', []);
   assert.deepEqual(starts(thread).map((p) => p.sandboxPolicy.type), ['readOnly', 'workspaceWrite']);
@@ -212,7 +213,7 @@ it('Model default names the model\'s own effort', async () => {
   await until('over', () => data(id, 'result').length);
   sessions.update(id, { effort: null });
   await codex.send(id, 'b', []);
-  assert.deepEqual(starts(thread).map((p) => p.effort), ['high', 'medium']);
+  assert.deepEqual(starts(thread).map((p) => [p.effort, p.collaborationMode.settings.reasoning_effort]), [['high', 'high'], ['medium', 'medium']]);
 });
 
 it('/compact during a turn runs when it ends', async () => {
@@ -249,7 +250,7 @@ it('a message to a Codex that is shutting down waits for the next one', async ()
   const { id, thread } = session();
   await codex.send(id, 'go', []);
   fake.draining = true;
-  const sent = codex.send(id, 'and this', []);
+  const sent = codex.send(id, 'and this', [], 'its-id');
   await until('refused', () => fake.calls.some((c) => c.method === 'turn/steer' && c.params.threadId === thread.id));
   fake.end(thread);
   await until('turn over', () => data(id, 'result').length === 1);
@@ -258,14 +259,14 @@ it('a message to a Codex that is shutting down waits for the next one', async ()
   fake = new Fake(); fake.threads = threads;
   await fake.listen();
   await sent;
-  assert.deepEqual(starts(thread).map((p) => p.input[0].text), ['and this']);
+  assert.deepEqual(starts(thread).map((p) => [p.input[0].text, p.clientUserMessageId]), [['and this', 'its-id']]);
   assert.equal(said(id), '');
 });
 
 it('only Relay went away: the turn is followed on, with what it said meanwhile and its approval', async () => {
   const { id, thread } = session('acceptEdits');
   sessions.update(id, { status: 'idle' });
-  const settings = { sandboxPolicy: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' };
+  const settings = { sandboxPolicy: { type: 'workspaceWrite' }, approvalPolicy: 'on-request', approvalsReviewer: 'user' };
   thread.settings = settings;
   thread.turns.push({ id: 'u', status: 'inProgress', items: [{ id: 'm', type: 'agentMessage', text: 'looking' }, { id: 'c', type: 'commandExecution', command: 'x', status: 'inProgress' }] });
   fake.replay = [{ id: 7, method: 'item/commandExecution/requestApproval', params: { threadId: thread.id, command: 'x' } }];
