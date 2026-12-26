@@ -181,6 +181,25 @@ test('a real terminal session, driven from the phone', { skip: !ON && 'set RELAY
   assert.match(left, /apple/);
   assert.doesNotMatch(left, /banana|cherry|damson|elder/, 'the prompts from banana on are gone');
 
+  // A loop and a scheduled job set up there show on the phone, and its Stop ends each while the session is idle, no turn needed.
+  const loops = async () => ((await session(id)).loops as any[]);
+  await api('POST', `/api/sessions/${id}/prompt`, { text: "Call CronCreate with cron '*/30 * * * *', recurring true and prompt 'Reply only: TICK'. Then call ScheduleWakeup with delaySeconds 600, noop false, reason 'test' and prompt '/loop Reply only: PEAR'. Then reply with only: ok" });
+  await until('both on the phone', async () => {
+    const s = await session(id);
+    if (s.waiting?.[0]) await api('POST', `/api/sessions/${id}/approvals/${s.waiting[0]}`, { decision: 'allow' });
+    return s.loops.length === 2;
+  });
+  await idle(id);
+  const turns = async () => (await api('GET', `/api/sessions/${id}/events?limit=500`)).json.events.filter((e: any) => e.type === 'assistant').length;
+  const answers = await turns();
+  for (const l of await loops()) {
+    assert.equal(l.there, 'theirs');
+    assert.equal((await api('POST', `/api/sessions/${id}/loops/${l.id}/stop`, {})).status, 200);
+  }
+  await until('both ended', async () => !(await loops()).length);
+  assert.equal(await turns(), answers);
+  assert.doesNotMatch(await said(id), /couldn't stop it/);
+
   // Plan mode picked on the phone: the terminal switches (the mod runs /plan), and its report keeps the phone on plan.
   assert.equal((await api('PATCH', `/api/sessions/${id}`, { permission_mode: 'plan' })).status, 200);
   await until('plan mode in the terminal', () => /plan mode on/i.test(screen.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, ' ')), 30_000);
