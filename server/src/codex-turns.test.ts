@@ -69,7 +69,7 @@ class Fake {
       case 'account/rateLimits/read': return this.limits;
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
-      case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
+      case 'thread/resume': if (p.config) t!.terminals = []; return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
       case 'thread/turns/list': return { data: t!.turns.slice(-p.limit).reverse(), nextCursor: null };
       case 'thread/compact/start': case 'turn/start': {
         const turn: Turn = { id: randomUUID(), status: 'pending', items: p.input ? [{ id: randomUUID(), type: 'userMessage', clientId: p.clientUserMessageId }] : [] };

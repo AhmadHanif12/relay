@@ -154,7 +154,9 @@ const baseOf = (s: Pick<Session, 'cwd' | 'model' | 'permission_mode'>) => {
   return { cwd: s.cwd, runtimeWorkspaceRoots: [s.cwd], model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
 };
 /** Codex lets one process at a time have a thread open. Its refusal, in words that say what to do. */
-const resume = (rpc: Rpc, params: object) => rpc.call('thread/resume', { ...params, excludeTurns: true }).catch((e: Error) => {
+const resume = async (rpc: Rpc, { config, ...params }: { threadId: string; config?: object }) => rpc.call('thread/resume', { ...params, excludeTurns: true,
+  // Given a config, Codex loads a thread it already has afresh, which ends the commands left running in it.
+  ...(config && !(await loadedIds(rpc)).includes(params.threadId) && { config }) }).catch((e: Error) => {
   if (!/active writer/i.test(e.message)) throw e;
   throw Object.assign(new Error('This conversation is still open in Codex somewhere else on this computer. Close it there, wait about two minutes (Codex keeps it a little longer), then try again.'), { statusCode: 409 });
 });
@@ -380,6 +382,11 @@ async function terminate(rpc: Rpc, threadIds: string[], which: (c: { itemId: str
 
 /** The thread and its sub-agents', as far as Codex has them loaded (only those can be running). */
 async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
+  const all = (await Promise.all((await loadedIds(rpc)).map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter(Boolean);
+  const tree = all.find((x) => x.id === root)?.sessionId ?? root; // shared by a thread and its sub-agents
+  return all.filter((x) => x.id === root || (x.parentThreadId && x.sessionId === tree));
+}
+async function loadedIds(rpc: Rpc): Promise<string[]> {
   const ids: string[] = [];
   let cursor: string | null = null;
   do {
@@ -387,9 +394,7 @@ async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
     ids.push(...(page.data ?? []));
     cursor = page.nextCursor ?? null;
   } while (cursor);
-  const all = (await Promise.all(ids.map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter(Boolean);
-  const tree = all.find((x) => x.id === root)?.sessionId ?? root; // shared by a thread and its sub-agents
-  return all.filter((x) => x.id === root || (x.parentThreadId && x.sessionId === tree));
+  return ids;
 }
 
 export async function interrupt(sessionId: string) {
