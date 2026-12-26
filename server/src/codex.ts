@@ -11,7 +11,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
-import { sessions, dir as dataDir, uploadPath, type Session } from './db.js';
+import { db, sessions, dir as dataDir, uploadPath, type Session } from './db.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
@@ -102,11 +102,12 @@ async function open(): Promise<Rpc> {
 }
 
 // ---------------------------------------------------------------- threads
-type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
+type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string>;
+  effort?: string | null; plan?: string };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
 const asks = new Map<unknown, string>();             // JSON-RPC request id -> Relay approval id
-const planAsks = new Map<string, string>();          // sessionId -> the "plan ready" card waiting after a plan-mode turn
+const cards = new Map<string, string>();             // Relay approval id -> sessionId: cards answered with a message (a plan, an async question)
 
 const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk_session_id; return t ? threads.get(t) : undefined; };
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
@@ -124,7 +125,7 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
       : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then((r) => {
       if (!s.sdk_session_id) sessions.update(s.id, { sdk_session_id: r.thread.id });
-      return track(s.id, r.thread.id);
+      return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort });
     }).finally(() => loading.delete(s.id));
     loading.set(s.id, p);
   }
@@ -139,10 +140,8 @@ export function track(sessionId: string, threadId: string): Thread {
 }
 
 /** Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown. */
-export async function send(sessionId: string, text: string, images: Image[]) {
-  // A new message answers a waiting "plan ready" card by moving on: it expires.
-  const plan = planAsks.get(sessionId);
-  if (plan) { planAsks.delete(sessionId); cancelAsk(plan); }
+export async function send(sessionId: string, text: string, images: Image[], clientUserMessageId: string = randomUUID()) {
+  dropCards(sessionId); // a new message answers a waiting plan or question by moving on
   try {
     const s = sessions.get(sessionId);
     if (!s) return;
@@ -158,14 +157,16 @@ export async function send(sessionId: string, text: string, images: Image[]) {
       ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
       ...picked.map((k) => ({ type: 'skill', name: k.name, path: k.path })),
     ];
-    const clientUserMessageId = randomUUID();
     t.mine.add(clientUserMessageId);
     if (t.turnId) {
       try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: t.turnId, clientUserMessageId }); return; }
       catch { /* the turn ended meanwhile: start a new one */ }
     }
     const { sandboxPolicy, approvalPolicy } = policy(s.permission_mode);
-    const r = await rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, ...(s.effort ? { effort: s.effort } : {}) });
+    // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
+    // mode it is; its settings win over model and effort (null there would drop the effort set in the user's Codex config).
+    const collaborationMode = { mode: s.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: s.model, reasoning_effort: s.effort ?? t.effort ?? null, developer_instructions: null } };
+    const r = await rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, collaborationMode, ...(s.effort ? { effort: s.effort } : {}) });
     t.turnId ??= r.turn?.id;
   } catch (e) {
     emit(sessionId, 'relay_error', { message: (e as Error).message });
@@ -203,31 +204,37 @@ export async function commands(cwd: string): Promise<Command[]> {
 }
 
 /**
- * Takes the thread back to just before the turn that `text` started (`later`: how many later prompts say the same, so
- * a repeated prompt is counted from the end). Relay's prompts reach Codex with notes around them: containing is enough.
+ * Takes the thread back to just before the turn that a prompt started, found by the id it was sent with (`cid`). Prompts
+ * from before Relay kept that id go by their exact text: `alike` = prompts in the chat saying the same, `later` = those
+ * after this one. Then every one of them must have started a turn, else one was steered and counting could cut the wrong turn.
  * false = no turn starts with it (sent mid-turn, steered into another). Codex keeps no file backups: history only.
  */
-export async function rewindTo(sessionId: string, text: string, later: number): Promise<boolean> {
+export async function rewindTo(sessionId: string, p: { cid?: string; text: string; later: number; alike: number }): Promise<boolean> {
   const s = sessions.get(sessionId);
   if (!s) return false;
   const rpc = await connect();
   const t = await load(rpc, s);
-  const want = text.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1'); // tagged sessions reach Codex as @title
-  let cursor: string | null = null, skip = later;
+  const want = p.text.replace(/@\[([^\]\n]{1,120})\]\(session:[0-9a-f-]{36}\)/g, '@$1').trim(); // tagged sessions reach Codex as @title
+  // Without what Relay puts around a prompt (runner.ts takeNotes, withMentions; attach.ts withFiles).
+  const bare = (x: string) => x.replace(/^\[Relay: [^]*?\]\n\n/, '').replace(/(^|\n\n)(\[Files from my phone, |<relay_context>\n)[^]*$/, '').trim();
+  const found: string[] = []; // turn ids, newest first
+  let cursor: string | null = null;
   do {
     const page: any = await rpc.call('thread/turns/list', { threadId: t.threadId, cursor, limit: 50, sortDirection: 'desc', itemsView: 'summary' });
     for (const turn of page.data ?? []) {
       const first = turn.items?.find((i: any) => i.type === 'userMessage');
       if (!first) continue;
       const said = (first.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n').trim();
-      if (!(said === want || (want && said.includes(want))) || skip-- > 0) continue;
-      // ponytail: thread/revert only (current Codex); threads from before paginated history can't be rewound.
-      await rpc.call('thread/revert', { threadId: t.threadId, beforeTurnId: turn.id });
-      return true;
+      if (p.cid ? first.clientId === p.cid || first.id === p.cid : said === want || bare(said) === want) found.push(turn.id);
     }
     cursor = page.nextCursor ?? null;
-  } while (cursor);
-  return false;
+  } while (cursor && !(p.cid && found.length));
+  if (!found.length) return false;
+  if (!p.cid && found.length !== p.alike) throw new Error("the same message was sent more than once, and Relay can't tell which one this is");
+  // ponytail: thread/revert only (current Codex); threads from before paginated history can't be rewound.
+  await rpc.call('thread/revert', { threadId: t.threadId, beforeTurnId: found[p.cid ? 0 : p.later] });
+  dropCards(sessionId); // a plan or question from the part that's gone
+  return true;
 }
 
 export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean };
@@ -283,7 +290,7 @@ function use(t: Thread, item: any) {
 
 function started(t: Thread, item: any) {
   t.items.set(item.id, item);
-  if (item.type === 'agentMessage') partial(t.sessionId, { type: 'message_start' });
+  if (item.type === 'agentMessage' || item.type === 'plan') partial(t.sessionId, { type: 'message_start' });
   else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
   else use(t, item);
 }
@@ -295,11 +302,17 @@ function completed(t: Thread, item: any) {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
       // Typed on another client attached to this thread (a laptop running `codex --remote`).
       const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
-      if (text) emit(t.sessionId, 'relay_prompt', { text, from: 'user' });
+      dropCards(t.sessionId);
+      if (text) emit(t.sessionId, 'relay_prompt', { text, from: 'user', cid: item.clientId ?? item.id });
       return;
     }
     case 'agentMessage':
       if (item.text?.trim()) { t.lastText = item.text; assistant(t, [{ type: 'text', text: item.text }]); }
+      // Asked without waiting: the turn ends, or carries on meanwhile. The answer goes back as a message.
+      if (item.questions?.length) card(t.sessionId, 'AskUserQuestion', { questions: item.questions.map((q: any) => ({ question: q.title, header: '', multiSelect: false, options: (q.options ?? []).map((label: string) => ({ label })) })) });
+      return;
+    case 'plan': // plan mode's answer; the card comes when the turn ends
+      if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }
       return;
     case 'commandExecution':
       use(t, item);
@@ -337,22 +350,40 @@ function finish(t: Thread, turn: any) {
   const usage = turnUsage(t.usage?.total, t.usageAtStart);
   emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
-  const planned = turn.status === 'completed' && sessions.get(t.sessionId)?.permission_mode === 'plan' ? t.lastText?.trim() : undefined;
+  const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   turnEnded(t.sessionId, t.lastText, failed);
-  t.lastText = undefined;
-  if (planned) offerPlan(t.sessionId, planned);
+  t.lastText = t.plan = undefined;
+  if (planned) card(t.sessionId, 'ExitPlanMode', { plan: planned });
 }
 
-/** Codex has no ExitPlanMode tool: after a plan-mode turn, its answer becomes the same "plan ready" card Claude's gets. */
-function offerPlan(sessionId: string, plan: string) {
-  planAsks.set(sessionId, ask(sessionId, 'ExitPlanMode', { plan }, false, (a) => {
-    planAsks.delete(sessionId);
+/** A card answered with a message, as Codex isn't waiting for a reply: its plan (the same "plan ready" card Claude's
+ *  gets) or a question it asked in passing. id: one from before a restart, still in the chat. */
+function card(sessionId: string, tool: string, input: Record<string, any>, id?: string) {
+  const aid = ask(sessionId, tool, { ...input, async: true }, false, (a) => {
+    cards.delete(aid);
+    if (tool === 'AskUserQuestion') {
+      const said = a.decision === 'deny' ? [] : input.questions.map((q: any) => a.answers?.[q.question]?.trim() && `${q.question}\n${a.answers[q.question].trim()}`).filter(Boolean);
+      if (said.length) sendPrompt(sessionId, said.join('\n\n'));
+      return;
+    }
     if (a.decision === 'deny') { if (a.message?.trim()) sendPrompt(sessionId, a.message.trim()); return; } // keep planning, with the user's notes
     const mode = a.mode && a.mode !== 'plan' ? a.mode : 'acceptEdits';
     sessions.update(sessionId, { permission_mode: mode });
     emit(sessionId, 'relay_settings', { permission_mode: mode });
     sendPrompt(sessionId, 'The plan is approved. Go ahead and implement it.');
-  }));
+  }, id);
+  cards.set(aid, sessionId);
+}
+function dropCards(sessionId: string) {
+  for (const [aid, sid] of cards) if (sid === sessionId) { cards.delete(aid); cancelAsk(aid); }
+}
+
+/** At startup: the cards still open when Relay stopped can be answered again (nothing in Codex waits on them). */
+export function restoreCards() {
+  const open = db.prepare(`SELECT e.session_id AS sid, e.json FROM sessions s JOIN events e ON e.session_id = s.id AND e.type = 'relay_approval'
+    WHERE s.agent = 'codex' AND s.archived = 0 AND json_extract(e.json, '$.input.async') = 1 AND NOT EXISTS (SELECT 1 FROM events x WHERE x.session_id = s.id AND x.seq > e.seq
+      AND (x.type IN ('relay_prompt', 'relay_rewind') OR (x.type = 'relay_approval_result' AND json_extract(x.json, '$.id') = json_extract(e.json, '$.id'))))`).all() as { sid: string; json: string }[];
+  for (const r of open) { const d = JSON.parse(r.json); card(r.sid, d.tool, d.input, d.id); }
 }
 
 export function onNotify(method: string, p: any) {
@@ -361,10 +392,11 @@ export function onNotify(method: string, p: any) {
   if (!t) return;
   switch (method) {
     case 'turn/started':
-      t.turnId = p.turn?.id; t.lastText = undefined; t.usageAtStart = t.usage?.total;
+      t.turnId = p.turn?.id; t.lastText = t.plan = undefined; t.usageAtStart = t.usage?.total;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
       return;
     case 'item/started': return started(t, p.item);
+    case 'item/plan/delta':
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
     case 'item/completed': return completed(t, p.item);
     case 'thread/tokenUsage/updated': t.usage = p.tokenUsage; return;

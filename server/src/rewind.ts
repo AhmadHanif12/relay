@@ -30,12 +30,14 @@ const rawText = (m: any): string => { const c = m?.content; return typeof c === 
 const promptOf = (m: { type: string; message: unknown }) =>
   m.type === 'user' ? (transcriptEvents(JSON.stringify({ type: 'user', message: m.message }), '').find((e) => e.type === 'relay_prompt')?.data.text as string | undefined) : undefined;
 
+const sameText = (rows: { json: string }[], text: string) => rows.filter((r) => String(JSON.parse(r.json).text ?? '').trim() === text).length;
 /** The prompt at `seq` in Relay's log, and how many later prompts say the same (to count back from the end). */
 function promptRow(sessionId: string, seq: number) {
   const mine = unrewound(sessionId, q.prompts.all(sessionId, seq) as { seq: number; json: string }[]);
   if (mine[0]?.seq !== seq) fail(404, 'No such prompt');
-  const text = String(JSON.parse(mine[0].json).text ?? '').trim();
-  return { text, later: mine.slice(1).filter((r) => String(JSON.parse(r.json).text ?? '').trim() === text).length };
+  const { text: said, cid } = JSON.parse(mine[0].json) as { text?: string; cid?: string }; // cid: the id Codex has it under
+  const text = String(said ?? '').trim();
+  return { text, cid, later: sameText(mine.slice(1), text) };
 }
 
 /**
@@ -124,8 +126,9 @@ export async function rewind(sessionId: string, seq: number, code: boolean, r: R
   if (r.running(sessionId)) fail(409, `${s.agent === 'codex' ? 'Codex' : 'Claude'} is working: stop it first`);
   if (s.agent === 'codex') {
     if (code) fail(400, "Codex keeps no copies of the files it edits: rewind the conversation only");
-    const { text, later } = promptRow(sessionId, seq);
-    const found = await codex.rewindTo(sessionId, text, later).catch((e: Error) =>
+    const { text, later, cid } = promptRow(sessionId, seq);
+    const alike = sameText(unrewound(sessionId, q.prompts.all(sessionId, 0) as { seq: number; json: string }[]), text);
+    const found = await codex.rewindTo(sessionId, { text, later, cid, alike }).catch((e: Error) =>
       fail(409, /paginated/.test(e.message) ? 'This conversation was started by an older Codex, which can\'t rewind it' : `Codex couldn't rewind: ${e.message}`));
     if (!found) fail(409, "Couldn't find that prompt in the conversation (a prompt sent mid-turn can't be rewound to)");
     r.emit(sessionId, 'relay_rewind', { from: seq, at: null, text });
