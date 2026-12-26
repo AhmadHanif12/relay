@@ -465,7 +465,7 @@ async function follow(sessionId: string): Promise<boolean> {
       if (item.type === 'userMessage') continue;
       const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
       if (said.has(text ?? (item.type === 'reasoning' ? thought(item) : item.id))) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
-      if (item.status === 'inProgress') started(t, item); else completed(t, item);
+      if (item.status === 'inProgress' || (runs && item.type === 'sleep' && !item.completedAtMs)) started(t, item); else completed(t, item);
     }
     if (runs) setRunning(sessionId); else finish(t, turn);
     return true;
@@ -699,6 +699,16 @@ export function patchCard(changes: Change[]): { name: string; input: Record<stri
   return { name: 'MultiEdit', input: { file_path, edits: changes.map((x) => patchInput([x])) }, reason: `${changes.length} files, in this order: ${changes.map(changeLine).join('; ')}` };
 }
 
+const span = (ms: number) => {
+  const min = Math.round(ms / 60_000);
+  return ms < 60_000 ? `${Math.round(ms / 1000)} s` : [min >= 60 && `${Math.floor(min / 60)} h`, min % 60 && `${min % 60} min`].filter(Boolean).join(' ');
+};
+/** Until when Codex waits, by this computer's clock; for how long too, as the phone's may be another time zone. */
+export function waitsUntil(item: { startedAtMs?: number | null; durationMs: number }, now = Date.now()) {
+  const end = new Date((item.startedAtMs ?? now) + item.durationMs);
+  const day = end.toDateString() !== new Date(now).toDateString() && { weekday: 'short', day: 'numeric', month: 'short' } as const;
+  return `until ${end.toLocaleString('en-GB', { ...day, hour: '2-digit', minute: '2-digit' })} (${span(item.durationMs)})`;
+}
 const thought = (item: any) => (item.summary ?? []).filter((x: string) => x.trim()).join('\n\n');
 
 /** tool_use blocks for a Codex item, once per item. */
@@ -711,6 +721,7 @@ function use(t: Thread, item: any) {
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
   else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query || item.action?.query || item.action?.queries?.join(', ') || item.action?.url || item.results?.[0]?.url || '' })];
   else if (item.type === 'imageView') blocks = [block(item.id, 'Read', { file_path: item.path })];
+  else if (item.type === 'sleep') blocks = [block(item.id, 'Wait', { description: waitsUntil(item) })];
   else if (item.type === 'imageGeneration') blocks = [block(item.id, 'GenerateImage', {})];
   else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') blocks = [block(item.id, 'Agent', { description: String(item.prompt ?? '').split('\n')[0].slice(0, 200), prompt: item.prompt ?? '' })];
   else if (item.type === 'subAgentActivity' && item.kind === 'started') blocks = [block(item.id, 'Agent', { description: item.agentPath ?? '' })];
@@ -805,6 +816,10 @@ function completed(t: Thread, item: any) {
     case 'reasoning':
       if (thought(item)) assistant(t, [{ type: 'thinking', thinking: thought(item) }]);
       return;
+    case 'sleep':
+      use(t, item);
+      t.items.delete(item.id);
+      return toolResult(t, item.id, `Waited ${span(item.startedAtMs && item.completedAtMs ? item.completedAtMs - item.startedAtMs : item.durationMs)}`, false); // a message can wake it early
     case 'plan': // plan mode's answer; the card comes when the turn ends
       if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }
       return;
@@ -857,6 +872,7 @@ const turnUsageBase = (u: any) => Object.fromEntries(['inputTokens', 'cachedInpu
 
 function finish(t: Thread, turn: any) {
   t.turnId = undefined; t.done = turn.id; t.reviewing = false;
+  for (const i of t.items.values()) if (i.type === 'sleep') toolResult(t, i.id, 'Stopped waiting', false); // Codex doesn't say when a stop ends one
   forgetDone(t);
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });

@@ -312,6 +312,23 @@ test('thinking shows as Claude\'s does, unless it is empty; a sub-agent\'s stays
     [{ type: 'thinking', thinking: '**Plan**\n\nLook first.' }]);
 });
 
+test('a wait has a row that says until when, done when it is over or stopped', () => {
+  const { id, threadId } = session(), at = new Date(2026, 0, 5, 14, 0).getTime();
+  assert.equal(codex.waitsUntil({ startedAtMs: at, durationMs: 125 * 60_000 }, at), 'until 16:05 (2 h 5 min)');
+  assert.equal(codex.waitsUntil({ startedAtMs: at, durationMs: 45_000 }, at), 'until 14:00 (45 s)');
+  assert.match(codex.waitsUntil({ startedAtMs: at, durationMs: 24 * 3600_000 }, at), /^until Tue,? 6 Jan,? (at )?14:00 \(24 h\)$/);
+  onNotify('turn/started', { threadId, turn: { id: 't' } });
+  const wait = (n: string) => ({ id: n, type: 'sleep', durationMs: 1800_000, startedAtMs: at });
+  onNotify('item/started', { threadId, turnId: 't', item: wait('s1') });
+  assert.match(JSON.stringify(last(id, 'assistant').message.content), /"id":"s1","name":"Wait","input":\{"description":"until .*\(30 min\)"/);
+  assert.equal(last(id, 'user'), undefined);
+  onNotify('item/completed', { threadId, turnId: 't', item: { ...wait('s1'), completedAtMs: at + 60_000 } }); // woken by a message
+  assert.equal(last(id, 'user').message.content[0].content, 'Waited 1 min');
+  onNotify('item/started', { threadId, turnId: 't', item: wait('s2') });
+  onNotify('turn/completed', { threadId, turn: { id: 't', status: 'interrupted' } });
+  assert.deepEqual(log(id).filter((e) => e.type === 'user').map((e) => (e.data as any).message.content[0].tool_use_id), ['s1', 's2']);
+});
+
 test('a web search gets its row with its query and results; viewed and generated images show as pictures', () => {
   const { id, threadId } = session();
   const both = (start: object, end: object) => {

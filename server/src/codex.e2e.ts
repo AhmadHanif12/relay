@@ -1,5 +1,6 @@
 // End to end: a throwaway Relay (own data dir and port) running real Codex sessions, driven through Relay's HTTP API
-// as the phone would: the / menu lists Codex's skills, picking one runs it, and rewind drops a turn. Costs a few calls on
+// as the phone would: the / menu lists Codex's skills, picking one runs it, rewind drops a turn, /review reviews,
+// a wait has its row and names go both ways. Costs a few calls on
 // the cheapest Codex model; opt-in:
 //   RELAY_E2E=1 npm run test:e2e        (CODEX_BIN / CODEX_HOME pick another Codex install or login)
 import { test, after } from 'node:test';
@@ -91,6 +92,39 @@ test('Codex: skills in the / menu run, and rewind drops a turn', { skip: !ON && 
   assert.doesNotMatch(words, /BANANA/i);
 
   assert.match(await ask('/fruit-word'), /PINEAPPLE-42/);
+
+  // Its own review: started by /review, its findings the answer, nothing of what it asks its reviewer in the chat. Stop ends one.
+  const events = async (): Promise<any[]> => (await api('GET', `/api/sessions/${id}/events?limit=500`)).json.events;
+  const session = async () => (await api('GET', `/api/sessions/${id}`)).json;
+  execFileSync('git', ['init', '-q'], { cwd: work });
+  writeFileSync(join(work, 'sum.js'), 'export const sum = (a, b) => a - b; // adds a and b\n');
+  const shown = (await events()).filter((e) => e.type === 'relay_prompt').length;
+  assert.match(await ask('/review sum.js: does it do what its comment says?'), /add|subtract/i);
+  assert.equal((await events()).filter((e) => e.type === 'relay_prompt').length, shown + 1);
+  assert.equal((await session()).status, 'idle');
+  const n = (await results()).length;
+  await api('POST', `/api/sessions/${id}/prompt`, { text: '/review' });
+  await until('second review begun', async () => (await events()).filter((e) => JSON.stringify(e.data).includes('Review started')).length === 2);
+  assert.equal((await api('POST', `/api/sessions/${id}/interrupt`)).status, 200);
+  assert.equal((await until('stopped', async () => (await results())[n], 15_000)).data.subtype, 'error_during_execution');
+
+  // A wait says until when. Renamed on a laptop meanwhile: the phone shows it.
+  const waited = ask('Use your clock.sleep tool to wait 4 seconds, then reply ok.');
+  const row = await until('the wait', async () => (await events()).flatMap((e) => (e.type === 'assistant' ? e.data.message.content : [])).find((b: any) => b.name === 'Wait'));
+  assert.match(row.input.description, /^until .*\(4 s\)$/);
+  const laptop = new WebSocket(`ws+unix://${join(data, 'codex.sock')}:/`);
+  await new Promise((r) => laptop.once('open', r));
+  laptop.send(JSON.stringify({ id: 1, method: 'initialize', params: { clientInfo: { name: 'laptop', title: 'Laptop', version: '1' }, capabilities: { experimentalApi: true } } }));
+  await new Promise((r) => laptop.once('message', r));
+  laptop.send(JSON.stringify({ method: 'initialized' }));
+  laptop.send(JSON.stringify({ id: 2, method: 'thread/name/set', params: { threadId: (await session()).sdk_session_id, name: 'Named on the laptop' } }));
+  await until('the new name', async () => (await session()).title === 'Named on the laptop', 10_000);
+  laptop.close();
+  await waited;
+  assert.ok((await events()).some((e) => e.type === 'user' && JSON.stringify(e.data).includes('Waited 4 s')));
+  assert.equal((await api('PATCH', `/api/sessions/${id}`, { title: 'Named on the phone' })).status, 200);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal((await session()).title, 'Named on the phone');
 
   // A command's output shows while it runs, before its result. Not tick-1: Codex never sends what came before it announced the command.
   const seen: string[] = [];
