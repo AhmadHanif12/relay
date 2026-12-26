@@ -110,9 +110,13 @@ export function outputOf(path: string, bytes = 2_000_000) {
   const lines = text.split('\n').filter(Boolean);
   const isJsonl = lines.length > 0 && lines.slice(0, 3).every((l) => l.startsWith('{'));
   if (!isJsonl) return { kind: 'text' as const, text, size, truncated };
+  return { kind: 'transcript' as const, entries: entriesOf(lines.flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } })), size, truncated };
+}
+
+/** An agent's messages as readable entries. */
+export function entriesOf(messages: any[]) {
   const entries: { role: 'user' | 'assistant' | 'tool' | 'result'; text: string; tool?: string }[] = [];
-  for (const l of lines) {
-    let m: any; try { m = JSON.parse(l); } catch { continue; }
+  for (const m of messages) {
     // Only the conversation: agent transcripts also hold api-request/attachment lines (system prompt, hook and
     // MCP notices) that aren't the agent's work.
     if ((m.type !== 'user' && m.type !== 'assistant') || m.isMeta) continue;
@@ -130,5 +134,5 @@ export function outputOf(path: string, bytes = 2_000_000) {
       }
     }
   }
-  return { kind: 'transcript' as const, entries, size, truncated };
+  return entries;
 }

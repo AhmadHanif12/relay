@@ -362,7 +362,8 @@ app.get('/api/sessions/:id/tasks', async (req, reply) => {
   if (!s) return reply.code(404).send({ error: 'not found' });
   const live = isLive(id);
   // A terminal or the desktop app holding the session keeps its background work going (its events come from the transcript).
-  const ev = tasksOf(id, live || (!!s.sdk_session_id && heldOnComputer(s.sdk_session_id)));
+  // Codex's are followed for as long as they run, loaded or not.
+  const ev = tasksOf(id, live || s.agent === 'codex' || (!!s.sdk_session_id && heldOnComputer(s.sdk_session_id)));
   // Relay's own CLI reports its tasks as events; anything else running the session only leaves files.
   return withFileTasks(ev, s.sdk_session_id, !live && !!s.sdk_session_id && (await openElsewhere()).has(s.sdk_session_id), live);
 });
@@ -398,7 +399,7 @@ app.post('/api/sessions/:id/workflows/:wid/resume', async (req, reply) => {
 app.get('/api/sessions/:id/tasks/:tid/output', async (req, reply) => {
   const { id, tid } = req.params as { id: string; tid: string };
   const s = sessions.get(id);
-  const out = s && (taskOutput(id, tid) || (s.sdk_session_id && await fileTaskOutput(s.sdk_session_id, tid)));
+  const out = s?.agent === 'codex' ? codex.taskOutput(id, tid) : s && (taskOutput(id, tid) || (s.sdk_session_id && await fileTaskOutput(s.sdk_session_id, tid)));
   return out || reply.code(404).send({ error: 'no output (yet)' });
 });
 
@@ -457,7 +458,7 @@ app.get('/api/sessions', async () => {
   return Promise.all(sessions.list().map(async (s) => {
     const live = isLive(s.id);
     // Not run by Relay right now: count work a terminal or the desktop app has going (recent files only, see watch.ts).
-    const out = live || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
+    const out = live || s.agent === 'codex' || !s.sdk_session_id ? null : await runningOutside(s.sdk_session_id, held.has(s.sdk_session_id));
     // Background commands and agents the computer reported in its transcript (files only cover agents and workflows).
     if (out && held.has(s.sdk_session_id!)) for (const t of tasksOf(s.id))
       if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
@@ -835,7 +836,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
 // What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => limit.start());
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); void codex.regainAll(); });
 ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
