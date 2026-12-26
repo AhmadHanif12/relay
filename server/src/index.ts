@@ -16,6 +16,7 @@ import { saveUpload, attached, MAX_FILES, MAX_TOTAL } from './attach.js';
 import { resumeCutOff, keepSaving, restoreKept, dropLost, stopLostTasks, renamedOnPhone, sendPrompt, interrupt, removeTree, subscribe, isLive, applySettings, contextUsage, waitingOn, answerApproval, stopTask, subscribeNotices, saveImages, uploadPath, IMAGE_TYPES, type Answer, btw, type BtwTurn, syncOutside, emit, secondOpinion, noteForAgent, bgTasks, bgWorkflows, closeOwn } from './runner.js';
 import { promptsOf, rewind } from './rewind.js';
 import { status as gitStatus, repoRoot, safePath, fileDiff, revert, commitTurn, commitAll, SHA, type FileChange } from './git.js';
+import * as ship from './ship.js';
 import * as preview from './preview.js';
 import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending, supervisedRun } from './drain.js';
@@ -639,6 +640,39 @@ app.post('/api/git/commit', async (req) => {
   return { commit: await commitAll(root, message) };
 });
 
+// Push, pull request, CI (ship.ts). The bodies name what the user saw; ship.ts checks it's still so.
+const shipRoot = async (dir: unknown) => { const d = gitDir(dir), root = d && await repoRoot(d); if (!root) throw bad('not a git repository under home'); return root; };
+app.get('/api/git/push', async (req) => ship.target(await shipRoot((req.query as { dir?: unknown }).dir)));
+app.get('/api/git/pr', async (req) => ship.prInfo(await shipRoot((req.query as { dir?: unknown }).dir)));
+app.get('/api/git/branch', async (req) => { const q = req.query as { dir?: unknown; base?: unknown }; return ship.branchChanges(await shipRoot(q.dir), q.base); });
+app.post('/api/git/push', async (req) => {
+  const b = (req.body ?? {}) as ship.Confirmed & { dir?: unknown; session?: unknown }, root = await shipRoot(b.dir);
+  const t = await ship.push(root, b);
+  if (typeof b.session === 'string' && sessions.get(b.session)) {
+    noteForAgent(b.session, `The user pushed branch ${t.branch} (${t.head.slice(0, 7)}) to ${t.remote}.`);
+    void ship.followPush(b.session, root, t); // not awaited: it asks GitHub
+  }
+  return { remote: t.remote, branch: t.branch, head: t.head };
+});
+app.post('/api/git/pr', async (req) => {
+  const b = (req.body ?? {}) as ship.Confirmed & { dir?: unknown; session?: unknown }, root = await shipRoot(b.dir);
+  const { pr, existing, w } = await ship.createPr(root, b);
+  if (!existing && typeof b.session === 'string' && sessions.get(b.session)) {
+    noteForAgent(b.session, `The user opened pull request #${pr.number} from branch ${w.t.branch}: ${pr.url}`);
+    ship.follow(b.session, root, w.repo, w.t, pr);
+  }
+  return { pr, existing };
+});
+app.post('/api/sessions/:id/checks/:seq/fix', async (req) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  if (!sessions.get(id) || !Number.isInteger(Number(seq))) throw bad('not found', 404);
+  const text = await ship.fixPrompt(id, Number(seq));
+  await syncOutside(id);
+  emit(id, 'relay_checks_sent', { seq: Number(seq) });
+  sendPrompt(id, text); // or to the computer, when it's open there
+  return { ok: true };
+});
+
 const fileList = (p: string[]) => (p.length > 10 ? `${p.length} files` : p.join(', '));
 
 /** The relay_changes event at `seq`, still open (not reverted or committed). */
@@ -786,6 +820,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
 void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
+ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
 startAwake((m) => app.log.warn(m));

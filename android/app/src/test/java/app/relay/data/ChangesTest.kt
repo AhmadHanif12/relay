@@ -37,6 +37,17 @@ class ChangesTest {
         assertEquals("2+ files changed · +3 −1", changesLine(a.c.files.take(2), truncated = true))
     }
 
+    @Test fun reducesChecks() {
+        val items = toItems(listOf(
+            ev(1, "relay_checks", """{"repo":{"host":"github.com","owner":"a","name":"b"},"branch":"x","sha":"abc1234f","pr":7,"url":"https://github.com/a/b/pull/7","ok":false,"failed":["CI / test"],"total":2}"""),
+            ev(2, "relay_checks_sent", """{"seq":1}"""),
+            ev(3, "relay_checks", """{"branch":"x","sha":"def","url":"https://x","ok":true,"failed":[],"total":2}"""),
+        ))
+        assertEquals(listOf(ChatItem.Checks(1, "x", "abc1234f", 7, "https://github.com/a/b/pull/7", false, listOf("CI / test"), sent = true),
+            ChatItem.Checks(3, "x", "def", null, "https://x", true, emptyList())), items)
+        assertEquals("1 of 3 checks failed, 1 running", checksLine(PrChecks(3, 1, listOf("a"))))
+    }
+
     @Test fun parsesGitStatus() {
         val g = json.decodeFromString<GitStatus>("""{"root":"/r","branch":"main","head":"abc","worktrees":[
             {"path":"/r","branch":"main","current":true},{"path":"/r/.wt/x","branch":null,"current":false}],

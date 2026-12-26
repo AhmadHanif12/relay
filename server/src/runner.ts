@@ -54,7 +54,7 @@ export const partial = (sessionId: string, data: unknown) => listeners.get(sessi
 export type Notice =
   | { kind: 'approval'; sessionId: string; title: string; approvalId: string; tool: string; summary: string; canAlways: boolean; simple: boolean }
   | { kind: 'approval_done'; sessionId: string; approvalId: string }
-  | { kind: 'done'; sessionId: string; title: string; preview: string; error: boolean };
+  | { kind: 'done'; sessionId: string; title: string; preview: string; error: boolean; checks?: boolean }; // checks: CI on a pushed branch, not a turn
 const noticeListeners = new Set<(n: Notice) => void>();
 
 export function subscribeNotices(fn: (n: Notice) => void) {
@@ -63,7 +63,7 @@ export function subscribeNotices(fn: (n: Notice) => void) {
   for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length, p.reason));
   return () => noticeListeners.delete(fn);
 }
-const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
+export const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
 function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean, reason?: string): Notice {

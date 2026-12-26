@@ -26,7 +26,8 @@ function open(m: Machine, delay = 2000) {
     const n = JSON.parse(e.data);
     if (n.kind === 'approval' && !shown.has(n.approvalId) && (document.hidden || !onScreen(m, n.sessionId))) notify(m, n.sessionId, n.approvalId, n.title, n.summary);
     else if (n.kind === 'approval_done') shown.get(n.approvalId)?.close();
-    else if (n.kind === 'done' && document.hidden) notify(m, n.sessionId, n.sessionId, n.title, n.error ? 'Stopped with an error' : n.preview || 'Finished');
+    else if (n.kind === 'done' && n.checks && (document.hidden || !onScreen(m, n.sessionId))) notify(m, n.sessionId, `${n.sessionId}/checks`, n.title, n.preview);
+    else if (n.kind === 'done' && !n.checks && document.hidden) notify(m, n.sessionId, n.sessionId, n.title, n.error ? 'Stopped with an error' : n.preview || 'Finished');
   };
   ws.onopen = () => { delay = 1000; }; // next retry after a drop waits 2s
   ws.onclose = () => {

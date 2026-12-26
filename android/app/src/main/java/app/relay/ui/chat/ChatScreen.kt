@@ -619,7 +619,7 @@ private fun SettingsSheet(
                 }
             }
             Column(Modifier.fillMaxWidth().card()) {
-                PickerRow("Changes", "", "Uncommitted changes in this repository", onChanges)
+                PickerRow("Changes", "", "Review, commit, push, open a pull request", onChanges)
                 HorizontalDivider(color = Relay.LineSoft)
                 PickerRow("Second opinion", "", "Another agent reviews the latest work", onSecond)
                 HorizontalDivider(color = Relay.LineSoft)
@@ -815,6 +815,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
         is ChatItem.Approval -> ApprovalCard(it, agentName(session?.agent), waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
+        is ChatItem.Checks -> ChecksCard(api, session?.id, it, modifier.entrance(fresh))
         is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
     }
 }
