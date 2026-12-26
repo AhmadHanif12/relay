@@ -16,6 +16,7 @@ import WebSocket from 'ws';
 import type { Command } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { insideRoot, mimeOf } from './fsguard.js';
+import { git } from './git.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
@@ -130,7 +131,8 @@ async function open(): Promise<Rpc> {
 type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string>;
   mode?: string;                              // the mode the running (or last) turn began with; unknown for one begun elsewhere
   next?: { mode?: string; stops: number };    // a turn asked for that Codex hasn't begun
-  began?: () => void; done?: string; compact?: boolean; retrying?: boolean; // done: the last turn that ended
+  began?: () => void; done?: string; later?: string[]; retrying?: boolean; // done: the last turn that ended; later: a /compact or /review waiting for this one to end
+  root?: string; reviewing?: boolean;         // a review's items and end name the turn it was asked for as, not the one it runs as
   effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean;
   output?: Map<string, { raw: string; timer?: NodeJS.Timeout }> }; // what commands still running have printed (the end of it)
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
@@ -177,7 +179,7 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
       // Still running (only Relay went away, or a laptop started it), under the settings it began with.
       const turn = await lastTurn(rpc, old.threadId);
       if (turn?.status !== 'inProgress' || old.done === turn.id) return old;
-      old.turnId ??= turn.id;
+      old.turnId ??= turn.id; old.root ??= turn.rootTurnId;
       old.mode ??= Object.keys(POLICY).find((m) => (POLICY[m].sandboxPolicy as { type: string }).type === r.sandbox?.type && POLICY[m].approvalPolicy === r.approvalPolicy && POLICY[m].approvalsReviewer === r.approvalsReviewer);
       const now = sessions.get(s.id)?.permission_mode;
       if (old.mode && now && stricter(old.mode, now)) await tighten(old);
@@ -228,6 +230,20 @@ export async function send(sessionId: string, text: string, images: Image[], cid
   await inLine(sessionId, () => attempt(sessionId, { text, images, cid, typed }, asOf));
 }
 export type Message = { text: string; images: Image[]; cid: string; typed: boolean };
+/** Codex has calls of its own for these, between turns only: a review asked for during a turn would cut it off. */
+const COMPACT = /^\s*\/compact\s*$/, REVIEW = /^\s*\/review(?:\s+([^]*))?$/;
+/** What /review looks at: by itself, what isn't committed; a branch git knows, the changes against it; a commit, that one;
+ *  anything else is what to look for, in the user's words. */
+async function reviewTarget(cwd: string, arg: string) {
+  if (!arg) return { type: 'uncommittedChanges' };
+  const find = (ref: string) => git(cwd, ['rev-parse', '-q', '--verify', ref]).then((s) => s.trim(), () => '');
+  if (/^[^\s-]\S*$/.test(arg)) {
+    if (await find(`refs/heads/${arg}`) || await find(`refs/remotes/${arg}`)) return { type: 'baseBranch', branch: arg };
+    const sha = await find(`${arg}^{commit}`);
+    if (sha) return { type: 'commit', sha, title: null };
+  }
+  return { type: 'custom', instructions: arg };
+}
 async function attempt(sessionId: string, { text, images, cid, typed }: Message, asOf: number) {
   for (;;) try { return await deliver(sessionId, text, images, cid, typed, asOf); }
   catch (e) {
@@ -247,9 +263,14 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   const t = await load(rpc, s);
   for (const w of general) { general.delete(w); note(sessionId, w); }
   const stopped = () => stopsOf(sessionId) !== asOf;
-  // The apps' "Compact conversation" sends /compact, a Claude Code command; Codex has its own call, between turns only.
-  if (text.trim() === '/compact' && !images.length) {
-    if (t.turnId) { t.compact = true; note(sessionId, 'Codex is working: it compacts the conversation when this turn ends'); return; }
+  const wait = (what: string) => {
+    if (stopped()) return;
+    if (!t.later?.includes(text)) (t.later ??= []).push(text);
+    note(sessionId, `Codex is working: it ${what} when this turn ends`);
+  };
+  // The apps' "Compact conversation" sends /compact, a Claude Code command.
+  if (COMPACT.test(text) && !images.length) {
+    if (t.turnId) return wait('compacts the conversation');
     if (stopped()) return finish(t, { status: 'interrupted' });
     return begin(t, { stops: asOf }, () => rpc.call('thread/compact/start', { threadId: t.threadId }));
   }
@@ -263,7 +284,10 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   ];
   // Codex keeps a thread's last effort when none is sent: "Model default" has to name it.
   const list = await modelList().catch(() => []);
-  t.mine.add(clientUserMessageId);
+  const review = images.length ? null : REVIEW.exec(text);
+  const target = review && await reviewTarget(s.cwd, review[1]?.trim() ?? '');
+  if (review && t.turnId) return wait('starts the review');
+  if (!review) t.mine.add(clientUserMessageId);
   const mode = sessions.get(sessionId)?.permission_mode;
   const turn = t.turnId;
   if (turn && stopped()) return; // it was for the turn being stopped
@@ -288,8 +312,13 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
   // mode it is; its settings win over model and effort.
   const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
-  const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: now.model, runtimeWorkspaceRoots: [now.cwd], approvalPolicy, sandboxPolicy, collaborationMode,
-    approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(effort ? { effort } : {}) });
+  const start = async () => {
+    // summary: what it was thinking, in short. Models that have none leave it out.
+    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', ...(effort ? { effort } : {}) };
+    if (!target) return rpc.call('turn/start', { ...settings, input, clientUserMessageId, runtimeWorkspaceRoots: [now.cwd] });
+    await rpc.call('thread/settings/update', settings); // a review takes the thread's
+    return rpc.call('review/start', { threadId: t.threadId, target });
+  };
   await begin(t, { mode: now.permission_mode, stops: asOf }, () => start().catch((e: Error) => {
     if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
     noReviewer(t, e.message); // not allowed for this account, or a Codex without it
@@ -363,7 +392,7 @@ export async function interrupt(sessionId: string) {
   if (t) await stopTurn(t);
 }
 async function stopTurn(t: Thread) {
-  t.compact = false;
+  t.later = undefined;
   if (await halt(t, false) === 'failed') emit(t.sessionId, 'relay_error', { message: STUCK });
 }
 
@@ -403,7 +432,7 @@ async function leftOver(sessionId: string, log: { type: string; data: any }[], o
   // Up to a turn's end, a rewind, or a restart nothing went on after: over and done with. A message that failed, and said so: only that one.
   const open = after(since, (e) => e.type === 'result' || e.type === 'relay_rewind' || (e.type === 'relay_error' && (e.data.turn_id || (e.data.restart && !e.data.cid))));
   const failed = open.filter((e) => e.type === 'relay_error' && !e.data.restart && e.data.cid).map((e) => e.data.cid);
-  const sent = open.filter((e) => e.type === 'relay_prompt' && e.data.own && (e.data.text.trim() !== '/compact' || e.data.images)).map((e) => e.data).filter((p) => !failed.includes(p.cid));
+  const sent = open.filter((e) => e.type === 'relay_prompt' && e.data.own && (e.data.images || !(COMPACT.test(e.data.text) || REVIEW.test(e.data.text)))).map((e) => e.data).filter((p) => !failed.includes(p.cid));
   const s = sessions.get(sessionId);
   if (!s?.sdk_session_id) return { ok, cut: false, unsent: sent, tries };
   let turns: any[]; // the last one, and those that earlier restarts cut and went on from
@@ -430,13 +459,13 @@ async function follow(sessionId: string): Promise<boolean> {
     // Cut off, or the turn before the one we lost (updated_at: when the prompt set the session running).
     if (!turn || (!runs && (!['completed', 'failed'].includes(turn.status) || (turn.completedAt + 1) * 1000 <= s.updated_at))) return false;
     const log = events.after(sessionId, 0);
-    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
+    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
     for (const i of turn.items ?? []) {
       const item = { ...i, turnId: turn.id };
       if (item.type === 'userMessage') continue;
       const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
-      if (said.has(text ?? item.id)) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
-      if (item.status === 'inProgress') started(t, item); else completed(t, item);
+      if (said.has(text ?? (item.type === 'reasoning' ? thought(item) : item.id))) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
+      if (item.status === 'inProgress' || (runs && item.type === 'sleep' && !item.completedAtMs)) started(t, item); else completed(t, item);
     }
     if (runs) setRunning(sessionId); else finish(t, turn);
     return true;
@@ -464,7 +493,16 @@ export async function quit() {
 const unnamed = new Set<string>();
 export async function rename(sessionId: string, name: string, threadId = sessions.get(sessionId)?.sdk_session_id) {
   if (!conn || !threadId) { unnamed.add(sessionId); return; }
-  await conn.then((rpc) => rpc.call('thread/name/set', { threadId, name })).catch(() => {});
+  const p = conn.then((rpc) => rpc.call('thread/name/set', { threadId, name })).catch(() => {});
+  naming.set(sessionId, p);
+  await p;
+  if (naming.get(sessionId) === p) naming.delete(sessionId);
+}
+const naming = new Map<string, Promise<unknown>>(); // names on their way to Codex: what it says a thread is called meanwhile is older
+/** Renamed in Codex (a laptop on the same thread). */
+function renamed(sessionId: string, name: unknown) {
+  const title = String(name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (title && !naming.has(sessionId) && !unnamed.has(sessionId) && title !== sessions.get(sessionId)?.title) sessions.update(sessionId, { title });
 }
 
 /** A side question: one answer from the model over the thread as it is, mid-turn too. Nothing is added to the thread, and
@@ -506,10 +544,12 @@ type Skill = { name: string; description: string; shortDescription?: string; int
 const skillsIn = async (rpc: Rpc, cwd: string): Promise<Skill[]> =>
   ((await rpc.call('skills/list', { cwds: [cwd] })).data?.[0]?.skills ?? []).filter((k: Skill) => k.enabled);
 
-/** The / menu for a Codex session in `cwd`: its skills (user, repo, system), and /compact (Relay maps it onto Codex's). */
+/** The / menu for a Codex session in `cwd`: its skills (user, repo, system), and /compact and /review (Relay maps them onto Codex's). */
 export async function commands(cwd: string): Promise<Command[]> {
   const list = (await skillsIn(await connect(), cwd)).map((k) => ({ name: k.name, description: k.interface?.shortDescription ?? k.shortDescription ?? k.description, argumentHint: '', builtin: false }));
-  return [...list.sort((a, b) => a.name.localeCompare(b.name)), { name: 'compact', description: 'Summarize the conversation so far to free up context', argumentHint: '', builtin: true }];
+  const own = [{ name: 'compact', description: 'Summarize the conversation so far to free up context', argumentHint: '', builtin: true },
+    { name: 'review', description: "Review what isn't committed yet, a branch, a commit, or what you describe", argumentHint: '[base branch, commit or instructions]', builtin: true }];
+  return [...list.filter((k) => !own.some((o) => o.name === k.name)).sort((a, b) => a.name.localeCompare(b.name)), ...own];
 }
 
 /**
@@ -659,6 +699,18 @@ export function patchCard(changes: Change[]): { name: string; input: Record<stri
   return { name: 'MultiEdit', input: { file_path, edits: changes.map((x) => patchInput([x])) }, reason: `${changes.length} files, in this order: ${changes.map(changeLine).join('; ')}` };
 }
 
+const span = (ms: number) => {
+  const min = Math.round(ms / 60_000);
+  return ms < 60_000 ? `${Math.round(ms / 1000)} s` : [min >= 60 && `${Math.floor(min / 60)} h`, min % 60 && `${min % 60} min`].filter(Boolean).join(' ');
+};
+/** Until when Codex waits, by this computer's clock; for how long too, as the phone's may be another time zone. */
+export function waitsUntil(item: { startedAtMs?: number | null; durationMs: number }, now = Date.now()) {
+  const end = new Date((item.startedAtMs ?? now) + item.durationMs);
+  const day = end.toDateString() !== new Date(now).toDateString() && { weekday: 'short', day: 'numeric', month: 'short' } as const;
+  return `until ${end.toLocaleString('en-GB', { ...day, hour: '2-digit', minute: '2-digit' })} (${span(item.durationMs)})`;
+}
+const thought = (item: any) => (item.summary ?? []).filter((x: string) => x.trim()).join('\n\n');
+
 /** tool_use blocks for a Codex item, once per item. */
 function use(t: Thread, item: any) {
   if (t.used.has(item.id)) return;
@@ -669,6 +721,7 @@ function use(t: Thread, item: any) {
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
   else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query || item.action?.query || item.action?.queries?.join(', ') || item.action?.url || item.results?.[0]?.url || '' })];
   else if (item.type === 'imageView') blocks = [block(item.id, 'Read', { file_path: item.path })];
+  else if (item.type === 'sleep') blocks = [block(item.id, 'Wait', { description: waitsUntil(item) })];
   else if (item.type === 'imageGeneration') blocks = [block(item.id, 'GenerateImage', {})];
   else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') blocks = [block(item.id, 'Agent', { description: String(item.prompt ?? '').split('\n')[0].slice(0, 200), prompt: item.prompt ?? '' })];
   else if (item.type === 'subAgentActivity' && item.kind === 'started') blocks = [block(item.id, 'Agent', { description: item.agentPath ?? '' })];
@@ -728,6 +781,8 @@ function started(t: Thread, item: any) {
   t.items.set(item.id, item);
   if (item.type === 'agentMessage' || item.type === 'plan') partial(t.sessionId, { type: 'message_start' });
   else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
+  else if (item.type === 'enteredReviewMode') { t.reviewing = true; note(t.sessionId, `Review started: ${String(item.review).split('\n')[0].slice(0, 200)}`); }
+  else if (item.type === 'exitedReviewMode') t.reviewing = false; // its result follows as an answer
   else if (item.type !== 'webSearch') use(t, item); // a search's query comes only with its results: its row too
 }
 
@@ -741,6 +796,7 @@ function completed(t: Thread, item: any) {
       return;
     case 'userMessage': {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
+      if (t.reviewing) return; // what Codex asks its reviewer
       // Typed on another client attached to this thread (a laptop running `codex --remote`).
       const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
       const images = saveImages((item.content ?? []).flatMap((c: any) => {
@@ -757,6 +813,13 @@ function completed(t: Thread, item: any) {
       // Asked without waiting: the turn ends, or carries on meanwhile. The answer goes back as a message.
       if (item.questions?.length) card(t.sessionId, 'AskUserQuestion', { questions: item.questions.map((q: any) => ({ question: q.title, header: '', multiSelect: false, options: (q.options ?? []).map((label: string) => ({ label })) })) });
       return;
+    case 'reasoning':
+      if (thought(item)) assistant(t, [{ type: 'thinking', thinking: thought(item) }]);
+      return;
+    case 'sleep':
+      use(t, item);
+      t.items.delete(item.id);
+      return toolResult(t, item.id, `Waited ${span(item.startedAtMs && item.completedAtMs ? item.completedAtMs - item.startedAtMs : item.durationMs)}`, false); // a message can wake it early
     case 'plan': // plan mode's answer; the card comes when the turn ends
       if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }
       return;
@@ -808,7 +871,8 @@ export function turnUsage(now: any, before: any) {
 const turnUsageBase = (u: any) => Object.fromEntries(['inputTokens', 'cachedInputTokens', 'outputTokens'].map((k) => [k, Math.max(0, (u?.total?.[k] ?? 0) - (u?.last?.[k] ?? 0))]));
 
 function finish(t: Thread, turn: any) {
-  t.turnId = undefined; t.done = turn.id;
+  t.turnId = undefined; t.done = turn.id; t.reviewing = false;
+  for (const i of t.items.values()) if (i.type === 'sleep') toolResult(t, i.id, 'Stopped waiting', false); // Codex doesn't say when a stop ends one
   forgetDone(t);
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });
@@ -820,7 +884,7 @@ function finish(t: Thread, turn: any) {
   if (failed && turn.error?.codexErrorInfo === 'usageLimitExceeded')
     void limitReset().then((resetsAt) => { if (resetsAt && sessions.get(t.sessionId)?.status !== 'running') emit(t.sessionId, 'relay_limit', { resetsAt }); }).catch(() => {});
   t.lastText = t.plan = undefined; t.usageAtStart = undefined;
-  if (t.compact) { t.compact = false; void send(t.sessionId, '/compact', []); }
+  for (const x of t.later?.splice(0) ?? []) void send(t.sessionId, x, []); // the first runs, the next waits for it in turn
   if (planned) card(t.sessionId, 'ExitPlanMode', { plan: planned });
 }
 
@@ -883,11 +947,14 @@ export function onNotify(method: string, p: any) {
       return;
   }
   if (!t) return;
+  // A review's items go by the id it was asked for as: here they're the turn's that runs (the one Stop has to name).
+  if (t.turnId && p.turnId && p.turnId === t.root) p = { ...p, turnId: t.turnId };
   switch (method) {
+    case 'thread/name/updated': return renamed(t.sessionId, p.threadName);
     case 'turn/started': {
       const next = t.next;
       t.next = undefined; t.mode = next?.mode; t.retrying = false;
-      t.turnId = p.turn?.id; t.lastText = t.plan = undefined; t.usageAtStart = undefined;
+      t.turnId = p.turn?.id; t.root = p.turn?.rootTurnId; t.lastText = t.plan = undefined; t.usageAtStart = undefined;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
       t.began?.();
       // Stopped, or made stricter, between asking for the turn and its start: Codex had no turn to stop until now.

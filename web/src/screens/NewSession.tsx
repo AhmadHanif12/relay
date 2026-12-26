@@ -12,7 +12,7 @@ import { PullToRefresh, Sheet, Skeleton, press, spring } from '@/motion';
 import * as Icon from '@/icons';
 
 export const EFFORT_DESC: Record<string, string> = {
-  low: 'Fastest, light thinking', medium: 'Balanced speed and depth', high: 'Thinks harder on tricky work', xhigh: 'Extra depth for hard problems', max: 'Deepest thinking, slowest',
+  low: 'Fastest, light thinking', medium: 'Balanced speed and depth', high: 'Thinks harder on tricky work', xhigh: 'Extra depth for hard problems', max: 'Deepest thinking, slowest', persistent: 'Works for hours or days, sleeping between checks',
 };
 export const effortOptions = (efforts: string[]) =>
   [{ key: '', label: 'Model default', desc: 'Let the model pick' }, ...efforts.map((e) => ({ key: e, label: effortLabel(e), desc: EFFORT_DESC[e] }))];

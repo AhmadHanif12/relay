@@ -257,7 +257,7 @@ export function turnChanges(sessionId: string) {
 // another session in the same repo) lands on the call too. Calls are skipped, never guessed, when the window held
 // a tool that may write elsewhere (Agent, MCP...) or a later call started before the snapshot was taken.
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'GenerateImage', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
+const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'GenerateImage', 'Wait', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
   'TaskOutput', 'KillShell', 'TaskList', 'TaskGet', 'TaskCreate', 'TaskUpdate', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', ...EDIT_TOOLS]);
 const SLOW_SNAPSHOT_MS = 1500;
 type Calls = { last: Promise<Snap>; bash: Set<string>; theirs: Set<string>; edited: string[]; uses: number; unknown: boolean };
@@ -481,7 +481,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   // second copy of the session that drifts from the one on the computer.
   if (!shown && bridge.sendToBridge(sessionId, text, images, from, files)) return;
   turnStarting(sessionId);
-  const note = takeNotes(sessionId);
+  const note = /^\s*\/[\w.:-]+(\s|$)/.test(text) ? '' : takeNotes(sessionId); // a /command has to come first: the notes wait for the next prompt
   const shownAs = { text, from, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) };
   if (sessions.get(sessionId)?.agent === 'codex') {
     if (from === 'user') codex.dropCards(sessionId);
