@@ -492,7 +492,16 @@ export async function quit() {
 const unnamed = new Set<string>();
 export async function rename(sessionId: string, name: string, threadId = sessions.get(sessionId)?.sdk_session_id) {
   if (!conn || !threadId) { unnamed.add(sessionId); return; }
-  await conn.then((rpc) => rpc.call('thread/name/set', { threadId, name })).catch(() => {});
+  const p = conn.then((rpc) => rpc.call('thread/name/set', { threadId, name })).catch(() => {});
+  naming.set(sessionId, p);
+  await p;
+  if (naming.get(sessionId) === p) naming.delete(sessionId);
+}
+const naming = new Map<string, Promise<unknown>>(); // names on their way to Codex: what it says a thread is called meanwhile is older
+/** Renamed in Codex (a laptop on the same thread). */
+function renamed(sessionId: string, name: unknown) {
+  const title = String(name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (title && !naming.has(sessionId) && !unnamed.has(sessionId) && title !== sessions.get(sessionId)?.title) sessions.update(sessionId, { title });
 }
 
 /** A side question: one answer from the model over the thread as it is, mid-turn too. Nothing is added to the thread, and
@@ -919,6 +928,7 @@ export function onNotify(method: string, p: any) {
   // A review's items go by the id it was asked for as: here they're the turn's that runs (the one Stop has to name).
   if (t.turnId && p.turnId && p.turnId === t.root) p = { ...p, turnId: t.turnId };
   switch (method) {
+    case 'thread/name/updated': return renamed(t.sessionId, p.threadName);
     case 'turn/started': {
       const next = t.next;
       t.next = undefined; t.mode = next?.mode; t.retrying = false;

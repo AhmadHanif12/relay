@@ -569,6 +569,18 @@ it('a rename reaches Codex, now or when it next loads the thread', async () => {
   await codex.rename(id, 'new name');
   const named = () => fake.calls.filter((c) => c.method === 'thread/name/set').map((c) => c.params);
   assert.deepEqual(named(), [{ threadId: thread.id, name: 'new name' }]);
+
+  // The other way round: a laptop renames it. Codex's word on an older name loses to one on its way from the phone.
+  await codex.loadThread(sessions.get(id)!);
+  fake.say('thread/name/updated', { threadId: thread.id, threadName: ' from the\nlaptop ' });
+  await until('followed', () => sessions.get(id)!.title === 'from the laptop');
+  fake.say('thread/name/updated', { threadId: thread.id });
+  sessions.update(id, { title: 'phone' });
+  const sent = codex.rename(id, 'phone');
+  codex.onNotify('thread/name/updated', { threadId: thread.id, threadName: 'older' });
+  await sent;
+  assert.equal(sessions.get(id)!.title, 'phone');
+  assert.equal(named().length, 2, 'following a name sends none back');
 });
 
 it('stopped along with Codex: turns are cut short, and stay marked running for the next Relay to tell', async () => {
