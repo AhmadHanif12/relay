@@ -6,6 +6,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -220,7 +221,8 @@ private fun DecisionRow(canAlways: Boolean, who: String, onAnswer: suspend (Json
 
 // ---------------------------------------------------------------- AskUserQuestion
 
-private data class Q(val question: String, val header: String, val options: List<Pair<String, String>>, val multi: Boolean)
+private data class Opt(val label: String, val desc: String, val preview: String)
+private data class Q(val question: String, val header: String, val options: List<Opt>, val multi: Boolean)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -228,7 +230,7 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
     val qs = remember(a.input) {
         a.input.arr("questions").orEmpty().map { q ->
             Q(q.str("question").orEmpty(), q.str("header").orEmpty(),
-                q.arr("options").orEmpty().map { it.str("label").orEmpty() to it.str("description").orEmpty() },
+                q.arr("options").orEmpty().map { Opt(it.str("label").orEmpty(), it.str("description").orEmpty(), it.str("preview").orEmpty()) },
                 ((q as? JsonObject)?.get("multiSelect") as? JsonPrimitive)?.booleanOrNull == true)
         }
     }
@@ -250,7 +252,7 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
             if (q.header.isNotEmpty()) SectionLabel(q.header)
             Text(q.question, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                q.options.forEach { (label, desc) ->
+                q.options.forEach { (label, desc, preview) ->
                     val on = label in sel[i].orEmpty()
                     Choice(label, on, desc) {
                         haptic(HapticFeedbackType.TextHandleMove)
@@ -258,6 +260,7 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
                         if (q.multi) sel[i] = if (on) cur - label else cur + label
                         else { sel[i] = if (on) emptySet() else setOf(label); otherOpen[i] = false }
                     }
+                    if (preview.isNotEmpty()) Preview(preview)
                 }
                 Choice("Other…", otherOpen[i] == true) {
                     val open = otherOpen[i] != true
@@ -275,6 +278,13 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
         }
         Btn("Skip", enabled = !busy, modifier = Modifier.weight(1f)) { go(buildJsonObject { put("decision", "deny"); put("message", "User skipped the question") }) }
     }
+}
+
+/** What an option would look like (a layout, a snippet), as laid out: scrolls both ways inside a short box. */
+@Composable
+private fun Preview(text: String) = Box(Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
+    .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+    Text(text, style = Type.code.copy(color = Relay.Body), softWrap = false)
 }
 
 @Composable

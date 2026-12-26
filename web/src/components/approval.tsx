@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { relay, type Answer } from '@/api';
@@ -165,7 +165,7 @@ function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid:
   );
 }
 
-type Q = { question: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean };
+type Q = { question: string; header?: string; options: { label: string; description?: string; preview?: string }[]; multiSelect?: boolean };
 
 function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: Answer) => void }) {
   const qs: Q[] = a.input?.questions ?? [];
@@ -190,13 +190,14 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
         <div key={q.question} className="flex flex-col gap-2">
           <p className="text-[14.5px] font-semibold text-ink">{q.question}{q.multiSelect && <span className="font-normal text-muted"> · pick any</span>}</p>
           <div className="flex flex-wrap gap-2">
-            {q.options.map((o) => (
-              <motion.button key={o.label} whileTap={{ scale: 0.95 }} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
+            {q.options.map((o) => (<Fragment key={o.label}>
+              <motion.button whileTap={{ scale: 0.95 }} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
                 onClick={() => toggle(q, o.label)} className={chip(picked[q.question]?.includes(o.label) ?? false)}>
                 {o.label}
                 {o.description && <span className="block text-[12.5px] font-normal text-muted">{o.description}</span>}
               </motion.button>
-            ))}
+              {o.preview && <pre className="m-0 max-h-60 w-full overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal whitespace-pre text-body">{o.preview}</pre>}
+            </Fragment>))}
             <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
               onClick={() => {
                 const open = other[q.question] === undefined;
