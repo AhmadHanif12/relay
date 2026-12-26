@@ -295,3 +295,13 @@ it('only Relay went away: the turn is followed on, with what it said meanwhile a
     assert.equal(await codex.pickUp(d.id), false);
   }
 });
+
+it('stopped along with Codex: turns are cut short, and stay marked running for the next Relay to tell', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  await codex.quit();
+  await sleep(50);
+  assert.equal(thread.turns[0].status, 'interrupted');
+  assert.equal(sessions.get(id)!.status, 'running');
+  assert.equal(data(id, 'result').length, 0);
+});
