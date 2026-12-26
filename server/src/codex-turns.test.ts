@@ -12,7 +12,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-turns-'));
 process.env.CODEX_BIN = 'false';
 const codex = await import('./codex.ts');
-const { applySettings, answerApproval, RANK } = await import('./runner.ts');
+const { applySettings, answerApproval, resumeCutOff, sendPrompt, btw, emit, RANK } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
 
@@ -22,7 +22,7 @@ type FakeThread = { id: string; sessionId: string; parentThreadId: string | null
 class Fake {
   threads = new Map<string, FakeThread>();
   calls: { method: string; params: any }[] = [];
-  sock?: WebSocket; draining = false; startDelay = 5; stubborn = false; replay: any[] = [];
+  sock?: WebSocket; draining = false; startDelay = 5; stubborn = false; replay: any[] = []; samples: (string | null)[] = [];
   http = createServer(); wss = new WebSocketServer({ server: this.http });
   constructor() {
     this.wss.on('connection', (ws) => { ws.on('message', (d) => {
@@ -63,9 +63,9 @@ class Fake {
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
       case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
-      case 'thread/turns/list': return { data: t!.turns.slice(-1), nextCursor: null };
+      case 'thread/turns/list': return { data: t!.turns.slice(-p.limit).reverse(), nextCursor: null };
       case 'thread/compact/start': case 'turn/start': {
-        const turn: Turn = { id: randomUUID(), status: 'pending', items: [] };
+        const turn: Turn = { id: randomUUID(), status: 'pending', items: p.input ? [{ id: randomUUID(), type: 'userMessage', clientId: p.clientUserMessageId }] : [] };
         t!.turns.push(turn);
         setTimeout(() => { turn.status = 'inProgress'; this.say('turn/started', { threadId: t!.id, turn: { id: turn.id } }); }, this.startDelay);
         return { turn: { id: turn.id } };
@@ -84,6 +84,10 @@ class Fake {
         t!.terminals.splice(t!.terminals.indexOf(x), 1);
         this.say('item/completed', { threadId: t!.id, turnId: '', item: { id: x.itemId, type: 'commandExecution', command: 'sleep 99', status: 'failed', exitCode: -1 } });
         return { terminated: true };
+      }
+      case 'thread/sample': {
+        if (t!.turns.at(-1)?.id !== p.expectedTurnId) throw new Error('sample source turn must be the latest finished turn');
+        const text = this.samples.shift(); if (text === undefined) throw new Error('usage limit'); return { text };
       }
       default: return {};
     }
@@ -296,6 +300,111 @@ it('only Relay went away: the turn is followed on, with what it said meanwhile a
   }
 });
 
+/** A chat as a restart left it: its log, and the thread's last turn, begun by `opener`. */
+function cutOff(log: [string, object][], opener?: string, mode = 'default', steered: string[] = []) {
+  const { id, thread } = session(mode);
+  sessions.update(id, { status: 'idle' }); // as the start of Relay leaves it
+  for (const [type, d] of log) emit(id, type, d);
+  if (opener) thread.turns.push({ id: `cut-${id}`, status: 'interrupted', items: [opener, ...steered].map((clientId) => ({ id: randomUUID(), type: 'userMessage', clientId })) });
+  return { id, thread };
+}
+const prompt = (cid: string, text = cid, more = {}): [string, object] => ['relay_prompt', { text, from: 'user', cid, own: true, ...more }];
+/** What Codex was sent for the thread, new turns and steers alike. */
+const got = (t: FakeThread) => fake.calls.filter((c) => /^turn\/(start|steer)$/.test(c.method) && c.params.threadId === t.id).map((c) => c.params.input[0].text.replace(/^\[Relay restarted.*/s, 'RESUME'));
+
+it('a restart cut a turn off: it goes on in the mode picked now, then gets what never reached it, once', async () => {
+  const { id, thread } = cutOff([prompt('p1'), ['relay_steered', { cid: 'p2' }], prompt('p2'), prompt('p3'), ['relay_steered', { cid: 'p3' }], prompt('c', '/compact'), prompt('p4', 'see', { files: [{ path: '/x/y.txt', name: 'y.txt' }] })], 'p1', 'plan', ['p2']);
+  await resumeCutOff([id]);
+  const sent = got(thread);
+  assert.deepEqual(sent.slice(0, 2), ['RESUME', 'p3']); // p3 was taken by the cut turn, which never read it
+  assert.match(sent[2], /^see[^]*y\.txt/);
+  assert.equal(sent.length, 3);
+  assert.equal(starts(thread)[0].sandboxPolicy.type, 'readOnly');
+  assert.equal(starts(thread)[0].approvalsReviewer, 'user');
+  assert.equal(sessions.get(id)!.status, 'running');
+  assert.match(said(id), /carries on from there, then answers the 2 messages/);
+  assert.equal(data(id, 'relay_prompt').length, 5, 'nothing shown twice');
+  fake.end(thread);
+  await until('done', () => sessions.get(id)!.status === 'idle');
+});
+
+it('a restart before Codex got the message: it goes out, and the turn before it stays over', async () => {
+  // The last turn was stopped (its end told), or Stop was pressed just before the restart.
+  const { id, thread } = cutOff([prompt('p1')], 'p1');
+  emit(id, 'result', { turn_id: thread.turns[0].id }); emit(id, ...prompt('p2'));
+  await resumeCutOff([id]);
+  assert.deepEqual(got(thread), ['p2']);
+  const b = cutOff([prompt('p1'), prompt('early'), ['relay_stop', {}], prompt('p2')], 'p1');
+  await resumeCutOff([b.id]);
+  assert.deepEqual(got(b.thread), ['p2']);
+});
+
+it('no resume of a stopped turn, a failed message, an archived session, or one that keeps being cut off', async () => {
+  const note: [string, object] = ['relay_error', { restart: true, cid: 'r', message: '' }];
+  const cases = {
+    stopped: cutOff([prompt('p1'), ['relay_stop', {}]], 'p1'),
+    'its end told': cutOff([prompt('p1'), ['relay_error', { cid: 'p1', message: 'failed' }]]),
+    archived: cutOff([prompt('p1'), prompt('p2')], 'p1'),
+    looping: cutOff([prompt('p1'), note, prompt('report', 'from a sub-session', { from: 'child' })], 'r'),
+    'begun elsewhere, before an old Relay kept ids': cutOff([['relay_prompt', { text: 'x', from: 'user' }]], 'p1'),
+  };
+  sessions.archive(cases.archived.id);
+  for (const [name, { id, thread }] of Object.entries(cases)) {
+    await resumeCutOff([id]);
+    assert.deepEqual(got(thread), [], name);
+    assert.equal(sessions.get(id)!.status, 'idle', name);
+    assert.match(said(id), /Send a message to carry on/, name);
+  }
+  const once = cutOff([prompt('p1'), note, prompt('p2')], 'r');
+  once.thread.turns.unshift({ id: 'first', status: 'interrupted', items: [{ type: 'userMessage', clientId: 'p1' }] });
+  await resumeCutOff([once.id]);
+  assert.deepEqual(got(once.thread), ['RESUME', 'p2'], 'the user wrote since: on it goes, without p1 again');
+});
+
+it('a turn that outlived Relay gets only what Codex never took', async () => {
+  const { id, thread } = cutOff([prompt('p1'), prompt('p2'), ['relay_steered', { cid: 'p2' }], prompt('p3')], 'p1');
+  thread.turns[0].status = 'inProgress';
+  await resumeCutOff([id]);
+  assert.deepEqual(got(thread), ['p3']);
+  await codex.interrupt(id);
+});
+
+it('Stop and a taken message are written down as they happen', async () => {
+  const { id } = session();
+  sendPrompt(id, 'go');
+  await until('running', () => fake.calls.some((c) => c.method === 'turn/start' && c.params.input[0].text === 'go'));
+  await codex.send(id, 'more', [], 'more-id');
+  assert.deepEqual(data(id, 'relay_steered'), [{ cid: 'more-id' }]);
+  await codex.interrupt(id);
+  assert.equal(data(id, 'relay_stop').length, 1);
+  assert.ok(data(id, 'result')[0].turn_id);
+  await codex.interrupt(id);
+  assert.equal(data(id, 'relay_stop').length, 1, 'nothing ran');
+});
+
+it('a side question is a sample of the thread: no turn, no fork, nothing in the chat', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  const before = events.after(id, 0).length, calls = fake.calls.length;
+  fake.samples = [null, 'an answer'];
+  assert.equal(await btw(id, 'why?', [{ q: 'a', a: 'b' }]), 'an answer');
+  const made = fake.calls.slice(calls);
+  assert.deepEqual([...new Set(made.map((c) => c.method))], ['thread/turns/list', 'thread/sample']);
+  assert.match(made[1].params.prompt, /Earlier side question: a[^]*why\?$/);
+  fake.samples = [null, null, null];
+  await assert.rejects(btw(id, 'why?', []), /look something up/);
+  await assert.rejects(btw(id, 'why?', []), /usage limit/);
+  assert.equal(events.after(id, 0).length, before);
+  assert.equal(fake.running(thread)?.id, thread.turns[0].id);
+});
+
+it('a rename reaches Codex, now or when it next loads the thread', async () => {
+  const { id, thread } = session();
+  await codex.rename(id, 'new name');
+  const named = () => fake.calls.filter((c) => c.method === 'thread/name/set').map((c) => c.params);
+  assert.deepEqual(named(), [{ threadId: thread.id, name: 'new name' }]);
+});
+
 it('stopped along with Codex: turns are cut short, and stay marked running for the next Relay to tell', async () => {
   const { id, thread } = session();
   await codex.send(id, 'go', []);
@@ -304,4 +413,11 @@ it('stopped along with Codex: turns are cut short, and stay marked running for t
   assert.equal(thread.turns[0].status, 'interrupted');
   assert.equal(sessions.get(id)!.status, 'running');
   assert.equal(data(id, 'result').length, 0);
+});
+
+it('a rename with no Codex running starts none', async () => {
+  const quiet = `process.env.CODEX_BIN = '/nonexistent'; const c = await import('./codex.ts'); await c.rename('x', 'n'); console.log('conn', c.isLive('x'));`;
+  const { execFileSync } = await import('node:child_process');
+  const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', quiet], { cwd: import.meta.dirname, encoding: 'utf8', env: { ...process.env, RELAY_DATA: mkdtempSync(join(tmpdir(), 'relay-turns-')) }, timeout: 15_000 });
+  assert.match(out, /conn false/);
 });

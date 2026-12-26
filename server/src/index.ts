@@ -310,7 +310,8 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     if (!title) return reply.code(400).send({ error: 'title must be non-empty' });
     renamedOnPhone(id, sessions.get(id)!.title);
     sessions.update(id, { title });
-    if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
+    if (sessions.get(id)!.agent === 'codex') void codex.rename(id, title);
+    else if (!bridge.renameOnComputer(id, title)) await titleTranscript(sessions.get(id)!.sdk_session_id, title);
   }
   const p: Parameters<typeof applySettings>[1] = {};
   const { agent, model: curModel } = sessions.get(id)!;
@@ -775,6 +776,8 @@ if (SOCKET) {
   chmodSync(SOCKET, 0o600);
 } else await app.listen({ host: '127.0.0.1', port: PORT });
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
+// Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));
 startAwake((m) => app.log.warn(m));
@@ -799,8 +802,6 @@ try {
   }
   app.log.info({ preview: previewAt }, 'previews listening');
 } catch (err) { app.log.warn({ err }, 'previews unavailable'); }
-// Turns a restart cut off: told in their chats, and carried on (runner.ts).
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart'));
 // Index outside Claude Code sessions in the background so the first Resume opens fast.
 setTimeout(() => { outsideSessions('', new Set()).catch(() => {}); }, 5000).unref();
 // Old archived history out, and a weekly VACUUM (db.ts prune): a minute after start, then daily.

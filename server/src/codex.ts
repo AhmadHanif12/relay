@@ -157,6 +157,7 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
       : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then(async (r) => {
+      if (unnamed.delete(s.id)) void rename(s.id, sessions.get(s.id)?.title ?? s.title, r.thread.id);
       if (old) old.effort = r.reasoningEffort;
       if (!old) { sessions.update(s.id, { sdk_session_id: r.thread.id }); return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort }); }
       if (r.thread?.status?.type !== 'active') return old;
@@ -200,8 +201,9 @@ const stopsOf = (sessionId: string) => stops.get(sessionId) ?? 0;
 const setRunning = (sessionId: string) => { if (sessions.get(sessionId)?.status !== 'running') setStatus(sessionId, 'running'); };
 const blocksIn = (list: { data: unknown }[]): any[] => list.flatMap((e) => { const c = (e.data as any)?.message?.content; return Array.isArray(c) ? c : []; });
 const itemOf = (id: unknown) => String(id).replace(/:\d+$/, ''); // a file change has a row per file: <item>:<n>
-const lastTurn = async (rpc: Rpc, threadId: string) =>
-  (await rpc.call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' })).data?.[0];
+const lastTurns = async (rpc: Rpc, threadId: string, limit: number): Promise<any[]> =>
+  (await rpc.call('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' })).data ?? [];
+const lastTurn = async (rpc: Rpc, threadId: string) => (await lastTurns(rpc, threadId, 1))[0];
 
 /**
  * Runs a prompt: a new turn, or steered into the running one. Failures land in the chat, never thrown.
@@ -210,17 +212,19 @@ const lastTurn = async (rpc: Rpc, threadId: string) =>
  */
 export async function send(sessionId: string, text: string, images: Image[], cid: string = randomUUID(), typed = true) {
   const asOf = stopsOf(sessionId);
-  await inLine(sessionId, async () => {
-    for (;;) try { return await deliver(sessionId, text, images, cid, typed, asOf); }
-    catch (e) {
-      if (quitting) return; // still marked running: the next Relay says what became of it
-      const down = draining(e);
-      if (down && await drained()) { setRunning(sessionId); continue; }
-      emit(sessionId, 'relay_error', { message: down ? "Codex is shutting down and hasn't finished yet, so your message didn't go through. Send it again in a moment." : (e as Error).message });
-      if (!threadOf(sessionId)?.turnId) setStatus(sessionId, 'idle');
-      return;
-    }
-  });
+  await inLine(sessionId, () => attempt(sessionId, { text, images, cid, typed }, asOf));
+}
+export type Message = { text: string; images: Image[]; cid: string; typed: boolean };
+async function attempt(sessionId: string, { text, images, cid, typed }: Message, asOf: number) {
+  for (;;) try { return await deliver(sessionId, text, images, cid, typed, asOf); }
+  catch (e) {
+    if (quitting) return; // still marked running: the next Relay says what became of it, and sends what didn't get through
+    const down = draining(e);
+    if (down && await drained()) { setRunning(sessionId); continue; }
+    emit(sessionId, 'relay_error', { cid, message: down ? "Codex is shutting down and hasn't finished yet, so your message didn't go through. Send it again in a moment." : (e as Error).message });
+    if (!threadOf(sessionId)?.turnId) setStatus(sessionId, 'idle');
+    return;
+  }
 }
 
 async function deliver(sessionId: string, text: string, images: Image[], clientUserMessageId: string, typed: boolean, asOf: number) {
@@ -255,7 +259,7 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
     if (await halt(t, true) === 'failed') throw new Error(`${STUCK} Your message wasn't sent.`);
     if (!stricter(t.mode, mode)) note(sessionId, 'Stopped the running turn: your message starts a new one in the mode you picked');
   } else if (turn) {
-    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); return; }
+    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); emit(sessionId, 'relay_steered', { cid: clientUserMessageId }); return; }
     catch (e) {
       if (draining(e)) throw e;
       // It just ended, or takes no messages (compacting): a new turn, once this one is over.
@@ -341,6 +345,7 @@ async function familyOf(rpc: Rpc, root: string): Promise<any[]> {
 
 export async function interrupt(sessionId: string) {
   stops.set(sessionId, stopsOf(sessionId) + 1);
+  if (sessions.get(sessionId)?.status === 'running') emit(sessionId, 'relay_stop', {}); // a restart before it took effect must not carry on (leftOver)
   const t = threadOf(sessionId);
   if (t) await stopTurn(t);
 }
@@ -365,7 +370,40 @@ async function tighten(t: Thread) {
 
 /** After Relay lost sight of a turn (it restarted): follows it on if it still runs, or tells how it ended, with what it
  *  said meanwhile. false = it was cut off, or never began. */
-export const pickUp = (sessionId: string) => inLine(sessionId, () => follow(sessionId));
+export function pickUp(sessionId: string, goOn?: (left: LeftOver) => Message[]): Promise<boolean> {
+  const log = events.after(sessionId, 0), asOf = stopsOf(sessionId); // as the restart left it
+  return inLine(sessionId, async () => {
+    const ok = await follow(sessionId);
+    // In the same place in line: what the user sends meanwhile comes after what was left.
+    if (goOn && !quitting) for (const m of goOn(await leftOver(sessionId, log, ok))) await attempt(sessionId, m, asOf);
+    return ok;
+  });
+}
+
+/** ok: its turn was followed on, or its end told. cut: the restart ended a turn that may go on. unsent: prompts Codex never
+ *  got. tries: how often a restart already cut this same work off. */
+export type LeftOver = { ok: boolean; cut: boolean; unsent: any[]; tries: number; error?: string };
+async function leftOver(sessionId: string, log: { type: string; data: any }[], ok: boolean): Promise<LeftOver> {
+  const after = (l: typeof log, last: (e: (typeof log)[number]) => unknown) => l.slice(l.findLastIndex((e) => last(e)) + 1);
+  const since = after(log, (e) => e.type === 'relay_stop'); // Stop is for everything sent before it
+  const tries = after(since, (e) => e.type === 'result' || (e.type === 'relay_prompt' && e.data.from === 'user')).filter((e) => e.type === 'relay_error' && e.data.restart && e.data.cid).length;
+  // Up to a turn's end, a rewind, or a failure the chat told (a restart nothing went on after, too): over and done with.
+  const open = after(since, (e) => e.type === 'result' || e.type === 'relay_rewind' || (e.type === 'relay_error' && (e.data.turn_id || !!e.data.cid !== !!e.data.restart)));
+  const sent = open.filter((e) => e.type === 'relay_prompt' && e.data.own && (e.data.text.trim() !== '/compact' || e.data.images)).map((e) => e.data);
+  const s = sessions.get(sessionId);
+  if (!s?.sdk_session_id) return { ok, cut: false, unsent: sent, tries };
+  let turns: any[]; // the last one, and those that earlier restarts cut and went on from
+  try { turns = await lastTurns(await connect(), s.sdk_session_id, 1 + open.filter((e) => e.data?.restart).length); }
+  catch (e) { return { ok, cut: false, unsent: ok ? [] : sent, tries, error: (e as Error).message }; }
+  const turn = turns[0], [got = [], ...older] = turns.map((x): string[] => (x.items ?? []).filter((i: any) => i.type === 'userMessage').map((i: any) => i.clientId ?? i.id));
+  // Whose turn it was goes by the message that began it. One whose end was told was stopped before the restart.
+  const cut = !ok && !!turn && !['completed', 'failed'].includes(turn.status) && !log.some((e) => e.data?.turn_id === turn.id)
+    && since.some((e) => e.data?.cid === got[0] && got[0] && (e.type === 'relay_prompt' || e.data.restart));
+  // A message steered in shows in the history only once the model reads it: the running turn still will, a cut one never did.
+  const taken = threadOf(sessionId)?.turnId ? open.filter((e) => e.type === 'relay_steered').map((e) => e.data.cid) : [];
+  return { ok, cut, unsent: sent.filter((p) => ![...got, ...older.flat(), ...taken].includes(p.cid)), tries };
+}
+
 async function follow(sessionId: string): Promise<boolean> {
   const s = sessions.get(sessionId);
   if (!s?.sdk_session_id) return false;
@@ -405,6 +443,34 @@ export async function quit() {
     const ids: string[] = (await rpc.call('thread/loaded/list', {})).data ?? [];
     await Promise.all(ids.map((threadId) => rpc.call('turn/interrupt', { threadId, turnId: '' }).catch(() => {})));
   })()]).catch(() => {});
+}
+
+/** Renamed in Relay: Codex's own list too. Codex isn't started for it: then it hears when the thread is next loaded. */
+// ponytail: that wait is in memory, so a Relay restart before then leaves Codex with the old name.
+const unnamed = new Set<string>();
+export async function rename(sessionId: string, name: string, threadId = sessions.get(sessionId)?.sdk_session_id) {
+  if (!conn || !threadId) { unnamed.add(sessionId); return; }
+  await conn.then((rpc) => rpc.call('thread/name/set', { threadId, name })).catch(() => {});
+}
+
+/** A side question: one answer from the model over the thread as it is, mid-turn too. Nothing is added to the thread, and
+ *  Codex runs no tool for it: an answer that asks for one comes back empty. */
+export async function sideAnswer(s: Session, prompt: string): Promise<string> {
+  const rpc = await connect();
+  const { threadId } = await load(rpc, s);
+  for (let more = 2; ; more--) {
+    const turn = (await rpc.call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary' })).data?.[0];
+    if (!turn) throw new Error('Nothing to ask about yet: send a first message in this session');
+    try {
+      const { text } = await rpc.call('thread/sample', { threadId, expectedTurnId: turn.id, allowInProgressTurn: true, prompt });
+      if (text?.trim()) return text;
+      if (!more) throw new Error('Codex wanted to look something up for that, which a side question can\'t. Ask it in the chat.');
+    } catch (e) {
+      if (/unknown variant|method not found/i.test((e as Error).message)) throw new Error('Side questions need a newer Codex: update it on your computer (npm install -g @openai/codex)');
+      if (!more || !/source turn/i.test((e as Error).message)) throw e; // else another turn began just now
+      await sleep(300);
+    }
+  }
 }
 
 /** Deletes the Codex thread for good (best effort: a missing Codex install or thread is fine). */
@@ -702,7 +768,7 @@ function finish(t: Thread, turn: any) {
   const failed = turn.status === 'failed';
   if (failed) emit(t.sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed' });
   const usage = t.usageAtStart && turnUsage(t.usage?.total, t.usageAtStart);
-  emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
+  emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, turn_id: turn.id, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   turnEnded(t.sessionId, t.lastText, failed);
@@ -873,6 +939,7 @@ function lost() {
   for (const t of all) {
     t.began?.();
     if (!t.turnId) continue;
+    const turn_id = t.turnId;
     t.turnId = undefined;
     // Only the connection broke and Codex is still there: its turn goes on, so Relay must keep following it.
     void inLine(t.sessionId, async () => {
@@ -880,7 +947,7 @@ function lost() {
       const ws = UNIX ? await dial() : null;
       ws?.close();
       if (ws && await follow(t.sessionId)) return;
-      emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim() });
+      emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim(), turn_id });
       turnEnded(t.sessionId, t.lastText, true);
     });
   }

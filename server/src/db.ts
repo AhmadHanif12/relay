@@ -66,7 +66,7 @@ db.prepare(`UPDATE sessions SET status = 'idle' WHERE status = 'running'`).run()
 export type Session = {
   id: string; parent_id: string | null; sdk_session_id: string | null; cwd: string; title: string; agent: Agent;
   model: string; permission_mode: string; effort: string | null; compact_window: string | null; status: string; created_at: number; updated_at: number;
-  synced_size?: number | null;
+  synced_size?: number | null; archived?: number;
 };
 export type Event = { seq: number; type: string; data: unknown };
 export type Agent = 'claude' | 'codex';
