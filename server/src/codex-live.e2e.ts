@@ -218,6 +218,19 @@ screen_reader_detection_done = true
     await until('and in the terminal', () => /both, terminal/.test(screen('one')) && /both, phone/.test(screen('one')));
   });
 
+  await t.test('rewound on the phone while it is open there: it goes on from before that prompt', async () => {
+    await send(id, 'a mistake');
+    await until('answered', () => answers(id, 'a mistake'));
+    await idle(id);
+    const at = (await events(id)).find((e) => e.type === 'relay_prompt' && e.data.text === 'a mistake').seq;
+    const r = await api('POST', `/sessions/${id}/rewind`, { seq: at });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    await type('one', 'after the rewind');
+    await until('the chat has it', () => answers(id, 'after the rewind'));
+    assert.equal(await times(id, 'after the rewind'), 1);
+    await live(id);
+  });
+
   await t.test('two terminals on one session; closed one by one', async () => {
     await terminal('two', `${BIN} resume ${sdk}`);
     await type('two', 'from the second');
