@@ -202,6 +202,15 @@ test('open cards come back after a restart; answered ones and ones Codex waited 
   assert.match(last(again.id, 'relay_prompt').text, /plan is approved/);
 });
 
+test('Ask mode says once why an allowed command had no network', () => {
+  const { id, threadId } = session('default');
+  const curl = { type: 'commandExecution', command: 'curl x', status: 'failed', exitCode: 6, aggregatedOutput: 'curl: (6) Could not resolve host: x' };
+  turn(threadId, curl, curl);
+  const said = log(id).filter((e) => e.type === 'relay_error');
+  assert.equal(said.length, 1);
+  assert.match((said[0].data as any).message, /no network/);
+});
+
 const settled = async (f: () => boolean) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(f(), 'timed out'); };
 const of = (method: string, threadId: string) => calls.filter((c) => c.method === method && c.params?.threadId === threadId).map((c) => c.params);
 const userTurn = (id: string, ...msgs: [clientId: string | null, text: string][]) => ({ id, items: msgs.map(([clientId, text]) => ({ type: 'userMessage', id: randomUUID(), clientId, content: [{ type: 'text', text }] })) });
@@ -209,21 +218,43 @@ const userTurn = (id: string, ...msgs: [clientId: string | null, text: string][]
 test('against a stand-in Codex', { skip: process.platform === 'win32' }, async (t) => {
   const rewinders = { running: () => false, onComputer: async () => null, closeOwn: () => true, emit: (id: string, type: string, data: unknown) => { events.append(id, type, data); } };
 
-  await t.test('each turn states the collaboration mode', async () => {
-    for (const [mode, collab] of [['acceptEdits', 'default'], ['plan', 'plan']]) {
+  await t.test('each turn states the reviewer and the collaboration mode', async () => {
+    for (const [mode, reviewer, collab] of [['default', 'user', 'default'], ['acceptEdits', 'user', 'default'], ['auto', 'auto_review', 'default'], ['plan', 'user', 'plan'], ['bypassPermissions', 'user', 'default']]) {
       const { id, threadId } = session(mode);
       await codex.send(id, 'hi', []);
       const p = of('turn/start', threadId)[0];
-      assert.deepEqual([p.collaborationMode.mode, p.collaborationMode.settings.model], [collab, 'gpt-5'], mode);
+      assert.deepEqual([p.approvalsReviewer, p.collaborationMode.mode, p.collaborationMode.settings.model], [reviewer, collab, 'gpt-5'], mode);
     }
   });
 
-  await t.test('a loaded thread keeps the effort of the user\'s config', async () => {
+  await t.test('a loaded thread asks the user, and keeps the effort of the user\'s config', async () => {
     const { id } = session('auto'), threadId = randomUUID();
     sessions.update(id, { sdk_session_id: threadId });
     answer = (m) => (m === 'thread/resume' ? { thread: { id: threadId }, reasoningEffort: 'medium' } : {});
     await codex.send(id, 'hi', []);
+    assert.equal(of('thread/resume', threadId)[0].approvalsReviewer, 'user');
     assert.equal(of('turn/start', threadId)[0].collaborationMode.settings.reasoning_effort, 'medium');
+  });
+
+  await t.test('Auto asks the user when Codex refuses its reviewer', async () => {
+    const { id, threadId } = session('auto');
+    answer = (m, p) => { if (p?.approvalsReviewer === 'auto_review') throw new Error('invalid value for `approvals_reviewer`'); return {}; };
+    await codex.send(id, 'hi', []);
+    assert.deepEqual(of('turn/start', threadId).map((p) => p.approvalsReviewer), ['auto_review', 'user']);
+    assert.match(last(id, 'relay_error').message, /Auto asks you/);
+  });
+
+  await t.test('Auto asks the user when a review breaks, not when it judges', async () => {
+    answer = () => ({});
+    const { id, threadId } = session('auto');
+    onNotify('turn/started', { threadId, turn: { id: 'u1' } });
+    const review = (r: object) => onNotify('item/autoApprovalReview/completed', { threadId, turnId: 'u1', review: r });
+    review({ status: 'denied', riskLevel: 'high', rationale: 'risky' });
+    assert.equal(last(id, 'relay_error'), undefined);
+    review({ status: 'denied', riskLevel: null, rationale: 'model not supported' });
+    await settled(() => of('turn/steer', threadId).length === 1);
+    assert.equal(of('turn/settings/update', threadId)[0].approvalsReviewer, 'user');
+    assert.match(last(id, 'relay_error').message, /model not supported/);
   });
 
   await t.test('rewind finds the turn by message id: repeats and longer prompts are not mistaken for it', async () => {

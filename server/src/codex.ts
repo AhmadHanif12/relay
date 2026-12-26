@@ -23,13 +23,14 @@ const TOKEN_FILE = join(dataDir, 'codex.token');
 const LISTEN = UNIX ? ['--listen', `unix://${SOCKET}`] : ['--listen', `ws://127.0.0.1:${PORT}`, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE];
 
 // Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a mode change applies to the next one.
+// approvalsReviewer is always stated: left out, the user's Codex config could let Codex's own reviewer approve without asking the phone.
 const WRITE = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
-const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string }> = {
-  plan: { sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'on-request' },
-  default: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'untrusted' },
-  acceptEdits: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request' },
-  auto: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request' },
-  bypassPermissions: { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' },
+const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string; approvalsReviewer: string }> = {
+  plan: { sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  default: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'untrusted', approvalsReviewer: 'user' },
+  acceptEdits: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  auto: { sandbox: 'workspace-write', sandboxPolicy: WRITE, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
+  bypassPermissions: { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
 const policy = (mode: string) => POLICY[mode] ?? POLICY.default;
 
@@ -103,7 +104,7 @@ async function open(): Promise<Rpc> {
 
 // ---------------------------------------------------------------- threads
 type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string>;
-  effort?: string | null; plan?: string };
+  effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
 const asks = new Map<unknown, string>();             // JSON-RPC request id -> Relay approval id
@@ -118,7 +119,8 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
   let p = loading.get(s.id);
   if (!p) {
     const { sandbox, approvalPolicy } = policy(s.permission_mode);
-    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy };
+    // The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can fall back if that's refused.
+    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user' };
     p = (s.sdk_session_id
       ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
@@ -162,11 +164,17 @@ export async function send(sessionId: string, text: string, images: Image[], cli
       try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: t.turnId, clientUserMessageId }); return; }
       catch { /* the turn ended meanwhile: start a new one */ }
     }
-    const { sandboxPolicy, approvalPolicy } = policy(s.permission_mode);
+    const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(s.permission_mode);
     // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
     // mode it is; its settings win over model and effort (null there would drop the effort set in the user's Codex config).
     const collaborationMode = { mode: s.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: s.model, reasoning_effort: s.effort ?? t.effort ?? null, developer_instructions: null } };
-    const r = await rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, collaborationMode, ...(s.effort ? { effort: s.effort } : {}) });
+    const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: s.model, approvalPolicy, sandboxPolicy, collaborationMode,
+      approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(s.effort ? { effort: s.effort } : {}) });
+    const r = await start().catch((e: Error) => {
+      if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
+      noReviewer(t, e.message); // not allowed for this account, or a Codex without it
+      return start();
+    });
     t.turnId ??= r.turn?.id;
   } catch (e) {
     emit(sessionId, 'relay_error', { message: (e as Error).message });
@@ -295,6 +303,7 @@ function started(t: Thread, item: any) {
   else use(t, item);
 }
 
+const NO_NETWORK = /could ?n[o']t resolve host|name resolution|name or service not known|network is unreachable|ENOTFOUND|EAI_AGAIN|ENETUNREACH/i;
 function completed(t: Thread, item: any) {
   t.items.set(item.id, item);
   switch (item.type) {
@@ -316,6 +325,10 @@ function completed(t: Thread, item: any) {
       return;
     case 'commandExecution':
       use(t, item);
+      if (item.exitCode && !t.toldNoNetwork && sessions.get(t.sessionId)?.permission_mode === 'default' && NO_NETWORK.test(item.aggregatedOutput ?? '')) {
+        t.toldNoNetwork = true;
+        emit(t.sessionId, 'relay_error', { message: "Codex's sandbox has no network in this mode, even for a command you allowed. In Auto edits or Auto, Codex can ask to run it outside the sandbox; Bypass has no sandbox." });
+      }
       return toolResult(t, item.id, item.aggregatedOutput ?? '', item.status !== 'completed' || (item.exitCode ?? 0) !== 0);
     case 'fileChange':
       use(t, item);
@@ -386,6 +399,20 @@ export function restoreCards() {
   for (const r of open) { const d = JSON.parse(r.json); card(r.sid, d.tool, d.input, d.id); }
 }
 
+/** Codex's reviewer can't be used: Auto asks the user from here on, until this thread is loaded again. */
+function noReviewer(t: Thread, why: string) {
+  t.noReviewer = true;
+  emit(t.sessionId, 'relay_error', { message: `Codex's automatic review isn't available, so Auto asks you instead. ${why}` });
+}
+/** A review that broke (not one that judged: that names a risk) refuses the action. This turn asks the user too, and Codex is told to try again. */
+async function reviewFailed(t: Thread, turnId: string, why: string) {
+  noReviewer(t, why);
+  try {
+    await (await connect()).call('turn/settings/update', { threadId: t.threadId, turnId, approvalsReviewer: 'user' });
+    if (t.turnId === turnId) await send(t.sessionId, 'Automatic approval review is unavailable, so approval requests now go to the user. Request the refused action again if it is still needed.', []);
+  } catch { /* the turn ended, or an older Codex: the next turn asks */ }
+}
+
 export function onNotify(method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
@@ -399,6 +426,9 @@ export function onNotify(method: string, p: any) {
     case 'item/plan/delta':
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
     case 'item/completed': return completed(t, p.item);
+    case 'item/autoApprovalReview/completed':
+      if (!t.noReviewer && ['denied', 'timedOut'].includes(p.review?.status) && !p.review.riskLevel) void reviewFailed(t, p.turnId, p.review.rationale ?? '');
+      return;
     case 'thread/tokenUsage/updated': t.usage = p.tokenUsage; return;
     case 'turn/completed': return finish(t, p.turn ?? {});
   }
