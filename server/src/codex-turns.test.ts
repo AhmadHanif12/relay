@@ -303,6 +303,16 @@ it('only Relay went away: the turn is followed on, with what it said meanwhile a
   }
 });
 
+it('of two waiting messages, one that failed does not take the other down with it at a restart', async () => {
+  const { id, thread } = session();
+  thread.turns.push({ id: 'old', status: 'completed', completedAt: 1, items: [] });
+  for (const cid of ['a', 'b']) events.append(id, 'relay_prompt', { text: cid, from: 'user', cid, own: true });
+  events.append(id, 'relay_error', { cid: 'a', message: 'did not go through' });
+  let left: any;
+  await codex.pickUp(id, (l: any) => { left = l; return []; });
+  assert.deepEqual(left.unsent.map((p: any) => p.cid), ['b']);
+});
+
 it('a turn stopped by the plan limit offers to continue when the used-up window resets, and only then', async () => {
   const soon = Math.floor(Date.now() / 1000) + 3600, fail = (codexErrorInfo: string) => ({ message: "You've hit your usage limit.", codexErrorInfo });
   const run = async (codexErrorInfo: string, primary: number, secondary: number) => {

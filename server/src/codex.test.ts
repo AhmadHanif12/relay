@@ -377,6 +377,7 @@ test('open cards come back after a restart; answered ones and ones Codex waited 
   const e = log(open.id).find((x) => x.type === 'relay_approval')!.data as any;
   events.append(again.id, 'relay_approval', { ...e, id });
   db.prepare(`UPDATE sessions SET archived = 1 WHERE id IN (?, ?)`).run(open.id, blocking.id);
+  events.append(again.id, 'relay_prompt', { text: 'a sub-session reports', from: 'child' }); // no answer to it
   codex.restoreCards();
   assert.ok(waitingOn(open.id).includes(card));
   assert.deepEqual([waitingOn(again.id), waitingOn(done.id)], [[id], []]);
@@ -466,6 +467,21 @@ test('against a stand-in Codex', { skip: process.platform === 'win32' }, async (
     turns = [userTurn('t4', [null, 'two']), ...turns];
     await rewind(id, seqs[1], false, rewinders);
     assert.deepEqual(of('thread/revert', threadId).map((p) => p.beforeTurnId), ['t2']);
+  });
+
+  await t.test('a message sent while a rewind runs waits for it, and stays in the chat', async () => {
+    const { id, threadId } = session();
+    sendPrompt(id, 'one');
+    await settled(() => of('turn/start', threadId).length === 1 && sessions.get(id)!.status === 'idle');
+    const row = log(id).find((e) => e.type === 'relay_prompt')!;
+    answer = (m) => (m === 'thread/turns/list' ? { data: [userTurn('t1', [(row.data as any).cid, 'one'])] } : {});
+    const r = rewind(id, row.seq, false, rewinders);
+    sendPrompt(id, 'from the other phone');
+    await assert.rejects(rewind(id, row.seq, false, rewinders), /Already rewinding/);
+    await r;
+    await settled(() => of('turn/start', threadId).length === 2);
+    assert.deepEqual(calls.filter((c) => c.params?.threadId === threadId && /revert|turn\/start/.test(c.method)).map((c) => c.method), ['turn/start', 'thread/revert', 'turn/start']);
+    assert.deepEqual(log(id).filter((e) => /relay_(prompt|rewind)/.test(e.type)).map((e) => (e.data as any).text), ['one', 'one', 'from the other phone']);
   });
 
   await t.test('a rewind takes back the plan waiting for approval', async () => {

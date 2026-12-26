@@ -1,4 +1,4 @@
-import { pendingRewind, seeComputerRewind } from './rewind.js';
+import { pendingRewind, rewinding, seeComputerRewind } from './rewind.js';
 import { nextPlan, planOf, touchesPlan, track as trackPlan } from './plan.js';
 import { query, deleteSession, createSdkMcpServer, tool, type Query, type SDKMessage, type SDKUserMessage, type PermissionMode, type EffortLevel, type PermissionResult, type PermissionUpdate, type CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { homedir } from 'node:os';
@@ -473,7 +473,10 @@ function takeNotes(sessionId: string) {
 }
 
 // shown: the chat already has this prompt (it waited for a computer that went away). files: attached on the phone (attach.ts).
-export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = [], shown = false, files: Upload[] = []) {
+export function sendPrompt(sessionId: string, text: string, from: 'user' | 'child' = 'user', images: Image[] = [], shown = false, files: Upload[] = []): void {
+  const busy = rewinding.get(sessionId);
+  if (busy) return void busy.then(() => sendPrompt(sessionId, text, from, images, shown, files))
+    .catch((e) => emit(sessionId, 'relay_error', { message: `Couldn't send "${cut(text, 80)}" after the rewind: ${(e as Error).message}` }));
   // Open in a terminal or the desktop app with the Relay mod: it runs there. Starting our own CLI on it would make a
   // second copy of the session that drifts from the one on the computer.
   if (!shown && bridge.sendToBridge(sessionId, text, images, from, files)) return;
@@ -841,6 +844,7 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
   if (!c?.parent_id || !sessions.get(c.parent_id)) return;
   const status = error ? 'error' : 'idle';
   emit(c.parent_id, 'relay_child', { id: childId, title: c.title, status, summary: text?.slice(0, 600) ?? '' });
+  if (sessions.get(c.parent_id)!.archived) return; // put away: its card is enough, a new turn would run unseen
   try { sendPrompt(c.parent_id, `[Sub-session "${c.title}" (${childId}) ${error ? 'stopped with an error' : 'finished'}]\n\n${text ?? '(no final message)'}`, 'child'); }
   catch (e) { emit(c.parent_id, 'relay_error', { message: `Couldn't wake this session for a sub-session report: ${(e as Error).message}` }); }
 }

@@ -2,7 +2,7 @@
 // API said "limit reached" (the plan's own limit was never reached for this).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -34,7 +34,7 @@ createInterface({ input: process.stdin }).on('line', (l) => {
 `);
 chmodSync(bin, 0o755);
 const { sessions, events } = await import('./db.ts');
-const { sendPrompt, interrupt, removeTree, subscribeNotices, emit } = await import('./runner.ts');
+const { answerApproval, ask, sendPrompt, interrupt, removeTree, subscribeNotices, emit, turnEnded, waitingOn } = await import('./runner.ts');
 const { transcriptEvents, limitReset } = await import('./terminal.ts');
 const limit = await import('./limit.ts');
 const skip = process.platform === 'win32' && 'runs a script as claude';
@@ -117,6 +117,27 @@ test('cancelled by hand, by a message, Stop, a rewind or archiving; not by a sub
   assert.deepEqual([states(put).at(-1), prompts(put)], ['cancelled', ['go']]);
 });
 
+test('at the reset, an open question waits for its answer; a session open on the computer without the mod is left alone', { skip }, async () => {
+  const id = await stopped(), late = soon * 1000 + HOUR;
+  limited(null);
+  limit.schedule(id, offer(id).n);
+  const q = ask(id, 'AskUserQuestion', { questions: [] }, false, () => {});
+  await limit.tick(late);
+  assert.deepEqual([waitingOn(id), states(id)], [[q], ['scheduled']]);
+  answerApproval(id, q, { decision: 'deny' });
+  const sdk = randomUUID(), entry = join(process.env.RELAY_CLAUDE_SESSIONS!, 'x.json');
+  sessions.update(id, { sdk_session_id: sdk });
+  mkdirSync(process.env.RELAY_CLAUDE_SESSIONS!, { recursive: true });
+  writeFileSync(entry, JSON.stringify({ pid: process.ppid, sessionId: sdk, entrypoint: 'cli', kind: 'interactive' }));
+  await limit.tick(late);
+  assert.deepEqual(states(id), ['scheduled'], 'its mod may still connect');
+  notices.length = 0;
+  await limit.tick(late + HOUR);
+  rmSync(entry);
+  assert.deepEqual([states(id), prompts(id)], [['scheduled', 'cancelled'], ['go']]);
+  assert.match(notices.find((n) => n.sessionId === id).preview, /open on your computer/);
+});
+
 test('the limit still holds: once more at the new reset, then the user is told and nothing is sent', { skip }, async () => {
   const id = await stopped();
   limit.schedule(id, offer(id).n);
@@ -166,4 +187,12 @@ test('only a limit that waiting lifts counts, in a transcript from the computer 
   const line = (error: string) => JSON.stringify({ type: 'assistant', error, quotaLimits: info, message: { model: '<synthetic>', content: [{ type: 'text', text: 'x' }] } });
   assert.deepEqual(transcriptEvents(line('rate_limit'), 's').map((e) => e.type), ['assistant', 'relay_limit']);
   assert.deepEqual(transcriptEvents(line('server_error'), 's').map((e) => e.type), ['assistant']);
+});
+
+test('a sub-session stopped with its archived parent does not start the parent again', { skip }, async () => {
+  const parent = create(), child = create();
+  sessions.update(child, { parent_id: parent } as any);
+  sessions.archive(parent);
+  turnEnded(child, 'stopped', false);
+  assert.deepEqual([prompts(parent), of(parent, 'relay_child').length, sessions.get(parent)!.status], [[], 1, 'idle']);
 });
