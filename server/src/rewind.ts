@@ -173,8 +173,9 @@ const visiblePrompts = db.prepare(`SELECT seq, json FROM events WHERE session_id
 const LOCAL_COMMAND = /^\/(rename|compact|rewind|clear|model|effort|permissions|context|cost|usage|status|config|help|resume|exit|btw)\b/;
 export function promptsOf(sessionId: string): { seq: number; text: string; first: boolean }[] {
   const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
+  const review = sessions.get(sessionId)?.agent === 'codex' ? /^\/review(\s|$)/ : /^$/; // Codex's own review: no message in its history to go back to
   return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? ''), first: i === 0 }))
-    .filter((p) => !LOCAL_COMMAND.test(p.text.trim())).map((p) => ({ ...p, text: p.text.slice(0, 300) })).reverse();
+    .filter((p) => !LOCAL_COMMAND.test(p.text.trim()) && !review.test(p.text.trim())).map((p) => ({ ...p, text: p.text.slice(0, 300) })).reverse();
 }
 
 /** The last message before byte `at` of the transcript (after a restart: no tip in memory). */

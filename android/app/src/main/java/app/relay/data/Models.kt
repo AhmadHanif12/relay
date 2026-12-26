@@ -143,7 +143,7 @@ fun modelOptions(models: List<ModelInfo>) = models.map { Option(it.value, it.dis
 /** "" key = null (model default). Only levels [model] supports. */
 fun effortOptions(model: ModelInfo?) =
     listOf(Option("", "Model default", "Whatever the model normally uses")) +
-        (model?.efforts ?: ALL_EFFORTS).map { Option(it, it.replaceFirstChar(Char::uppercase), "") }
+        (model?.efforts ?: ALL_EFFORTS).map { Option(it, it.replaceFirstChar(Char::uppercase), if (it == "persistent") "Works for hours or days, sleeping between checks" else "") }
 fun effortLabel(e: String?) = e?.replaceFirstChar(Char::uppercase) ?: "Default"
 
 val WINDOWS = listOf(

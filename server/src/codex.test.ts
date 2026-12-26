@@ -301,6 +301,34 @@ test('the shell wrapper goes only when what is left is exactly the script', () =
   assert.equal(last(id, 'relay_approval').input.command, 'rm -rf build');
 });
 
+test('thinking shows as Claude\'s does, unless it is empty; a sub-agent\'s stays out', () => {
+  const { id, threadId } = session();
+  const done = (thread: string, item: object) => onNotify('item/completed', { threadId: thread, turnId: 't', item: { type: 'reasoning', content: [], ...item } });
+  done(threadId, { id: 'r0', summary: [] }); done(threadId, { id: 'r1', summary: [' '] });
+  done(threadId, { id: 'r2', summary: ['**Plan**', 'Look first.'] });
+  onNotify('item/completed', { threadId, turnId: 't', item: { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: `kid-${id}`, agentPath: 'x' } });
+  done(`kid-${id}`, { id: 'r3', summary: ['hm'] });
+  assert.deepEqual(log(id).filter((e) => e.type === 'assistant').map((e) => (e.data as any).message.content[0]).filter((b) => b.type !== 'tool_use'),
+    [{ type: 'thinking', thinking: '**Plan**\n\nLook first.' }]);
+});
+
+test('a wait has a row that says until when, done when it is over or stopped', () => {
+  const { id, threadId } = session(), at = new Date(2026, 0, 5, 14, 0).getTime();
+  assert.equal(codex.waitsUntil({ startedAtMs: at, durationMs: 125 * 60_000 }, at), 'until 16:05 (2 h 5 min)');
+  assert.equal(codex.waitsUntil({ startedAtMs: at, durationMs: 45_000 }, at), 'until 14:00 (45 s)');
+  assert.match(codex.waitsUntil({ startedAtMs: at, durationMs: 24 * 3600_000 }, at), /^until Tue,? 6 Jan,? (at )?14:00 \(24 h\)$/);
+  onNotify('turn/started', { threadId, turn: { id: 't' } });
+  const wait = (n: string) => ({ id: n, type: 'sleep', durationMs: 1800_000, startedAtMs: at });
+  onNotify('item/started', { threadId, turnId: 't', item: wait('s1') });
+  assert.match(JSON.stringify(last(id, 'assistant').message.content), /"id":"s1","name":"Wait","input":\{"description":"until .*\(30 min\)"/);
+  assert.equal(last(id, 'user'), undefined);
+  onNotify('item/completed', { threadId, turnId: 't', item: { ...wait('s1'), completedAtMs: at + 60_000 } }); // woken by a message
+  assert.equal(last(id, 'user').message.content[0].content, 'Waited 1 min');
+  onNotify('item/started', { threadId, turnId: 't', item: wait('s2') });
+  onNotify('turn/completed', { threadId, turn: { id: 't', status: 'interrupted' } });
+  assert.deepEqual(log(id).filter((e) => e.type === 'user').map((e) => (e.data as any).message.content[0].tool_use_id), ['s1', 's2']);
+});
+
 test('a web search gets its row with its query and results; viewed and generated images show as pictures', () => {
   const { id, threadId } = session();
   const both = (start: object, end: object) => {
@@ -537,6 +565,7 @@ test('bringing a Codex session in: its conversation, in the default mode without
     { type: 'userMessage', id: 'u1', clientId: null, content: [{ type: 'text', text: 'hi' }, { type: 'image', url: 'data:image/png;base64,iVBORw0KGgo=' }] },
     { type: 'commandExecution', id: 'c1', command: 'ls', status: 'completed', exitCode: 0, aggregatedOutput: 'a' },
     { type: 'subAgentActivity', id: 's1', kind: 'started', agentThreadId: 'kid', agentPath: 'helper' },
+    { type: 'reasoning', id: 'r0', summary: [], content: [] }, { type: 'reasoning', id: 'r1', summary: ['Hm'], content: [] },
     { type: 'agentMessage', id: 'm1', text: 'hello', questions: [{ title: 'Which?', options: [] }] }] }];
   let open = true;
   answer = (m) => {
@@ -560,7 +589,7 @@ test('bringing a Codex session in: its conversation, in the default mode without
   for (const p of [calls.find((c) => c.method === 'thread/fork')!.params, calls.slice(from).find((c) => c.method === 'thread/resume')!.params])
     assert.deepEqual([p.sandbox, p.approvalPolicy, p.approvalsReviewer, p.runtimeWorkspaceRoots], ['workspace-write', 'on-request', 'user', [HOME]]);
   const ev = log(s!.id);
-  assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'result']);
+  assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'assistant', 'result']);
   assert.equal((ev[0].data as any).images.length, 1);
   assert.equal(waitingOn(s!.id).length, 0, 'an old question asks nothing now');
   assert.equal((ev.at(-1)!.data as any).result, 'hello');
