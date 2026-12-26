@@ -65,7 +65,7 @@ class Fake {
     const t = this.threads.get(p.threadId);
     if (this.draining && /^(turn\/(start|steer)|thread\/(resume|start))$/.test(method)) throw Object.assign(new Error('Server is draining; retry after reconnecting'), { data: { reason: 'serverShuttingDown' } });
     switch (method) {
-      case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] }] };
+      case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [], serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed.' }] }, { id: 'gpt-5-mini', displayName: 'y', description: '', supportedReasoningEfforts: [] }] };
       case 'account/rateLimits/read': return this.limits;
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
@@ -250,6 +250,22 @@ it('/compact during a turn runs when it ends', async () => {
   assert.match(said(id), /compacts the conversation when this turn ends/);
   fake.end(thread);
   await until('compacting', () => compacts() === 1);
+});
+
+it('each turn says the speed: standard by name, and never one the model lacks', async () => {
+  assert.deepEqual((await codex.modelList()).map((m) => m.tiers), [[{ id: 'priority', name: 'Fast', description: '2x speed. Uses your plan or credits faster' }], []]);
+  const { id, thread } = session();
+  const turn = async (p: { speed?: string | null; model?: string }) => {
+    sessions.update(id, p);
+    await codex.send(id, 'hi', []);
+    fake.end(thread);
+    await until('over', () => !fake.running(thread) && sessions.get(id)!.status === 'idle');
+    return starts(thread).at(-1).serviceTier;
+  };
+  assert.equal(await turn({ model: 'gpt-5' }), null, 'off unless picked, whatever Codex kept or its config says');
+  assert.equal(await turn({ speed: 'priority' }), 'priority');
+  assert.equal(await turn({ model: 'gpt-5-mini' }), null);
+  assert.equal(await turn({ model: 'gpt-5', speed: null }), null);
 });
 
 const reviews = (t: FakeThread) => fake.calls.filter((c) => c.method === 'review/start' && c.params.threadId === t.id).map((c) => c.params.target);

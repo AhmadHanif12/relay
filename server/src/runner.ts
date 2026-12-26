@@ -149,7 +149,8 @@ function start(sessionId: string): Runner {
       // ponytail: set when the CLI starts; a rename in the app shows there after the next start.
       env: { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION ?? 'true', RELAY_SESSION: '1', CLAUDE_CODE_SESSION_NAME: s.title },
       ...(s.effort ? { effort: s.effort as EffortLevel } : {}),
-      ...(s.compact_window ? { settings: { autoCompactWindow: compactValue(s.compact_window) } } : {}),
+      // Fast mode is off in the SDK unless asked for here, whatever the user's own settings say.
+      ...(s.compact_window || s.speed ? { settings: { ...(s.compact_window ? { autoCompactWindow: compactValue(s.compact_window) } : {}), ...(s.speed ? { fastMode: true } : {}) } } : {}),
       mcpServers: { relay: relayTools(sessionId) },
       canUseTool: askPhone(sessionId),
       allowedTools: ['mcp__relay__start_session', 'mcp__relay__message_session', 'mcp__relay__read_session', 'mcp__relay__send_file'],
@@ -926,7 +927,7 @@ export function answerApproval(sessionId: string, id: string, a: Answer): boolea
 const compactValue = (w: string) => (w === 'auto' ? 'auto' : Number(w)) as never;
 
 /** Apply new settings to the running CLI, if any; the DB row is the source of truth for the next start. */
-export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null }) {
+export async function applySettings(sessionId: string, p: { model?: string; permission_mode?: string; effort?: string | null; compact_window?: string | null; speed?: string | null }) {
   // Codex takes a mode with each turn: a turn begun under a looser one is stopped before the chat shows the new one.
   if (p.permission_mode && sessions.get(sessionId)?.agent === 'codex') await codex.modeChanged(sessionId, p.permission_mode);
   const q = runners.get(sessionId)?.q;
@@ -936,9 +937,11 @@ export async function applySettings(sessionId: string, p: { model?: string; perm
     const flags: Record<string, unknown> = {};
     if (p.effort !== undefined) flags.effortLevel = p.effort;
     if (p.compact_window !== undefined) flags.autoCompactWindow = p.compact_window ? compactValue(p.compact_window) : null;
+    if (p.speed !== undefined) flags.fastMode = !!p.speed;
     if (Object.keys(flags).length) await q.applyFlagSettings(flags as never);
   }
-  emit(sessionId, 'relay_settings', p);
+  // An older web app can't draw a change it has no words for, so a speed alone goes with its model.
+  emit(sessionId, 'relay_settings', p.speed !== undefined ? { model: sessions.get(sessionId)?.model, ...p } : p);
 }
 
 export type BtwTurn = { q: string; a: string };
@@ -974,7 +977,7 @@ export async function btw(sessionId: string, text: string, history: BtwTurn[]): 
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       env: { ...process.env, RELAY_SESSION: '1' },
       mcpServers: { relay: relayTools(sessionId) },
-      settings: { disableAllHooks: true },
+      settings: { disableAllHooks: true, ...(s.speed ? { fastMode: true } : {}) }, // fast and standard have separate caches
       hooks: { PreToolUse: [{ hooks: [async () => BTW_DENY] }] },
       maxTurns: 3, // a refused tool call costs a turn; the answer comes in the next
     },

@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import WebSocket from 'ws';
-import type { Command } from './commands.js';
+import type { Command, Tier } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
 import { insideRoot, mimeOf } from './fsguard.js';
 import { entriesOf, tasksOf, type Task } from './tasks.js';
@@ -312,12 +312,14 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   if (!now) return;
   const { sandboxPolicy, approvalPolicy, approvalsReviewer } = policy(now.permission_mode);
   const effort = now.effort ?? list.find((m) => m.value === now.model)?.defaultEffort ?? t.effort ?? null;
+  // Codex keeps a thread's last speed too, even on a model without it: null puts it back to standard, whatever its config says.
+  const serviceTier = list.find((m) => m.value === now.model)?.tiers.some((x) => x.id === now.speed) ? now.speed : null;
   // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
   // mode it is; its settings win over model and effort.
   const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
   const start = async () => {
     // summary: what it was thinking, in short. Models that have none leave it out.
-    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', ...(effort ? { effort } : {}) };
+    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', serviceTier, ...(effort ? { effort } : {}) };
     if (!target) return rpc.call('turn/start', { ...settings, input, clientUserMessageId, runtimeWorkspaceRoots: [now.cwd] });
     await rpc.call('thread/settings/update', settings); // a review takes the thread's
     return rpc.call('review/start', { threadId: t.threadId, target });
@@ -746,13 +748,14 @@ export async function rewindTo(sessionId: string, p: { cid?: string; text: strin
   return true;
 }
 
-export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean; defaultEffort?: string };
+export type CodexModel = { value: string; displayName: string; description: string; efforts: string[]; isDefault: boolean; defaultEffort?: string; tiers: Tier[] };
 let models: Promise<CodexModel[]> | undefined;
 /** Models this Codex login can use. Cached for the life of the server. */
 export function modelList(): Promise<CodexModel[]> {
   models ??= connect().then((rpc) => rpc.call('model/list', {})).then((r) => (r.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({
     value: m.id, displayName: m.displayName, description: m.description, isDefault: !!m.isDefault,
     efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort), defaultEffort: m.defaultReasoningEffort,
+    tiers: (m.serviceTiers ?? []).map((t: any) => ({ id: t.id, name: t.name, description: `${String(t.description ?? '').replace(/\.$/, '')}. Uses your plan or credits faster`.replace(/^\. /, '') })),
   }))).catch((e) => { models = undefined; throw e; });
   return models;
 }
