@@ -102,7 +102,7 @@ test('Codex: a goal works turn after turn, through a kill of Relay; Stop pauses 
   const models: any[] = (await api('GET', '/api/models?agent=codex')).json;
   const m = models.find((x) => /luna|mini|nano/.test(x.value)) ?? models.find((x) => x.isDefault);
   const file = join(work, 'count.txt'), lines = () => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').length : 0);
-  const id = await begin('/goal In each turn do exactly one thing: append one line "x" to count.txt and print its number of lines, with one shell command: echo x >> count.txt; wc -l count.txt. Then end the turn at once. Never append more than one line per turn. The goal is complete once count.txt has 7 lines or more.',
+  const id = await begin('/goal Run `echo x >> count.txt; wc -l count.txt` once per turn, never twice in a turn, until it says 7 or more. Then mark the goal complete with your goal tool, without another run.',
     { agent: 'codex', model: m.value, effort: m.efforts.includes('low') ? 'low' : null });
   await until('the goal shows', async () => (await session(id)).loops[0]?.state === 'working');
   await until('its second turn', async () => (await chat(id)).includes('Goes on with the goal'));
