@@ -18,7 +18,7 @@ import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Ses
 import { insideRoot, mimeOf } from './fsguard.js';
 import { entriesOf, tasksOf, type Task } from './tasks.js';
 import { git } from './git.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
+import { emit, partial, setStatus, turnEnded, ask, askInput, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -789,7 +789,7 @@ const toolResult = (t: Thread, id: string, content: string | object[], isError: 
   emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
 
 /** A quiet grey line in the chat (relay_error is the red one), in a shape the apps already draw: a command's output. */
-const note = (sessionId: string, text: string) =>
+export const note = (sessionId: string, text: string) =>
   emit(sessionId, 'user', { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: `<local-command-stdout>${text}</local-command-stdout>` } });
 const told = new Set<string>(); // warnings already shown: Codex repeats them with every thread it loads
 const general = new Set<string>(); // those about no thread in particular: shown once, in the next chat that runs something
@@ -1204,9 +1204,8 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
       if (m?.codex_approval_kind === 'mcp_tool_call' && m.tool_name && !Object.keys(p.requestedSchema?.properties ?? {}).length)
         return go(`mcp__${p.serverName}__${m.tool_name}`, m.tool_params ?? {}, [m.persist].flat().includes('session'),
           (a) => (a.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: a.always ? { persist: 'session' } : null }));
-      // ponytail: no form UI on the phone yet; declined so the turn carries on, and the user is told why.
-      emit(t.sessionId, 'relay_error', { message: `Codex's ${p.serverName ?? 'MCP'} tool asked for input Relay can't show yet${p.message ? ` ("${String(p.message).slice(0, 200)}")` : ''}, so it was declined.` });
-      return rpc.reply(id, { action: 'decline', content: null, _meta: null });
+      return askInput(t.sessionId, { ...p, message: [t.agent && 'Asked by a sub-agent', p.message].filter(Boolean).join(' · ') },
+        (r) => { asks.delete(id); rpc.reply(id, { action: r.action, content: r.content ?? null, _meta: null }); }, (card) => asks.set(id, card));
     }
     default:
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });

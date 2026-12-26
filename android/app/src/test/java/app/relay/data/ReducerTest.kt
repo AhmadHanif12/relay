@@ -230,6 +230,11 @@ class ReducerTest {
         assertEquals(false, items[0].expired(emptySet())) // decided, not expired
         val cancelled = items[4].copy(result = ApprovalResult("cancelled", null, null))
         assertEquals("Cancelled · Write /a", approvalLine(cancelled))
+        // An MCP server's form (fields left empty) and its link.
+        assertEquals("Answered: Blue · 2", approvalLine(items[2].copy(result = ApprovalResult("allow", null, mapOf("Color" to "Blue", "Note" to "", "Count" to "2")))))
+        val link = toItems(listOf(ev(1, "relay_approval", """{"id":"l","tool":"OpenLink","input":{"server":"asker","host":"a.example","url":"https://a.example/x"}}"""),
+            ev(2, "relay_approval_result", """{"id":"l","decision":"allow"}"""))).single() as ChatItem.Approval
+        assertEquals("Allowed · Open a link https://a.example/x", approvalLine(link))
     }
 
     @Test fun exitPlanFallsBackToPlanFile() {

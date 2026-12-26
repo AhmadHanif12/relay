@@ -171,3 +171,17 @@ test('older Claude Code is found by --resume in the process list: ps on Linux/ma
   assert.deepEqual([...resumedIn(win, 4242)], [[a, 'terminal'], [b, 'desktop app']]);
   assert.equal(resumedIn('').size, 0); // command missing or failed: registry only
 });
+
+test('a Monitor started on the computer is a running task until it ends; what it reports meanwhile is no end, and no prompt', () => {
+  const u = (content: unknown, extra = {}) => line({ type: 'user', message: { role: 'user', content }, ...extra });
+  const start = (n: number) => [
+    line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: `tm${n}`, name: 'Monitor', input: { command: 'tail -f x.log', description: 'errors in x.log' } }] } }),
+    u([{ type: 'tool_result', tool_use_id: `tm${n}`, content: 'Monitor started' }], { toolUseResult: { taskId: `m${n}`, timeoutMs: 600000, persistent: false } })];
+  const said = (n: number, event: string, status = '') => u(`<task-notification>\n<task-id>m${n}</task-id>\n${status}<summary>Monitor event: "errors in x.log"</summary>\n<event>${event}</event>\n</task-notification>`);
+  const ev = transcriptEvents([...start(1), said(1, 'boom'), ...start(2), said(1, '[Monitor expired after 10m with 1 events delivered. Restart it.]'), said(2, 'last', '<status>completed</status>\n'),
+    // Another tool's result with a taskId (TaskStop, TaskUpdate) starts nothing.
+    u([{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }], { toolUseResult: { taskId: '3', success: true } })].join('\n'), 's');
+  assert.deepEqual(ev.filter((e) => e.type === 'system').map((e) => [e.data.subtype, e.data.task_id, e.data.task_type ?? e.data.status, e.data.description]), [
+    ['task_started', 'm1', 'local_bash', 'errors in x.log'], ['task_started', 'm2', 'local_bash', 'errors in x.log'], ['task_notification', 'm1', 'completed', undefined], ['task_notification', 'm2', 'completed', undefined]]);
+  assert.ok(!ev.some((e) => e.type === 'relay_prompt'));
+});

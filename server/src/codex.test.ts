@@ -155,6 +155,24 @@ test('MCP input requests are declined and the user is told', () => {
   assert.match(last(id, 'relay_error').message, /github.*Pick a repo.*declined/);
 });
 
+test('an MCP form or link is answered on the phone, in the shape Codex wants', () => {
+  const { id, threadId } = session();
+  const { rpc, replies } = fakeRpc();
+  const ask = (n: number, more: object) => { onRequest(rpc, n, 'mcpServer/elicitation/request', { threadId, serverName: 'github', message: 'Which?', _meta: null, ...more }); return last(id, 'relay_approval'); };
+  const form = { mode: 'form', requestedSchema: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] } };
+  answerApproval(id, ask(1, form).id, { decision: 'allow', answers: { n: 'x' } });
+  assert.deepEqual(replies, [], 'asked again instead');
+  answerApproval(id, approvalId(id), { decision: 'allow', answers: { n: '4' } });
+  const link = ask(2, { mode: 'url', url: 'https://github.com/login', elicitationId: 'e' });
+  assert.deepEqual([link.tool, link.input.host], ['OpenLink', 'github.com']);
+  answerApproval(id, link.id, { decision: 'allow' });
+  answerApproval(id, ask(3, form).id, { decision: 'deny' });
+  assert.deepEqual(replies.map((r) => r.result), [{ action: 'accept', content: { n: 4 }, _meta: null }, { action: 'accept', content: null, _meta: null }, { action: 'decline', content: null, _meta: null }]);
+  ask(4, form);
+  onNotify('serverRequest/resolved', { threadId, requestId: 4 }); // settled in Codex: the card goes
+  assert.deepEqual(waitingOn(id), []);
+});
+
 test('relay tool calls run for the calling session, refusals as success: false', async () => {
   const { threadId } = session();
   const { rpc, replies } = fakeRpc();
