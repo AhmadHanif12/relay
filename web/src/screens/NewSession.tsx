@@ -20,12 +20,12 @@ export const effortOptions = (efforts: string[]) =>
 export const speedOptions = (tiers: Tier[]) =>
   [{ key: '', label: 'Standard', desc: 'Normal speed and usage' }, ...tiers.map((t) => ({ key: t.id, label: t.name, desc: t.description }))];
 
-// The last session's agent, model, effort, speed and mode, to start the next one with. Never Bypass: that's picked each time.
-type Last = { agent?: Agent; model?: string | null; effort?: string | null; speed?: string | null; mode?: string };
+// The last session's agent, model, effort and mode, to start the next one with. Never Bypass or a faster speed (it costs more): those are picked each time.
+type Last = { agent?: Agent; model?: string | null; effort?: string | null; mode?: string };
 const lastPicks = (): Last => {
   try {
     const l = JSON.parse(localStorage.getItem('relay.new') ?? '{}') ?? {};
-    return { agent: AGENTS.find((a) => a.key === l.agent)?.key, model: l.model, effort: l.effort, speed: l.speed, mode: modesOf().find((m) => m.key === l.mode && m.key !== 'bypassPermissions')?.key };
+    return { agent: AGENTS.find((a) => a.key === l.agent)?.key, model: l.model, effort: l.effort, mode: modesOf().find((m) => m.key === l.mode && m.key !== 'bypassPermissions')?.key };
   } catch { return {}; }
 };
 
@@ -53,7 +53,7 @@ export default function NewSession() {
   const [mode, setMode] = useState(last.mode ?? 'acceptEdits');
   const modeInfo = modesOf(agent).find((m) => m.key === mode)!;
   const [wanted, setEffort] = useState<string | null>(last.effort ?? null);
-  const [wantSpeed, setSpeed] = useState<string | null>(last.speed ?? null);
+  const [wantSpeed, setSpeed] = useState<string | null>(null);
   const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
   const first = useRef<HTMLTextAreaElement>(null);
@@ -81,7 +81,7 @@ export default function NewSession() {
   const start = useMutation({
     mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), files: await att.upload(base, att.items), effort, speed, compact_window: claude ? win : null }),
     onSuccess: (s) => {
-      try { localStorage.setItem('relay.new', JSON.stringify({ agent, model: picked, effort, speed, mode: mode === 'bypassPermissions' ? last.mode : mode })); } catch { /* private mode */ }
+      try { localStorage.setItem('relay.new', JSON.stringify({ agent, model: picked, effort, mode: mode === 'bypassPermissions' ? last.mode : mode })); } catch { /* private mode */ }
       att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`;
     },
   });

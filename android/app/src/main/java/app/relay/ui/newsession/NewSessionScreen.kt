@@ -180,7 +180,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
         loading = false
     }
 
-    // Starts from the last session's agent, model, effort, speed and mode. Never Bypass: that's picked each time.
+    // Starts from the last session's agent, model, effort and mode. Never Bypass or a faster speed (it costs more): those are picked each time.
     val ctx = LocalContext.current
     val last = remember { ctx.getSharedPreferences("relay.new", Context.MODE_PRIVATE) }
     var agent by rememberSaveable { mutableStateOf(last.getString("agent", null)?.takeIf { a -> AGENTS.any { it.key == a } } ?: "claude") }
@@ -188,7 +188,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     var wantModel by rememberSaveable { mutableStateOf(last.getString("model", null)) }   // null = the agent's default
     var mode by rememberSaveable { mutableStateOf(last.getString("mode", null)?.takeIf { m -> m != "bypassPermissions" && modesOf(agent).any { it.key == m } } ?: "acceptEdits") }
     var wantEffort by rememberSaveable { mutableStateOf(last.getString("effort", null)) } // null = model default
-    var wantSpeed by rememberSaveable { mutableStateOf(last.getString("speed", null)) }   // null = standard
+    var wantSpeed by rememberSaveable { mutableStateOf<String?>(null) }   // null = standard
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
     val (models, modelsError) = rememberModelsState(api, agent)
     // Not in the list (nothing picked, a remembered one that's gone, the list still loading): the agent's default.
@@ -364,7 +364,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 scope.launch {
                     try {
                         val id = api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList()), speed).id
-                        last.edit().putString("agent", agent).putString("model", wantModel).putString("effort", effort).putString("speed", speed)
+                        last.edit().putString("agent", agent).putString("model", wantModel).putString("effort", effort)
                             .apply { if (mode != "bypassPermissions") putString("mode", mode) }.apply()
                         onStarted(machine.id, id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
