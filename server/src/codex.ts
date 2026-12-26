@@ -313,7 +313,8 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   // mode it is; its settings win over model and effort.
   const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
   const start = async () => {
-    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(effort ? { effort } : {}) };
+    // summary: what it was thinking, in short. Models that have none leave it out.
+    const settings = { threadId: t.threadId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode, approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, summary: 'auto', ...(effort ? { effort } : {}) };
     if (!target) return rpc.call('turn/start', { ...settings, input, clientUserMessageId, runtimeWorkspaceRoots: [now.cwd] });
     await rpc.call('thread/settings/update', settings); // a review takes the thread's
     return rpc.call('review/start', { threadId: t.threadId, target });
@@ -458,12 +459,12 @@ async function follow(sessionId: string): Promise<boolean> {
     // Cut off, or the turn before the one we lost (updated_at: when the prompt set the session running).
     if (!turn || (!runs && (!['completed', 'failed'].includes(turn.status) || (turn.completedAt + 1) * 1000 <= s.updated_at))) return false;
     const log = events.after(sessionId, 0);
-    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
+    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
     for (const i of turn.items ?? []) {
       const item = { ...i, turnId: turn.id };
       if (item.type === 'userMessage') continue;
       const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
-      if (said.has(text ?? item.id)) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
+      if (said.has(text ?? (item.type === 'reasoning' ? thought(item) : item.id))) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
       if (item.status === 'inProgress') started(t, item); else completed(t, item);
     }
     if (runs) setRunning(sessionId); else finish(t, turn);
@@ -698,6 +699,8 @@ export function patchCard(changes: Change[]): { name: string; input: Record<stri
   return { name: 'MultiEdit', input: { file_path, edits: changes.map((x) => patchInput([x])) }, reason: `${changes.length} files, in this order: ${changes.map(changeLine).join('; ')}` };
 }
 
+const thought = (item: any) => (item.summary ?? []).filter((x: string) => x.trim()).join('\n\n');
+
 /** tool_use blocks for a Codex item, once per item. */
 function use(t: Thread, item: any) {
   if (t.used.has(item.id)) return;
@@ -798,6 +801,9 @@ function completed(t: Thread, item: any) {
       if (item.text?.trim()) { t.lastText = item.text; assistant(t, [{ type: 'text', text: item.text }]); }
       // Asked without waiting: the turn ends, or carries on meanwhile. The answer goes back as a message.
       if (item.questions?.length) card(t.sessionId, 'AskUserQuestion', { questions: item.questions.map((q: any) => ({ question: q.title, header: '', multiSelect: false, options: (q.options ?? []).map((label: string) => ({ label })) })) });
+      return;
+    case 'reasoning':
+      if (thought(item)) assistant(t, [{ type: 'thinking', thinking: thought(item) }]);
       return;
     case 'plan': // plan mode's answer; the card comes when the turn ends
       if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }

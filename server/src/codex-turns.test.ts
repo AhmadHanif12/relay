@@ -337,6 +337,22 @@ it('a commit made in the app does not turn a command into a message: its note wa
   assert.match(starts(thread)[0].input[0].text, /^\[Relay: The user committed\.\]\n\nnext$/);
 });
 
+it('summaries of its thinking are asked for; after a restart one already shown is not shown twice', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  assert.equal(starts(thread)[0].summary, 'auto');
+  await codex.interrupt(id);
+
+  const b = session(), think = (n: string) => ({ id: `rs${n}`, type: 'reasoning', summary: [n, ' '], content: [] });
+  emit(b.id, 'assistant', { message: { content: [{ type: 'thinking', thinking: 'one' }] } });
+  b.thread.turns.push({ id: 'u', status: 'inProgress', items: [think('one'), think('two')] });
+  assert.equal(await codex.pickUp(b.id), true);
+  assert.deepEqual(data(b.id, 'assistant').map((d) => d.message.content[0].thinking ), ['one', 'two']);
+  await codex.interrupt(b.id);
+  await until('over', () => data(b.id, 'result').length);
+  assert.equal(data(b.id, 'result')[0].result, '', 'thinking is not the answer');
+});
+
 it('retries show once, warnings once per chat', async () => {
   const { id, thread } = session();
   await codex.send(id, 'go', []);

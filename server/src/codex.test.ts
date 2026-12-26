@@ -301,6 +301,17 @@ test('the shell wrapper goes only when what is left is exactly the script', () =
   assert.equal(last(id, 'relay_approval').input.command, 'rm -rf build');
 });
 
+test('thinking shows as Claude\'s does, unless it is empty; a sub-agent\'s stays out', () => {
+  const { id, threadId } = session();
+  const done = (thread: string, item: object) => onNotify('item/completed', { threadId: thread, turnId: 't', item: { type: 'reasoning', content: [], ...item } });
+  done(threadId, { id: 'r0', summary: [] }); done(threadId, { id: 'r1', summary: [' '] });
+  done(threadId, { id: 'r2', summary: ['**Plan**', 'Look first.'] });
+  onNotify('item/completed', { threadId, turnId: 't', item: { id: 'a', type: 'subAgentActivity', kind: 'started', agentThreadId: `kid-${id}`, agentPath: 'x' } });
+  done(`kid-${id}`, { id: 'r3', summary: ['hm'] });
+  assert.deepEqual(log(id).filter((e) => e.type === 'assistant').map((e) => (e.data as any).message.content[0]).filter((b) => b.type !== 'tool_use'),
+    [{ type: 'thinking', thinking: '**Plan**\n\nLook first.' }]);
+});
+
 test('a web search gets its row with its query and results; viewed and generated images show as pictures', () => {
   const { id, threadId } = session();
   const both = (start: object, end: object) => {
@@ -537,6 +548,7 @@ test('bringing a Codex session in: its conversation, in the default mode without
     { type: 'userMessage', id: 'u1', clientId: null, content: [{ type: 'text', text: 'hi' }, { type: 'image', url: 'data:image/png;base64,iVBORw0KGgo=' }] },
     { type: 'commandExecution', id: 'c1', command: 'ls', status: 'completed', exitCode: 0, aggregatedOutput: 'a' },
     { type: 'subAgentActivity', id: 's1', kind: 'started', agentThreadId: 'kid', agentPath: 'helper' },
+    { type: 'reasoning', id: 'r0', summary: [], content: [] }, { type: 'reasoning', id: 'r1', summary: ['Hm'], content: [] },
     { type: 'agentMessage', id: 'm1', text: 'hello', questions: [{ title: 'Which?', options: [] }] }] }];
   let open = true;
   answer = (m) => {
@@ -560,7 +572,7 @@ test('bringing a Codex session in: its conversation, in the default mode without
   for (const p of [calls.find((c) => c.method === 'thread/fork')!.params, calls.slice(from).find((c) => c.method === 'thread/resume')!.params])
     assert.deepEqual([p.sandbox, p.approvalPolicy, p.approvalsReviewer, p.runtimeWorkspaceRoots], ['workspace-write', 'on-request', 'user', [HOME]]);
   const ev = log(s!.id);
-  assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'result']);
+  assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'assistant', 'result']);
   assert.equal((ev[0].data as any).images.length, 1);
   assert.equal(waitingOn(s!.id).length, 0, 'an old question asks nothing now');
   assert.equal((ev.at(-1)!.data as any).result, 'hello');
