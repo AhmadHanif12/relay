@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dir as dataDir, sessions, events } from './db.js';
-import { git, GitError, snapshot, treeDiff, type Changes } from './git.js';
+import { currentBranch, git, GitError, snapshot, treeDiff, type Changes } from './git.js';
 import { emit, notice } from './runner.js';
 
 // ---------------------------------------------------------------- running git and gh over the network
@@ -69,7 +69,7 @@ async function remoteDefault(root: string, remote: string): Promise<string | nul
 /** Where pushing the current branch goes: the user's own push remote, and a branch of the same name. */
 // ponytail: a branch that tracks one of another name pushes to its own name (it often just started from origin/main).
 export async function target(root: string): Promise<Target> {
-  const branch = await ok(root, 'symbolic-ref', '--short', '-q', 'HEAD');
+  const branch = await currentBranch(root);
   if (!branch) throw new GitError("No branch is checked out here (detached HEAD), so there's nothing to push");
   const head = await ok(root, 'rev-parse', '--verify', '-q', 'HEAD');
   if (!head) throw new GitError('No commits yet');
@@ -126,7 +126,7 @@ const branchesOf = async (root: string, remote: string) => (await git(root, ['fo
 
 /** The branch it's compared with (`base` if the phone names one that exists), as a local ref. */
 async function baseOf(root: string, base?: unknown): Promise<{ ref: string; name: string; bases: string[] } | null> {
-  const branch = await ok(root, 'symbolic-ref', '--short', '-q', 'HEAD');
+  const branch = await currentBranch(root);
   const t = (await git(root, ['remote'])).trim() ? await target(root).catch(() => null) : null;
   if (t) {
     const remote = await baseRemote(root, t.remote);
@@ -202,12 +202,18 @@ export type PR = { number: number; title: string; url: string; draft: boolean; b
 const PR_FIELDS = 'number,title,url,isDraft,baseRefName,headRepositoryOwner,statusCheckRollup';
 const prOf = (p: any): PR => ({ number: Number(p.number), title: String(p.title), url: /^https:\/\//.test(p.url) ? p.url : '', draft: !!p.isDraft, base: String(p.baseRefName), checks: tally(checksOf(p.statusCheckRollup)) });
 
+/** Where a remote is read from, and the first place it's pushed to: a pushurl can make those two repositories. As git has them, passwords included. */
+const urlsOf = async (root: string, remote: string) => {
+  const [from, to] = await Promise.all([git(root, ['remote', 'get-url', '--', remote]), git(root, ['remote', 'get-url', '--push', '--', remote])]);
+  return { from: from.trim(), to: to.trim() };
+};
 async function where(root: string) {
   const t = await target(root);
   const br = await baseRemote(root, t.remote);
-  const head = await repoOf(t.url.split(', ')[0]);
-  const repo = br === t.remote ? head : await repoOf(clean((await git(root, ['remote', 'get-url', '--', br])).trim()));
-  return { t, head, repo };
+  const url = await urlsOf(root, t.remote), head = await repoOf(clean(url.to));
+  const repo = br !== t.remote ? await repoOf(clean((await urlsOf(root, br)).from))
+    : url.from === url.to ? head : await repoOf(clean(url.from)).catch(() => head); // read from a mirror that isn't on GitHub
+  return { t, head, repo, pushedTo: url.from === url.to ? t.remote : url.to };
 }
 async function openPr(repo: Repo, head: Repo, branch: string): Promise<PR | null> {
   const l = JSON.parse(await gh(['pr', 'list', '--repo', slug(repo), `--head=${branch}`, '--state', 'open', '--json', PR_FIELDS])) as any[];
@@ -243,7 +249,7 @@ export async function createPr(root: string, seen: Confirmed & { base?: unknown;
   if (there) return { pr: there, existing: true, w };
   const b = await baseOf(root, seen.base);
   if (!b || b.name !== seen.base) throw new GitError('Pick a base branch that exists on the remote', 400);
-  const r = await run('git', ['ls-remote', '--', t.remote, `refs/heads/${t.branch}`], root, 20_000);
+  const r = await run('git', ['ls-remote', '--', w.pushedTo, `refs/heads/${t.branch}`], root, 20_000);
   if (r.code !== 0) throw new GitError(pushError(r.err, t));
   if (!r.out.startsWith(t.head)) throw new GitError(`${t.remote} doesn't have your latest commits yet. Push first.`);
   const from = slug(repo) === slug(head) ? t.branch : `${head.owner}:${t.branch}`;
@@ -336,11 +342,15 @@ export function trimLog(raw: string, lines = 80, chars = 6000): string {
   return out.length > chars ? `…${out.slice(-chars)}` : out;
 }
 
+/** Throws once "Fix it" was used on the checks at `seq`. */
+export function notSent(sessionId: string, seq: number) {
+  if (events.after(sessionId, seq).some((x) => x.type === 'relay_checks_sent' && (x.data as { seq?: number }).seq === seq)) throw new GitError('Already sent to the session');
+}
 /** The prompt behind "Fix it": the checks failing now, with the logs of up to three. */
 export async function fixPrompt(sessionId: string, seq: number): Promise<string> {
   const e = events.after(sessionId, seq - 1)[0];
   if (e?.seq !== seq || e.type !== 'relay_checks') throw new GitError('no such checks', 404);
-  if (events.after(sessionId, seq).some((x) => x.type === 'relay_checks_sent' && (x.data as { seq?: number }).seq === seq)) throw new GitError('Already sent to the session');
+  notSent(sessionId, seq);
   const d = e.data as Result;
   const all = await commitChecks(d.repo, d.sha), bad = all.filter((c) => c.state === 'fail');
   if (!bad.length) throw new GitError(all.some((c) => c.state === 'pending') ? 'These checks are running again' : 'These checks pass now');

@@ -678,8 +678,10 @@ app.post('/api/sessions/:id/checks/:seq/fix', async (req) => {
   if (!sessions.get(id) || !Number.isInteger(Number(seq))) throw bad('not found', 404);
   const text = await ship.fixPrompt(id, Number(seq));
   await syncOutside(id);
-  emit(id, 'relay_checks_sent', { seq: Number(seq) });
+  // Nothing awaited from here on: a second tap finds it sent, and one that couldn't be sent can be tried again.
+  ship.notSent(id, Number(seq));
   sendPrompt(id, text); // or to the computer, when it's open there
+  emit(id, 'relay_checks_sent', { seq: Number(seq) });
   return { ok: true };
 });
 

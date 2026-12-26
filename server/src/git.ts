@@ -116,12 +116,15 @@ export function safePath(root: string, p: string): string | null {
   return rel && !rel.startsWith('..') && !isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '.git' ? rel.split('\\').join('/') : null;
 }
 
+/** The branch checked out, null when detached. Not --short: with a tag of the same name that gives "heads/<branch>". */
+export const currentBranch = (root: string) => git(root, ['symbolic-ref', '-q', 'HEAD']).then((s) => s.trim().replace(/^refs\/heads\//, '') || null, () => null);
+
 /** Uncommitted state of the repo containing `dir` (working tree incl. untracked vs HEAD) plus branch and worktrees. */
 export async function status(dir: string) {
   const root = await repoRoot(dir);
   if (!root) return { root: null, branch: null, head: null, worktrees: [], files: [] };
   const [branch, head, wt, base, now] = await Promise.all([
-    git(root, ['symbolic-ref', '--short', '-q', 'HEAD']).then((s) => s.trim() || null, () => null),
+    currentBranch(root),
     git(root, ['rev-parse', '--verify', '-q', 'HEAD']).then((s) => s.trim() || null, () => null),
     git(root, ['worktree', 'list', '--porcelain', '-z']).catch(() => ''),
     headTree(root), snapshot(root),

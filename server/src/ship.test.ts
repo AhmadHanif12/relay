@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 
 const HOME = realpathSync(mkdtempSync(join(tmpdir(), 'relay-ship-'))), BIN = join(HOME, 'bin'), BARE = join(HOME, 'github.git'), GH = join(HOME, 'gh');
 for (const d of [BIN, GH]) mkdirSync(d);
-Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false', GIT_CONFIG_NOSYSTEM: '1',
+Object.assign(process.env, { HOME, RELAY_DATA: join(HOME, 'data'), RELAY_OWNER: 'me@example.com', PORT: '0', CODEX_BIN: 'false', RELAY_TS_BIN: 'false', RELAY_MAX_LIVE: '-1', /* no Claude can start */ GIT_CONFIG_NOSYSTEM: '1',
   PATH: `${BIN}${delimiter}${process.env.PATH}`, GIT_SSH_COMMAND: join(BIN, 'fakessh') });
 for (const k of ['RELAY_SOCKET', 'RELAY_PREVIEW_SOCKET', 'XDG_CONFIG_HOME', 'GH_TOKEN', 'GITHUB_TOKEN']) delete process.env[k];
 writeFileSync(join(HOME, '.gitconfig'), '[user]\n\tname = Test\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
@@ -18,6 +18,7 @@ const script = (name: string, body: string) => { writeFileSync(join(BIN, name), 
 script('fakessh', `#!/bin/sh
 [ -f "${HOME}/noauth" ] && { echo "git@github.com: Permission denied (publickey)." >&2; exit 255; }
 for a; do cmd="$a"; done
+case "$cmd" in *up/app*) exec \${cmd%% *} "${HOME}/up.git";; esac
 exec \${cmd%% *} "${BARE}"
 `);
 // Reads what to answer from files; writes down its arguments and stdin.
@@ -33,7 +34,7 @@ else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(a.at(-1))) console.log(read('lo
 else { console.error('unexpected gh ' + a.join(' ')); process.exit(1); }
 `);
 const { app } = await import('./index.ts');
-const { subscribeNotices } = await import('./runner.ts');
+const { emit, subscribeNotices } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 const { pace, checksOf, clean, fixPrompt, prefill, pushError, repoOf, trimLog } = await import('./ship.ts');
 after(async () => { await app.close(); rmSync(HOME, { recursive: true, force: true }); });
@@ -204,6 +205,47 @@ test('checks after a push: one notification and card, then Fix it sends the name
   await until('given up', () => readFileSync(join(HOME, 'data/ci-watch.json'), 'utf8') === '[]');
   assert.equal(cards().length, 2);
   off();
+});
+
+test('a tag named like the branch: pushed to the branch, and the default one still warned about', async () => {
+  const dir = join(HOME, 'tagged'); execFileSync('git', ['clone', '-q', BARE, dir]);
+  sh(dir, 'tag', 'main');
+  let t = await at('push', dir);
+  assert.deepEqual([t.branch, t.isDefault, t.isNew], ['main', true, false]);
+  sh(dir, 'switch', '-qc', 'release'); commit(dir, 'r.txt', 'r\n', 'Release'); sh(dir, 'tag', 'release');
+  assert.equal((await api('GET', `/api/git?dir=${encodeURIComponent(dir)}`)).branch, 'release');
+  t = await at('push', dir);
+  assert.equal((await api('POST', '/api/git/push', { dir, ...t })).status, 200);
+  assert.equal(sh(BARE, 'for-each-ref', '--format=%(refname) %(objectname)', '--', 'refs/heads/release', 'refs/heads/heads'), `refs/heads/release ${t.head}`);
+  assert.equal(sh(dir, 'config', 'branch.release.merge'), 'refs/heads/release');
+});
+
+test('a push URL of its own: the pull request goes from there to the repository it reads from', async () => {
+  execFileSync('git', ['clone', '-q', '--bare', BARE, join(HOME, 'up.git')]);
+  const dir = join(HOME, 'fork'); execFileSync('git', ['clone', '-q', 'git@github.com:up/app.git', dir]);
+  sh(dir, 'remote', 'set-url', '--push', 'origin', 'git@github.com:acme/app.git');
+  sh(dir, 'switch', '-qc', 'topic'); commit(dir, 't.txt', 't\n', 'Topic');
+  const t = await at('push', dir), ask = { dir, ...t, base: 'main', title: 'Topic', body: '' };
+  assert.match((await api('POST', '/api/git/pr', ask)).error, /Push first/);
+  assert.equal((await api('POST', '/api/git/push', { dir, ...t })).status, 200);
+  assert.equal((await at('pr', dir)).repo, 'up/app');
+  assert.equal((await api('POST', '/api/git/pr', ask)).status, 200);
+  assert.deepEqual(calls().at(-1)!.slice(0, 6), ['pr', 'create', '--repo', 'github.com/up/app', '--head=acme:topic', '--base=main']);
+});
+
+test('Fix it: two taps send it once; one that could not be sent can be tried again', async () => {
+  set('checks', [run('test', 'FAILURE', 1)]); set('log', 'boom');
+  const id = session(repo), failed = { repo: { host: 'github.com', owner: 'acme', name: 'app' }, branch: 'x', sha: 'a'.repeat(40), url: '', ok: false, failed: ['CI / test'], total: 1 };
+  const count = (s: string, type: string) => events.after(s, 0).filter((e) => e.type === type).length;
+  const fix = (s: string, seq: number) => api('POST', `/api/sessions/${s}/checks/${seq}/fix`);
+  const { seq } = emit(id, 'relay_checks', failed)!;
+  assert.deepEqual((await Promise.all([fix(id, seq), fix(id, seq)])).map((r) => r.status).sort(), [200, 409]);
+  assert.deepEqual([count(id, 'relay_prompt'), count(id, 'relay_checks_sent')], [1, 1]);
+  const full = randomUUID();
+  sessions.create({ id: full, cwd: repo, title: 'Full', agent: 'claude', model: 'haiku', permission_mode: 'plan', effort: null, compact_window: null });
+  const on = emit(full, 'relay_checks', failed)!.seq;
+  for (let i = 0; i < 2; i++) assert.equal((await fix(full, on)).status, 429);
+  assert.equal(count(full, 'relay_checks_sent'), 0);
 });
 
 test('pieces: GitHub URLs, checks, errors, prefill', async () => {
