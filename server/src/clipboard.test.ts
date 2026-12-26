@@ -26,6 +26,7 @@ test('the command that continues a session in a terminal here', () => {
   // Codex: joined to Relay's server, else it's refused while Relay has the thread open. Not on Windows (a port and a token there).
   const c = { agent: 'codex', cwd: '/w', sdk_session_id: 'abc' };
   assert.equal(resumeCommand(c, '/my data/codex.sock', 'darwin'), "cd '/w'; codex resume --remote 'unix:///my data/codex.sock' abc");
+  assert.equal(resumeCommand(c, null, 'linux'), "cd '/w'; codex resume abc", 'on the shared server');
   assert.equal(resumeCommand(c, 'x', 'win32'), null);
   assert.equal(resumeCommand({ ...s, cwd: 'C:\\p' }, 'x', 'win32'), 'cd "C:\\p"; claude --resume abc');
   assert.equal(resumeCommand({ ...c, sdk_session_id: null }, 'x', 'linux'), null);

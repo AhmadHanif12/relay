@@ -347,7 +347,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   }
   const cur = sessions.get(id)! as Record<string, unknown>;
   for (const k of Object.keys(p) as (keyof typeof p)[]) if (cur[k] === p[k]) delete p[k];
-  if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.SOCKET) }; // no-op: no note in the chat
+  if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.ownSocket()) }; // no-op: no note in the chat
   sessions.update(id, p);
   await applySettings(id, p);
   // A computer holds it but can't take the mode: the phone goes back to showing the one it really runs in.
@@ -355,7 +355,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     sessions.update(id, { permission_mode: String(cur.permission_mode) });
     emit(id, 'relay_settings', { permission_mode: cur.permission_mode });
   }
-  return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.SOCKET) };
+  return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.ownSocket()) };
 });
 
 app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
@@ -476,7 +476,7 @@ app.get('/api/sessions', async () => {
       if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
     const bg = out ? out.length : bgTasks(s.id);
     const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
-    return { ...s, parent_id: s.parent_id ?? up.get(s.id) ?? null, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id), loops: loops.shown(s.id) };
+    return { ...s, parent_id: s.parent_id ?? up.get(s.id) ?? null, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) ?? codex.terminalInfo(s), loops: loops.shown(s.id) };
   }));
 });
 
@@ -487,10 +487,10 @@ app.get('/api/sessions/:id', async (req, reply) => {
   if (!s) return reply.code(404).send({ error: 'not found' });
   // Also open in the desktop app or a terminal: that copy won't see what's sent from here.
   // With the bridge mod connected, prompts run in that copy instead, so it's no longer behind.
-  const b = bridge.bridgeInfo(s.sdk_session_id);
+  const b = bridge.bridgeInfo(s.sdk_session_id) ?? codex.terminalInfo(s);
   const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
   // resume: what continues it in a terminal here; null = can't.
-  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id), loops: loops.shown(s.id), resume: resumeCommand(s, codex.SOCKET) };
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id), loops: loops.shown(s.id), resume: resumeCommand(s, codex.ownSocket()) };
 });
 
 // "Continue on your computer": the resume command onto this computer's clipboard. Built here from the session, so the
@@ -498,11 +498,10 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.post('/api/sessions/:id/copy-resume', async (req, reply) => {
   const s = sessions.get((req.params as { id: string }).id);
   if (!s?.sdk_session_id) return reply.code(404).send({ error: 'not found' });
-  const cmd = resumeCommand(s, codex.SOCKET);
-  if (!cmd) return reply.code(409).send({ error: "Codex sessions can't be continued in a terminal on Windows yet." });
+  if (!resumeCommand(s, codex.ownSocket())) return reply.code(409).send({ error: "Codex sessions can't be continued in a terminal on Windows yet." });
   try {
     if (s.agent === 'codex') await codex.loadThread(s); // its server is up and the thread loaded by the time it's pasted
-    await copyHere(cmd);
+    await copyHere(resumeCommand(s, codex.ownSocket())!); // which server that is, is known by now
   } catch (e) { return reply.code(409).send({ error: (e as Error).message }); }
   return { ok: true };
 });
@@ -838,7 +837,8 @@ const keep = keepSaving(KEPT);
 process.on('exit', keep);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => {
   keep();
-  // Under a supervisor Codex is stopped along with Relay; elsewhere its turns go on and the next Relay picks them up.
+  // Codex's shared server goes on, turns and all, and the next Relay follows them. One of Relay's own is stopped along with it
+  // under a supervisor; elsewhere that goes on too.
   void (supervisedRun ? codex.quit() : Promise.resolve()).finally(() => { keep(); process.kill(process.pid, sig); });
 });
 
@@ -857,7 +857,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
 // What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); loops.start(cutOff); void codex.regainAll(); });
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); loops.start(cutOff); void codex.regainAll().finally(codex.watchTerminals); });
 ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));

@@ -4,16 +4,16 @@ import { spawn } from 'node:child_process';
 
 /**
  * What to type in a terminal here to go on with a session; null = not possible.
- * Codex allows a conversation one writer, and that's Relay's Codex server while Relay has it loaded: the terminal joins
- * that server, so both show the same live conversation.
+ * Codex: a plain resume joins the shared server Relay uses too, so both show the same live conversation. codexSocket: Relay
+ * runs a server of its own instead, which the terminal has to be pointed at (a conversation has one writer).
  * ponytail: not on Windows, where that server listens on a port and needs a token handed over in the environment.
  */
-export function resumeCommand(s: { agent: string; cwd: string; sdk_session_id: string | null }, codexSocket: string, platform: NodeJS.Platform = process.platform): string | null {
+export function resumeCommand(s: { agent: string; cwd: string; sdk_session_id: string | null }, codexSocket: string | null, platform: NodeJS.Platform = process.platform): string | null {
   if (!s.sdk_session_id) return null;
   const win = platform === 'win32';
   const q = (p: string) => (win ? `"${p}"` : `'${p.replaceAll("'", `'\\''`)}'`);
   if (s.agent !== 'codex') return `cd ${q(s.cwd)}; claude --resume ${s.sdk_session_id}`;
-  return win ? null : `cd ${q(s.cwd)}; codex resume --remote ${q(`unix://${codexSocket}`)} ${s.sdk_session_id}`;
+  return win ? null : `cd ${q(s.cwd)}; codex resume ${codexSocket ? `--remote ${q(`unix://${codexSocket}`)} ` : ''}${s.sdk_session_id}`;
 }
 
 // Windows: the boot task runs Relay as S4U in session 0, whose clipboard isn't the desktop's. From there a one-shot

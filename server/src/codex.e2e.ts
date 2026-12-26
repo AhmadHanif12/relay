@@ -56,7 +56,7 @@ async function ask(text: string, start?: object): Promise<string> {
 async function relayUp() {
   port = await freePort();
   server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
-    cwd: SERVER, env: { ...env, RELAY_DATA: data, PORT: String(port), RELAY_OWNER: OWNER, RELAY_HOLD_MS: '1000', RELAY_TS_BIN: 'false' },
+    cwd: SERVER, env: { ...env, RELAY_DATA: data, PORT: String(port), RELAY_OWNER: OWNER, RELAY_HOLD_MS: '1000', RELAY_TS_BIN: 'false', RELAY_CODEX_SHARED: '0' }, // not the user's own Codex server
   });
   server.stdout!.on('data', (d) => { log += d; });
   server.stderr!.on('data', (d) => { log += d; });

@@ -456,12 +456,12 @@ test('against a stand-in Codex', { skip: process.platform === 'win32' }, async (
     }
   });
 
-  await t.test('a loaded thread asks the user, and keeps the effort of the user\'s config', async () => {
+  await t.test('a loaded thread keeps its settings, and the effort of the user\'s config', async () => {
     const { id } = session('auto'), threadId = randomUUID();
     sessions.update(id, { sdk_session_id: threadId });
     answer = (m) => (m === 'thread/resume' ? { thread: { id: threadId }, reasoningEffort: 'medium' } : {});
     await codex.send(id, 'hi', []);
-    assert.equal(of('thread/resume', threadId)[0].approvalsReviewer, 'user');
+    assert.equal(of('thread/resume', threadId)[0].approvalsReviewer, undefined, 'its settings stay as they are');
     assert.equal(of('turn/start', threadId)[0].collaborationMode.settings.reasoning_effort, 'medium');
   });
 
@@ -576,7 +576,7 @@ test('Codex sessions from outside: none without Codex history, not Relay\'s or a
   assert.equal((await codex.outsideThreads('', new Set())).length, 1, 'answered since');
 });
 
-test('bringing a Codex session in: its conversation, in the default mode without the folders it was given; one open elsewhere only as a copy', { skip: unix }, async () => {
+test('bringing a Codex session in: its conversation, with the settings it has; one open elsewhere only as a copy', { skip: unix }, async () => {
   mkdirSync(join(HOME, 'sessions'), { recursive: true });
   const t = outsideThread(), fork = randomUUID();
   const turns = [{ id: 't1', status: 'completed', durationMs: 5, items: [
@@ -589,8 +589,9 @@ test('bringing a Codex session in: its conversation, in the default mode without
   answer = (m) => {
     if (m === 'thread/read') return { thread: t };
     if (m === 'thread/resume' && open) throw new Error(`thread ${t.id} already has an active writer`);
-    if (m === 'thread/resume') return { thread: { id: t.id, status: { type: 'idle' } } };
-    if (m === 'thread/fork') return { thread: { id: fork } };
+    const own = { model: 'gpt-old', modelProvider: 'openai', reasoningEffort: 'low', approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly' }, collaborationMode: { mode: 'default' } };
+    if (m === 'thread/resume') return { ...own, thread: { id: t.id, status: { type: 'idle' } } };
+    if (m === 'thread/fork') return { ...own, thread: { id: fork } };
     return m === 'thread/turns/list' ? { data: turns, nextCursor: null } : { data: [] };
   };
   await assert.rejects(codex.bringIn(t.id), (e: any) => e.statusCode === 409 && /still open/.test(e.message));
@@ -603,13 +604,34 @@ test('bringing a Codex session in: its conversation, in the default mode without
   const from = calls.length;
   const [s, twice] = await Promise.all([codex.bringIn(t.id), codex.bringIn(t.id)]);
   assert.equal(s!.id, twice!.id);
-  assert.deepEqual([s!.agent, s!.sdk_session_id, s!.permission_mode, s!.title], ['codex', t.id, 'acceptEdits', 'Fix the bug']);
+  assert.deepEqual([s!.agent, s!.sdk_session_id, s!.permission_mode, s!.title], ['codex', t.id, 'default', 'Fix the bug']);
   for (const p of [calls.find((c) => c.method === 'thread/fork')!.params, calls.slice(from).find((c) => c.method === 'thread/resume')!.params])
-    assert.deepEqual([p.sandbox, p.approvalPolicy, p.approvalsReviewer, p.runtimeWorkspaceRoots], ['workspace-write', 'on-request', 'user', [HOME]]);
+    assert.deepEqual([p.sandbox, p.approvalPolicy, p.approvalsReviewer, p.runtimeWorkspaceRoots], [undefined, undefined, undefined, undefined], 'left as they are');
   const ev = log(s!.id);
   assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'assistant', 'result']);
   assert.equal((ev[0].data as any).images.length, 1);
   assert.equal(waitingOn(s!.id).length, 0, 'an old question asks nothing now');
   assert.equal((ev.at(-1)!.data as any).result, 'hello');
   assert.equal((await codex.bringIn(t.id))!.id, s!.id);
+});
+
+test('which session a Codex terminal has open: the one it was started on, or used since, and it can move on', () => {
+  const a = randomUUID(), b = randomUUID(), c = randomUUID(), at = { [a]: 100, [b]: 0, [c]: 0 };
+  const look = (...tuis: [pid: string, since: number, ...args: string[]][]) =>
+    [...codex.opened(tuis.map(([pid, since, ...args]) => ({ pid, cwd: '/w', args, since })), Object.entries(at).map(([id, n]) => ({ id, cwd: '/w', at: n })))].sort();
+  const are = (...ids: string[]) => ids.sort();
+  assert.deepEqual(look(), []);
+  assert.deepEqual(look(['1', 200]), [], 'used before that terminal opened: not its');
+  at[a] = 210;
+  assert.deepEqual(look(['1', 200]), [a]);
+  assert.deepEqual(look(['1', 200], ['2', 300, 'resume', b]), are(a, b), 'by its id, unused so far');
+  at[b] = 400;
+  assert.deepEqual(look(['1', 200], ['2', 300, 'resume', b]), are(a, b));
+  at[b] = 450;
+  assert.deepEqual(look(['1', 200]), [a], 'closed: the other terminal does not take its session over');
+  at[c] = 500;
+  assert.deepEqual(look(['1', 200]), [c], '/new');
+  assert.deepEqual(look(['1', 200], ['3', 600, 'resume', c]), [c], 'two on one');
+  assert.deepEqual(look(['3', 600, 'resume', c]), [c]);
+  assert.deepEqual(look(), []);
 });

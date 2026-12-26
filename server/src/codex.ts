@@ -1,17 +1,16 @@
-// Codex sessions: one `codex app-server` per machine, spoken to over its JSON-RPC WebSocket.
+// Codex sessions: one `codex app-server` per machine, spoken to over its JSON-RPC WebSocket. That's the shared background
+// server Codex's own terminals use (`codex app-server daemon`), so a session is live here and in a terminal, whoever
+// started it. Relay never stops that one: it isn't Relay's.
 // Codex's thread items are written into the session log in the same shapes Claude Code produces
 // (assistant text, tool_use / tool_result, result), so the apps draw both agents with one reducer.
-// Linux/macOS: the server listens on a unix socket only this user can open (Codex keeps it in a 0700 dir),
-// so a laptop can attach to the same live threads over SSH:
-//   ssh -N -L /tmp/relay-codex.sock:<relay data dir>/codex.sock <this machine>
-//   codex --remote unix:///tmp/relay-codex.sock
-import { spawn, type ChildProcess } from 'node:child_process';
+// Where that one can't be used (Windows, an older Codex, switched off), Relay runs a server of its own on SOCKET.
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 import WebSocket from 'ws';
 import type { Command, Tier } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
@@ -23,14 +22,16 @@ import { emit, partial, setStatus, turnEnded, ask, askInput, cancelAsk, sendProm
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
-export const SOCKET = join(dataDir, 'codex.sock');
+const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex');
+const SHARED = join(CODEX_HOME, 'app-server-control', 'app-server-control.sock'); // Codex's own
+export const SOCKET = join(dataDir, 'codex.sock');                                // Relay's, when that one can't be used
 const PORT = Number(process.env.RELAY_CODEX_PORT) || 8790;
 const TOKEN_FILE = join(dataDir, 'codex.token');
 // ponytail: Windows gets loopback TCP + a token, as Relay itself does there; another local account could squat the port first.
 const LISTEN = UNIX ? ['--listen', `unix://${SOCKET}`] : ['--listen', `ws://127.0.0.1:${PORT}`, '--ws-auth', 'capability-token', '--ws-token-file', TOKEN_FILE];
 
 // Relay's permission modes as Codex sandbox + approval policy. Sent with every turn, so a looser mode waits for the next one;
-// a stricter one stops the turn that runs (modeChanged).
+// a stricter one stops the turn that runs (changed).
 // approvalsReviewer is always stated: left out, the user's Codex config could let Codex's own reviewer approve without asking the phone.
 const WRITE = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
 const POLICY: Record<string, { sandbox: string; sandboxPolicy: object; approvalPolicy: string; approvalsReviewer: string }> = {
@@ -68,18 +69,52 @@ function token(): string {
   return readFileSync(TOKEN_FILE, 'utf8').trim();
 }
 
-const dial = () => new Promise<WebSocket | null>((res) => {
-  const ws = UNIX ? new WebSocket(`ws+unix://${SOCKET}:/`) : new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Authorization: `Bearer ${token()}` } });
+const dial = (socket = SOCKET) => new Promise<WebSocket | null>((res) => {
+  const ws = UNIX ? new WebSocket(`ws+unix://${socket}:/`) : new WebSocket(`ws://127.0.0.1:${PORT}`, { headers: { Authorization: `Bearer ${token()}` } });
   ws.once('open', () => res(ws));
   ws.once('error', () => res(null));
 });
+const exec = promisify(execFile);
+let shared = false; // the connection (or the last one) is to Codex's shared server
+/** Codex's shared server has the threads: it, their turns and the terminals on it go on without Relay. */
+export const isShared = () => shared;
+/** Why Codex's shared server can't be used; null = it can. RELAY_CODEX_SHARED=0 keeps Relay on its own. */
+const whyNotShared = () => (Date.now() - askedAt < 30_000 && why ? why : (askedAt = Date.now(), why = askShared()));
+let askedAt = 0, why: Promise<'off' | 'old' | null> | undefined;
+async function askShared(): Promise<'off' | 'old' | null> {
+  if (!UNIX || process.env.RELAY_CODEX_SHARED === '0') return 'off';
+  const list = await exec(BIN, ['features', 'list'], { timeout: 10_000 }).then((r) => r.stdout, (e) => (e.code === 'ENOENT' ? null : ''));
+  if (list === null) return 'off'; // not installed: open() says so
+  // Switched off, a plain `codex` wouldn't join it, so Relay doesn't start one either.
+  const on = /^daemon_auto_start\s.*\b(true|false)\s*$/m.exec(list)?.[1];
+  return on === 'true' ? null : on ? 'off' : 'old';
+}
+/** Starts Codex's shared server as a terminal would: every session on it runs with the environment it was started in, so it
+ *  gets the user's login shell's and nothing of Relay's. Under systemd it goes in a scope of its own, or it would be
+ *  stopped along with Relay; on macOS its own session (Codex's doing) is enough. */
+async function startShared() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(RELAY_|CLAUDE|SYSTEMD_|NODE_|XPC_|npm_|(INVOCATION_ID|JOURNAL_STREAM|NOTIFY_SOCKET|MANAGERPID|PORT|CODEX_BIN)$)/.test(k)));
+  const cmd = [process.env.SHELL || '/bin/sh', '-lc', `env -u INVOCATION_ID '${BIN.replaceAll("'", `'\\''`)}' app-server daemon start`];
+  if (process.env.INVOCATION_ID) cmd.unshift('systemd-run', '--user', '--scope', '--quiet', '--collect', '--');
+  await exec(cmd[0], cmd.slice(1), { env, cwd: homedir(), timeout: 60_000 });
+}
 const connect = () => (conn ??= open().catch((e) => { conn = undefined; throw e; }));
 
 async function open(): Promise<Rpc> {
   // The one that just went away removes its socket file as it exits: not the next one's.
   await sleep(Math.max(0, closedAt + 500 - Date.now()));
   // On a unix socket, a server that answers is this user's own (left by a dev run or a restart): reuse it.
-  let ws = UNIX ? await dial() : null;
+  const why = await whyNotShared();
+  let ws: WebSocket | null = null;
+  if (!why) {
+    ws = await dial(SHARED);
+    if (!ws) { await startShared().catch((e) => console.error('codex shared server:', String(e.stderr || e.message).trim().slice(-500))); ws = await dial(SHARED); }
+  }
+  shared = !!ws;
+  const version = why === 'old' && await exec(BIN, ['--version'], { timeout: 10_000 }).then((r) => /\d+\.\d+\.\d+/.exec(r.stdout)?.[0], () => undefined);
+  if (version) warn(undefined, `Codex ${version} on this computer is too old to share its sessions with a terminal: each is live either here or there. Update it there (npm install -g @openai/codex) to have them in both`);
+  if (!why && !ws) warn(undefined, "Codex's shared server didn't start on this computer, so sessions open in a terminal aren't live here for now");
+  if (UNIX) ws ??= await dial();
   if (!ws) {
     if (UNIX) rmSync(SOCKET, { force: true });
     if (!UNIX) token();
@@ -136,6 +171,7 @@ type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: st
   began?: () => void; done?: string; later?: string[]; goOn?: boolean; retrying?: boolean; // done: the last turn that ended; later: a /compact or /review waiting for this one to end; goOn: its goal, paused for those, goes on after them
   root?: string; reviewing?: boolean;         // a review's items and end name the turn it was asked for as, not the one it runs as
   effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean;
+  own?: Own; foreign?: boolean;               // own: its settings, as Codex says they are; foreign: someone else began the running turn (a terminal)
   output?: Map<string, { raw: string; timer?: NodeJS.Timeout }> }; // what commands still running have printed (the end of it)
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const kids = new Map<string, Thread>();             // threadId -> a sub-agent's thread; its `agent` is the tool_use that started it
@@ -145,23 +181,83 @@ const cards = new Map<string, string>();             // Relay approval id -> ses
 
 const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk_session_id; return t ? threads.get(t) : undefined; };
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
+/** A thread's settings as Codex names them (thread/settings/updated; a resume's answer has two of them by other names). */
+type Own = { model?: string; modelProvider?: string; effort?: string | null; serviceTier?: string | null; approvalPolicy: unknown; approvalsReviewer?: string; sandboxPolicy: { type: string }; collaborationMode?: { mode: string; settings?: { developer_instructions?: string | null } } };
+const ownOf = (r: any): Own | undefined => (r.approvalPolicy && r.sandbox && r.collaborationMode ? { ...r, sandboxPolicy: r.sandbox, effort: r.reasoningEffort } : undefined);
+type View = Pick<Session, 'model' | 'permission_mode' | 'effort' | 'speed'>;
+/** Codex no longer has that model: a session on it goes on with the default one. */
+const retired = (o: Own, list: CodexModel[]) => o.modelProvider === 'openai' && list.length > 0 && !list.some((x) => x.value === o.model);
+/** Those as Relay's settings. A terminal can have a mix no mode stands for: it shows as the nearest one that doesn't promise
+ *  more safety than there is, and stays as it is until the user picks another (changes). */
+export function viewOf(o: Own, list: CodexModel[]): View {
+  const m = list.find((x) => x.value === o.model), box = o.sandboxPolicy.type;
+  const mode = box !== 'readOnly' && box !== 'workspaceWrite' ? 'bypassPermissions' : o.collaborationMode?.mode === 'plan' ? 'plan'
+    : box === 'readOnly' || o.approvalPolicy === 'untrusted' ? 'default' : (o.approvalsReviewer ?? 'user') !== 'user' ? 'auto' : 'acceptEdits';
+  return { model: o.model ?? '', permission_mode: mode, effort: o.effort && o.effort !== m?.defaultEffort ? o.effort : null, speed: m?.tiers.some((x) => x.id === o.serviceTier) ? o.serviceTier! : null };
+}
+const settling = new Map<string, number>(); // sessions whose settings are on their way to Codex: what it says of them meanwhile is older
+/** Shows a session with the settings its thread has. quiet: it was only just made. */
+async function showOwn(t: Thread, quiet = false, stricterOnly = false) {
+  const list = await modelList().catch(() => []), s = sessions.get(t.sessionId);
+  if (!t.own || !s || settling.has(s.id)) return;
+  const v = viewOf(t.own, list);
+  if ((t.noReviewer && v.permission_mode === 'acceptEdits' && s.permission_mode === 'auto') || (stricterOnly && stricter(v.permission_mode, s.permission_mode))) v.permission_mode = s.permission_mode;
+  if (retired(t.own, list) && list.some((x) => x.value === s.model)) { v.model = s.model; v.effort = s.effort; }
+  const diff = Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== s[k as keyof View] && !(k === 'model' && !x))) as Partial<View>;
+  if (!Object.keys(diff).length) return;
+  sessions.update(s.id, diff);
+  // Loosened there: that's the user's word for the running turn too, as in the terminal.
+  if (t.turnId && t.mode && diff.permission_mode && !stricter(t.mode, diff.permission_mode)) t.mode = diff.permission_mode;
+  if (!quiet) emit(s.id, 'relay_settings', diff.speed !== undefined ? { model: v.model, ...diff } : diff);
+}
+/** Only what the user changed in Relay goes to a thread whose settings are known: the rest may have been set in a terminal,
+ *  in ways Relay has no mode for. */
+function changes(t: Thread, now: Session, list: CodexModel[]): Record<string, unknown> {
+  const all = settingsOf(t, now, list), o = t.own;
+  if (!o) return all;
+  const v = viewOf(o, list), mode = now.permission_mode !== v.permission_mode, model = now.model !== v.model, effort = model || now.effort !== v.effort;
+  return { threadId: t.threadId,
+    ...(mode && { approvalPolicy: all.approvalPolicy, sandboxPolicy: all.sandboxPolicy, approvalsReviewer: all.approvalsReviewer }),
+    ...(model && { model: all.model }), ...(effort && all.effort && { effort: all.effort }), ...((model || now.speed !== v.speed) && { serviceTier: all.serviceTier }),
+    // Its settings win over model and effort, so they go along with either.
+    ...((mode || effort) && { collaborationMode: { mode: mode ? all.collaborationMode.mode : o.collaborationMode?.mode, settings: { ...all.collaborationMode.settings,
+      ...(!effort && { model: o.model, reasoning_effort: o.effort ?? null }), developer_instructions: mode ? null : o.collaborationMode?.settings?.developer_instructions ?? null } } }) };
+}
+/** Sends settings along with `call`, and takes them for the thread's from then on. */
+async function withSettings<T>(t: Thread, sent: Record<string, unknown>, call: () => Promise<T>): Promise<T> {
+  const id = t.sessionId;
+  settling.set(id, (settling.get(id) ?? 0) + 1);
+  try {
+    const r = await call();
+    if (t.own) t.own = { ...t.own, ...sent };
+    return r;
+  } finally { const n = settling.get(id)! - 1; if (n) settling.set(id, n); else settling.delete(id); }
+}
 export const isWorking = (sessionId: string) => !!threadOf(sessionId)?.turnId;
 
-/** What a thread is loaded with. The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can
- *  fall back if that's refused. runtimeWorkspaceRoots: a thread from a terminal keeps the folders it was given (--add-dir), and
- *  those stay writable in any sandbox. update_plan: Codex's to-do list, off by default for some models; the apps pin it
- *  (turn/plan/updated). */
+/** What a new thread starts with. The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can
+ *  fall back if that's refused. */
 const baseOf = (s: Pick<Session, 'cwd' | 'model' | 'permission_mode'>) => {
   const { sandbox, approvalPolicy } = policy(s.permission_mode);
-  return { cwd: s.cwd, runtimeWorkspaceRoots: [s.cwd], model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
+  return { cwd: s.cwd, runtimeWorkspaceRoots: [s.cwd], model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: TODO };
 };
-/** Codex lets one process at a time have a thread open. Its refusal, in words that say what to do. */
-const resume = async (rpc: Rpc, { config, ...params }: { threadId: string; config?: object }) => rpc.call('thread/resume', { ...params, excludeTurns: true,
+// update_plan: Codex's to-do list, off by default for some models; the apps pin it (turn/plan/updated).
+const TODO = { 'tools.update_plan.enabled': true };
+/** Loads a thread with the settings it has. Codex lets one process at a time have it open: its refusal, in words that say what
+ *  to do. loaded: this server had it already. */
+const resume = async (rpc: Rpc, threadId: string, again = shared): Promise<any> => {
+  const loaded = (await loadedIds(rpc)).includes(threadId);
   // Given a config, Codex loads a thread it already has afresh, which ends the commands left running in it.
-  ...(config && !(await loadedIds(rpc)).includes(params.threadId) && { config }) }).catch((e: Error) => {
-  if (!/active writer/i.test(e.message)) throw e;
-  throw Object.assign(new Error('This conversation is still open in Codex somewhere else on this computer. Close it there, wait about two minutes (Codex keeps it a little longer), then try again.'), { statusCode: 409 });
-});
+  const r = await rpc.call('thread/resume', { threadId, excludeTurns: true, ...(!loaded && { config: TODO }) }).catch(async (e: Error) => {
+    // A terminal loading it on the same server at the same moment (both are back after it restarted).
+    if (again && !loaded && /active writer/i.test(e.message)) { await sleep(1000); return resume(rpc, threadId, false); }
+    if (/no rollout found|thread not found/i.test(e.message)) throw new Error('Codex no longer has this conversation: it was deleted on the computer.');
+    if (!/active writer/i.test(e.message)) throw e;
+    throw Object.assign(new Error(`This conversation is still open in Codex somewhere else on this computer${shared ? ', which runs it apart from the others (started with -c or --no-daemon, or by another app)' : ''}. Close it there, wait about two minutes (Codex keeps it a little longer), then try again.`), { statusCode: 409 });
+  });
+  return { loaded, ...r };
+};
+const fresh = new Set<string>(); // sessions just made from a thread: its settings are theirs
 
 function load(rpc: Rpc, s: Session): Promise<Thread> {
   let p = loading.get(s.id);
@@ -171,21 +267,24 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
     // Followed before it's resumed: one with a turn still running sends that turn's items and waiting approvals along.
     const old = s.sdk_session_id ? track(s.id, s.sdk_session_id) : undefined;
     if (old) for (const b of blocksIn(events.after(s.id, 0))) if (b.type === 'tool_use') old.used.add(itemOf(b.id));
-    const base = baseOf(s);
     p = (s.sdk_session_id
-      ? resume(rpc, { threadId: s.sdk_session_id, ...base })
+      ? resume(rpc, s.sdk_session_id)
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
-      : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
+      : rpc.call('thread/start', { ...baseOf(s), serviceName: 'relay', threadSource: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then(async (r) => {
       if (unnamed.delete(s.id)) void rename(s.id, sessions.get(s.id)?.title ?? s.title, r.thread.id);
       if (old) old.effort = r.reasoningEffort;
       if (!old) { sessions.update(s.id, { sdk_session_id: r.thread.id }); return Object.assign(track(s.id, r.thread.id), { effort: r.reasoningEffort }); }
+      old.own = ownOf(r);
+      // Loaded in the shared server, a terminal may have changed them since. Else the stricter of both: neither side gets more than it chose.
+      await showOwn(old, fresh.has(s.id), !(fresh.has(s.id) || (shared && r.loaded)));
+      await catchUp(rpc, old);
       if (r.thread?.status?.type !== 'active') return old;
       // Still running (only Relay went away, or a laptop started it), under the settings it began with.
       const turn = await lastTurn(rpc, old.threadId);
       if (turn?.status !== 'inProgress' || old.done === turn.id) return old;
       old.turnId ??= turn.id; old.root ??= turn.rootTurnId;
-      old.mode ??= Object.keys(POLICY).find((m) => (POLICY[m].sandboxPolicy as { type: string }).type === r.sandbox?.type && POLICY[m].approvalPolicy === r.approvalPolicy && POLICY[m].approvalsReviewer === r.approvalsReviewer);
+      old.mode ??= old.own ? viewOf(old.own, []).permission_mode : Object.keys(POLICY).find((m) => (POLICY[m].sandboxPolicy as { type: string }).type === r.sandbox?.type && POLICY[m].approvalPolicy === r.approvalPolicy && POLICY[m].approvalsReviewer === r.approvalsReviewer);
       const now = sessions.get(s.id)?.permission_mode;
       if (old.mode && now && stricter(old.mode, now)) await tighten(old);
       return old;
@@ -201,6 +300,21 @@ export function track(sessionId: string, threadId: string): Thread {
   const t: Thread = { sessionId, threadId, mine: new Set(), items: new Map(), used: new Set() };
   threads.set(threadId, t);
   return t;
+}
+
+const lastSeen = new Map<string, string>(); // sessionId -> the turn Relay last heard begin or end
+/** Writes down the turns that ran while Relay wasn't following the thread (it was off, and a terminal went on). One that still
+ *  runs: only its prompts, the rest is follow's. */
+async function catchUp(rpc: Rpc, t: Thread) {
+  if (!shared || fresh.has(t.sessionId) || loops.goalOn(t.sessionId)) return; // ponytail: a goal's turns name no message, so one Relay saw half of can't be told from a missed one
+  const log = events.after(t.sessionId, 0) as { data: any }[];
+  const known = new Set<unknown>([lastSeen.get(t.sessionId), ...log.flatMap(({ data: d }) => [d?.turn_id, d?.cid])].filter(Boolean));
+  const turns = await lastTurns(rpc, t.threadId, 100);
+  const n = turns.findIndex((x) => known.has(x.id) || x.items?.some((i: any) => i.type === 'userMessage' && known.has(i.clientId ?? i.id)));
+  if (n < 1) return; // nothing new, or a chat from before Relay kept those ids
+  if (!log.some(({ data: d }) => d?.turn_id === turns[n].id)) { missed(t, turns[n], false); finish(t, turns[n]); } // the one Relay saw begin
+  writeHistory(t.sessionId, t.threadId, turns.slice(0, n).reverse());
+  if (turns[0].status !== 'inProgress') t.done = turns[0].id;
 }
 
 /** Loads a session's thread, so what a terminal joined to this server says in it reaches the chat too. */
@@ -309,7 +423,7 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
     if (await halt(t, true) === 'failed') throw new Error(`${STUCK} Your message wasn't sent.`);
     if (!stricter(t.mode, mode)) note(sessionId, 'Stopped the running turn: your message starts a new one in the mode you picked');
   } else if (turn) {
-    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); emit(sessionId, 'relay_steered', { cid: clientUserMessageId }); return; }
+    try { await rpc.call('turn/steer', { threadId: t.threadId, input, expectedTurnId: turn, clientUserMessageId }); t.foreign = false; emit(sessionId, 'relay_steered', { cid: clientUserMessageId }); return; }
     catch (e) {
       if (draining(e)) throw e;
       // It just ended, or takes no messages (compacting): a new turn, once this one is over.
@@ -322,9 +436,9 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   if (!now) return;
   const { approvalsReviewer } = policy(now.permission_mode);
   const start = async () => {
-    const settings = settingsOf(t, now, list);
-    if (!target) return rpc.call('turn/start', { ...settings, input, clientUserMessageId, runtimeWorkspaceRoots: [now.cwd] });
-    await rpc.call('thread/settings/update', settings); // a review takes the thread's
+    const settings = changes(t, now, list);
+    if (!target) return withSettings(t, settings, () => rpc.call('turn/start', { ...settings, input, clientUserMessageId }));
+    await withSettings(t, settings, () => rpc.call('thread/settings/update', settings)); // a review takes the thread's
     return rpc.call('review/start', { threadId: t.threadId, target });
   };
   await begin(t, { mode: now.permission_mode, stops: asOf }, () => start().catch((e: Error) => {
@@ -469,16 +583,23 @@ async function stopTurn(t: Thread) {
   if (await halt(t, false) === 'failed') emit(t.sessionId, 'relay_error', { message: STUCK });
 }
 
-/** The user picked another mode. A stricter one can't wait: Codex can't change a running turn's sandbox, so it stops. */
-export async function modeChanged(sessionId: string, mode: string) {
-  const t = threadOf(sessionId);
-  if (t && stricter(t.mode ?? 'bypassPermissions', mode)) await tighten(t);
-  else if (t && loops.goalOn(sessionId)) await connect().then((rpc) => settle(rpc, t)).catch(() => {}); // the goal's next turn
+/** The user picked other settings: the thread takes them at once, so a terminal on it goes by them too. A stricter mode can't
+ *  wait for the next turn either: Codex can't change a running turn's sandbox, so that stops. */
+export async function changed(sessionId: string, p: Partial<View>) {
+  const s = sessions.get(sessionId);
+  if (!s?.sdk_session_id) return; // its first turn brings them
+  let t = threadOf(sessionId);
+  if (!t) t = await Promise.race([connect().then((rpc) => load(rpc, s)), sleep(10_000, undefined, { ref: false })]).catch(() => undefined);
+  if (!t) return;
+  sessions.update(sessionId, p); // loading it showed the ones it had
+  if (p.permission_mode && stricter(t.mode ?? 'bypassPermissions', p.permission_mode)) await tighten(t);
+  else await connect().then((rpc) => settle(rpc, t)).catch(() => {});
 }
 /** Turns nobody here starts (a goal's, a sub-agent reporting back, a laptop) take the thread's settings, not Relay's. */
 async function settle(rpc: Rpc, t: Thread) {
   const list = await modelList().catch(() => []), s = sessions.get(t.sessionId);
-  if (s) await rpc.call('thread/settings/update', settingsOf(t, s, list));
+  const settings = s && changes(t, s, list);
+  if (settings && Object.keys(settings).length > 1) await withSettings(t, settings, () => rpc.call('thread/settings/update', settings));
 }
 async function tighten(t: Thread) {
   void connect().then((rpc) => settle(rpc, t)).catch(() => {});
@@ -525,6 +646,19 @@ async function leftOver(sessionId: string, log: { type: string; data: any }[], o
   return { ok, cut, unsent: sent.filter((p) => ![...got, ...older.flat(), ...taken].includes(p.cid)), tries };
 }
 
+/** What a turn did that the chat doesn't have yet. */
+function missed(t: Thread, turn: any, runs: boolean) {
+  const log = events.after(t.sessionId, 0);
+  const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
+  for (const i of turn.items ?? []) {
+    const item = { ...i, turnId: turn.id };
+    if (item.type === 'userMessage') continue;
+    const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
+    if (said.has(text ?? (item.type === 'reasoning' ? thought(item) : item.id))) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
+    if (item.status === 'inProgress' || (runs && item.type === 'sleep' && !item.completedAtMs)) started(t, item); else completed(t, item);
+  }
+}
+
 async function follow(sessionId: string): Promise<boolean> {
   const s = sessions.get(sessionId);
   if (!s?.sdk_session_id) return false;
@@ -536,15 +670,7 @@ async function follow(sessionId: string): Promise<boolean> {
     const runs = !!turn && t.turnId === turn.id;
     // Cut off, or the turn before the one we lost (updated_at: when the prompt set the session running).
     if (!turn || (!runs && (!['completed', 'failed'].includes(turn.status) || (turn.completedAt + 1) * 1000 <= s.updated_at))) return false;
-    const log = events.after(sessionId, 0);
-    const said = new Set(blocksIn(log.slice(log.findLastIndex((e) => e.type === 'result') + 1)).map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : b.type === 'tool_result' ? itemOf(b.tool_use_id) : '')));
-    for (const i of turn.items ?? []) {
-      const item = { ...i, turnId: turn.id };
-      if (item.type === 'userMessage') continue;
-      const text = item.type === 'agentMessage' || item.type === 'plan' ? item.text : undefined;
-      if (said.has(text ?? (item.type === 'reasoning' ? thought(item) : item.id))) { if (text) t.lastText = text; if (item.type === 'plan') t.plan = text.trim(); continue; }
-      if (item.status === 'inProgress' || (runs && item.type === 'sleep' && !item.completedAtMs)) started(t, item); else completed(t, item);
-    }
+    missed(t, turn, runs);
     if (runs) setRunning(sessionId); else finish(t, turn);
     return true;
   } catch (e) {
@@ -618,7 +744,10 @@ export function taskOutput(sessionId: string, id: string) {
 }
 
 /** Whether a Codex runs that a new connection would reach. */
-async function answers() { const ws = UNIX ? await dial() : null; ws?.close(); return !!ws; }
+async function answers() {
+  return (!(await whyNotShared()) && await there(SHARED)) || await there(SOCKET);
+}
+async function there(socket: string) { const ws = UNIX ? await dial(socket) : null; ws?.close(); return !!ws; }
 
 /** After Relay lost sight of them (it restarted, or the connection broke): what still runs is followed on, and stays
  *  listed; what doesn't gets its ending, in the list and on its row in the chat. Codex isn't started for it. */
@@ -698,12 +827,12 @@ export async function regainAll() {
   for (const s of sessions.list()) if (s.agent === 'codex') await inLine(s.id, () => regain(s.id)).catch(() => {});
 }
 
-/** Relay and Codex are being stopped together. Codex would finish its turns first, holding up the restart, with nobody
+/** Relay is being stopped, and its own Codex server with it. Codex would finish its turns first, holding up the restart, with nobody
  *  to answer it: they end now, and the next Relay tells the chats. */
 export async function quit() {
   const busy = [...threads.values(), ...kids.values()].some((t) => t.turnId || t.next);
   quitting = true;
-  if (!conn || !busy) return;
+  if (!conn || !busy || shared) return; // the shared server goes on, and the next Relay follows its turns
   await Promise.race([sleep(3000), (async () => {
     const rpc = await conn!;
     const ids: string[] = (await rpc.call('thread/loaded/list', {})).data ?? [];
@@ -751,6 +880,7 @@ export async function sideAnswer(s: Session, prompt: string): Promise<string> {
 /** Deletes the Codex thread for good (best effort: a missing Codex install or thread is fine). */
 export async function remove(s: Session) {
   if (!s.sdk_session_id) return;
+  deleted.add(s.sdk_session_id);
   threads.delete(s.sdk_session_id);
   for (const [id, k] of kids) if (k.sessionId === s.id) kids.delete(id);
   await connect().then((rpc) => rpc.call('thread/delete', { threadId: s.sdk_session_id })).catch(() => {});
@@ -1030,7 +1160,8 @@ function completed(t: Thread, item: any) {
     case 'userMessage': {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
       if (t.reviewing) return; // what Codex asks its reviewer
-      // Typed on another client attached to this thread (a laptop running `codex --remote`).
+      // Typed in a terminal on this thread.
+      if (threads.get(t.threadId) === t) touch(t.threadId); // not one from its history
       const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
       const images = saveImages((item.content ?? []).flatMap((c: any) => {
         const src = c.type === 'localImage' ? imageFile(c.path)?.source : undefined;
@@ -1105,7 +1236,7 @@ export function turnUsage(now: any, before: any) {
 const turnUsageBase = (u: any) => Object.fromEntries(['inputTokens', 'cachedInputTokens', 'outputTokens'].map((k) => [k, Math.max(0, (u?.total?.[k] ?? 0) - (u?.last?.[k] ?? 0))]));
 
 function finish(t: Thread, turn: any) {
-  t.turnId = undefined; t.done = turn.id; t.reviewing = false;
+  t.turnId = undefined; t.done = turn.id; t.reviewing = false; lastSeen.set(t.sessionId, turn.id);
   for (const i of t.items.values()) if (i.type === 'sleep') toolResult(t, i.id, 'Stopped waiting', false); // Codex doesn't say when a stop ends one
   forgetDone(t); outlived(t);
   const failed = turn.status === 'failed';
@@ -1114,7 +1245,8 @@ function finish(t: Thread, turn: any) {
   emit(t.sessionId, 'result', { type: 'result', session_id: t.threadId, turn_id: turn.id, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
-  turnEnded(t.sessionId, t.lastText, failed);
+  // Begun and still open in a terminal: whoever typed it sees it end there (bridge.ts turn, for Claude Code). Approvals still tell the phone.
+  turnEnded(t.sessionId, t.lastText, failed, !!t.foreign && inTerminal.has(t.threadId));
   if (failed && turn.error?.codexErrorInfo === 'usageLimitExceeded')
     void limitReset().then((resetsAt) => { if (resetsAt && sessions.get(t.sessionId)?.status !== 'running') emit(t.sessionId, 'relay_limit', { resetsAt }); }).catch(() => {});
   t.lastText = t.plan = undefined; t.usageAtStart = undefined;
@@ -1173,6 +1305,7 @@ export function onNotify(method: string, p: any) {
   if (quitting) return; // the next Relay tells the chat what became of the turn
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
+  if (/^thread\/(started|status\/changed|closed|archived|unarchived|deleted)$/.test(method)) threadNews(method, p, t);
   const kid = kids.get(p.threadId);
   if (kid) return kidNotify(kid, method, p);
   if (!p.threadId || t) switch (method) {
@@ -1186,14 +1319,16 @@ export function onNotify(method: string, p: any) {
   // A review's items go by the id it was asked for as: here they're the turn's that runs (the one Stop has to name).
   if (t.turnId && p.turnId && p.turnId === t.root) p = { ...p, turnId: t.turnId };
   switch (method) {
+    case 'thread/settings/updated': if (!p.threadSettings?.sandboxPolicy) return; t.own = { ...t.own, ...p.threadSettings }; return void showOwn(t);
     case 'thread/name/updated': return renamed(t.sessionId, p.threadName);
     case 'turn/started': {
       const next = t.next;
-      t.next = undefined; t.mode = next?.mode; t.retrying = false;
-      t.turnId = p.turn?.id; t.root = p.turn?.rootTurnId; t.lastText = t.plan = undefined; t.usageAtStart = undefined;
+      t.next = undefined; t.mode = next?.mode ?? (t.own && sessions.get(t.sessionId)?.permission_mode); t.retrying = false;
+      t.turnId = p.turn?.id; lastSeen.set(t.sessionId, p.turn?.id); t.root = p.turn?.rootTurnId; t.lastText = t.plan = undefined; t.usageAtStart = undefined;
       if (sessions.get(t.sessionId)?.status !== 'running') setStatus(t.sessionId, 'running'); // started from another client
       t.began?.();
       const goal = !next && loops.listOf(t.sessionId).find((l) => l.kind === 'goal' && l.state === 'working');
+      t.foreign = !next && !goal;
       if (goal) note(t.sessionId, `Goes on with the goal: ${goal.text}`);
       // Stopped, or made stricter, between asking for the turn and its start: Codex had no turn to stop until now.
       const mode = sessions.get(t.sessionId)?.permission_mode;
@@ -1234,7 +1369,8 @@ const decision = (a: Answer) => (a.decision === 'deny' ? 'decline' : a.always ? 
 
 export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
   const t = threads.get(p.threadId) ?? kids.get(p.threadId);
-  if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
+  // On the shared server a request goes to everyone on the thread, and the first answer counts: what isn't Relay's is left alone.
+  if (!t) return shared ? undefined : rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
   const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown, reason?: string) =>
     asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => {
       asks.delete(id);
@@ -1276,6 +1412,7 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
         (r) => { asks.delete(id); rpc.reply(id, { action: r.action, content: r.content ?? null, _meta: null }); }, (card) => asks.set(id, card));
     }
     default:
+      if (inTerminal.has(p.threadId)) return; // the terminal answers it
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
       return rpc.reply(id, undefined, { code: -32601, message: `Relay does not handle ${method}` });
   }
@@ -1299,8 +1436,10 @@ function lost() {
     // Only the connection broke and Codex is still there: its turn goes on, so Relay must keep following it.
     void inLine(t.sessionId, async () => {
       await sleep(500);
+      // The shared server stops for its own updates, and is back in a moment.
+      for (let i = 0; shared && i < 20 && !(await there(SHARED)); i++) await sleep(500);
       if (turn_id && !(await answers() && await follow(t.sessionId))) {
-        emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim(), turn_id });
+        emit(t.sessionId, 'relay_error', { message: shared ? "Codex's server on your computer stopped or updated itself, which ended this turn. Send a message to carry on." : `Codex stopped. ${why}`.trim(), turn_id });
         turnEnded(t.sessionId, t.lastText, true);
       }
       await regain(t.sessionId);
@@ -1309,13 +1448,13 @@ function lost() {
 }
 
 // ---------------------------------------------------------------- sessions started outside Relay (terminal, desktop app, IDE)
-const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex');
 /** Nothing to list where Codex never ran, so it isn't started for it either. */
 const everRan = () => existsSync(join(CODEX_HOME, 'sessions'));
 
 /** Where a thread was started, as a label and in a sentence. */
 const NAMES: [RegExp, string, string][] = [[/desktop/i, 'Desktop app', 'desktop app'], [/vscode/i, 'VS Code', 'editor'], [/tui|cli/i, 'Terminal', 'terminal']];
-const nameOf = (t: any) => NAMES.find(([re]) => re.test(t.originator ?? String(t.source))) ?? [/./, 'Other app', 'other app'];
+// On the shared server the originator is whoever connected to it first, so that's Relay for terminals too.
+const nameOf = (t: any) => NAMES.find(([re]) => re.test(t.originator === 'relay' ? 'tui' : t.originator ?? String(t.source))) ?? [/./, 'Other app', 'other app'];
 
 /** Another process has the thread open. Codex holds a lock file for it (seen in 0.179; an older one without says so on resume),
  *  which a crash leaves behind: only the lock itself counts, where the system lists those (Linux). */
@@ -1325,12 +1464,12 @@ function openIn(t: any): string | null {
     const { ino } = statSync(join(CODEX_HOME, 'thread-writer-locks', `${t.id}.lock`));
     let locks = '';
     try { locks = readFileSync('/proc/locks', 'utf8'); } catch { /* not Linux */ }
-    return !locks || locks.includes(`:${ino} `) ? nameOf(t)[2] : null;
+    return !locks || locks.includes(`:${ino} `) ? nameOf(t)[2] + (shared && nameOf(t)[2] === 'terminal' ? ', which runs it apart from the others (started with -c or --no-daemon)' : '') : null;
   } catch { return null; }
 }
 
 /** Not one Relay started, a sub-agent's or a throwaway, and in a folder Relay may work in. */
-const ours = (t: any) => !t.ephemeral && !t.parentThreadId && !t.source?.subAgent && t.originator !== 'relay' && !!insideRoot(t.cwd ?? '');
+const ours = (t: any) => !t.ephemeral && !t.parentThreadId && !t.source?.subAgent && t.threadSource !== 'relay' && (t.originator !== 'relay' || t.threadSource === 'user') && !!insideRoot(t.cwd ?? '');
 const titleOf = (t: any) => String(t.name || t.preview || 'Codex session').replace(/\s+/g, ' ').trim().slice(0, 80);
 
 async function look(q: string, inRelay: Set<string>, limit: number) {
@@ -1371,7 +1510,7 @@ const importing = new Map<string, Promise<Session | null>>();
 export function bringIn(threadId: string, copy = false): Promise<Session | null> {
   const have = sessions.bySdk(threadId);
   if (have) return Promise.resolve(have);
-  if (!everRan()) return Promise.resolve(null);
+  if (deleted.has(threadId) || !everRan()) return Promise.resolve(null);
   const key = `${threadId}:${copy}`;
   let p = importing.get(key);
   if (!p) importing.set(key, (p = take(threadId, copy).finally(() => importing.delete(key))));
@@ -1381,15 +1520,14 @@ async function take(threadId: string, copy: boolean): Promise<Session | null> {
   const rpc = await connect();
   const t = await rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null);
   if (!t || !ours(t)) return null;
-  const list = await modelList().catch(() => []);
-  const model = list.find((m) => m.value === t.model) ?? (t.modelProvider === 'openai' ? list.find((m) => m.isDefault) : undefined); // a retired one: the default
-  // The mode is the one a new Relay session gets, whatever the thread ran with before.
-  const s = { cwd: String(t.cwd), model: model?.value ?? String(t.model ?? ''), permission_mode: 'acceptEdits' };
-  let id = threadId;
-  if (copy) id = (await rpc.call('thread/fork', { threadId, ...baseOf(s), excludeTurns: true })).thread.id;
+  let id = threadId, r: any;
+  if (copy) id = (r = await rpc.call('thread/fork', { threadId, threadSource: 'relay', config: TODO, excludeTurns: true })).thread.id;
   // First, so that nobody else writes to it from here on. One that's loaded here already is resumed by load(), once its
   // session exists: a turn may be running, whose approvals need one.
-  else if (t.status?.type === 'notLoaded') await resume(rpc, { threadId, ...baseOf(s) });
+  else if (t.status?.type === 'notLoaded') r = await resume(rpc, threadId);
+  // Its own settings. Until they're known: the strictest that can work, which load() replaces.
+  const own = r && ownOf(r), list = await modelList().catch(() => []), v = own ? viewOf(own, list) : { model: String(t.model ?? ''), permission_mode: 'default', effort: null, speed: null };
+  if (own && retired(own, list)) { v.model = list.find((m) => m.isDefault)?.value ?? v.model; v.effort = null; }
   try {
     const turns: any[] = [];
     let cursor: string | null = null;
@@ -1399,15 +1537,142 @@ async function take(threadId: string, copy: boolean): Promise<Session | null> {
       cursor = page.nextCursor ?? null;
     } while (cursor);
     const rid = randomUUID();
-    sessions.create({ id: rid, ...s, agent: 'codex', title: titleOf(t), effort: model?.efforts.includes(t.reasoningEffort) ? t.reasoningEffort : null, compact_window: null });
+    sessions.create({ id: rid, ...v, cwd: String(t.cwd), agent: 'codex', title: titleOf(t), compact_window: null });
     sessions.update(rid, { sdk_session_id: id });
     writeHistory(rid, id, turns);
-    if (turns.at(-1)?.status === 'inProgress') void pickUp(rid); else void load(rpc, sessions.get(rid)!).catch(() => {}); // the next message tries again, and says why
+    fresh.add(rid);
+    void (turns.at(-1)?.status === 'inProgress' ? pickUp(rid) : load(rpc, sessions.get(rid)!)).catch(() => {}).finally(() => fresh.delete(rid)); // the next message tries again, and says why
     return sessions.get(rid)!;
   } catch (e) {
     void rpc.call(copy ? 'thread/delete' : 'thread/unsubscribe', { threadId: id }).catch(() => {});
     throw e;
   }
+}
+
+// ---------------------------------------------------------------- sessions open in a terminal
+// Codex's shared server doesn't say who has a thread open, and Relay following one keeps it loaded. So Relay looks which
+// Codex terminals run, and goes by which thread was used from outside Relay as one started, or since.
+const inTerminal = new Set<string>();             // threads open in a terminal
+const touched = new Map<string, number>();        // threadId -> when it was last used from outside Relay, among those loaded
+const deleted = new Set<string>();                // deleted in Relay: not brought in again while Codex lets go of them
+const touch = (threadId: string) => { touched.set(threadId, Date.now()); lookSoon(); };
+
+/** For the apps, in the shape of bridge.ts bridgeInfo: they draw both agents' the same. */
+export const terminalInfo = (s: Session) => {
+  if (s.agent !== 'codex' || !s.sdk_session_id || !inTerminal.has(s.sdk_session_id)) return null;
+  const t = threads.get(s.sdk_session_id), running = !!t?.turnId;
+  return { surface: 'terminal' as const, running, ...(running && { by: t!.foreign ? 'computer' as const : 'phone' as const }), away: false };
+};
+/** Relay's own socket, which a terminal has to be pointed at to join a session; null = plain `codex` does. */
+export const ownSocket = () => (conn ? (shared ? null : SOCKET) : likelyShared ? null : SOCKET);
+let likelyShared = false;
+
+type Tui = { pid: string; cwd: string; args: string[]; since: number };
+/** The Codex terminals on this computer that use the shared server. */
+async function tuis(): Promise<Tui[]> {
+  const { stdout } = await exec('ps', ['-axo', 'pid=,lstart=,tty=,args='], { env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 20e6 });
+  const linux = process.platform === 'linux', out: Tui[] = [];
+  for (const line of stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(\S+)\s+(\S*\bcodex(?:\s.*)?)$/.exec(line);
+    if (!m || /^\?+$/.test(m[3]) || !/(^|\/)codex$/.test(m[4].split(/\s/)[0])) continue;
+    const pid = m[1];
+    try {
+      let args = m[4].split(/\s+/).slice(1), cwd: string;
+      if (linux) {
+        args = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(1, -1);
+        const home = /(?:^|\0)CODEX_HOME=([^\0]+)/.exec(readFileSync(`/proc/${pid}/environ`, 'utf8'))?.[1] ?? join(homedir(), '.codex');
+        if (realpathSync(home) !== realpathSync(CODEX_HOME)) continue;
+        cwd = readlinkSync(`/proc/${pid}/cwd`);
+      } else cwd = /^n(.+)$/m.exec((await exec('lsof', ['-a', '-p', pid, '-d', 'cwd', '-Fn'])).stdout)?.[1] ?? '';
+      if (args.some((a) => /^(-c|--config|--config=.*|-c.+=.*|--no-daemon|--remote|--remote=.*|app-server|exec|e|mcp-server)$/.test(a))) continue;
+      const at = args.findIndex((a) => a === '-C' || a === '--cd');
+      if (at >= 0 && args[at + 1]) cwd = resolve(cwd, args[at + 1]);
+      out.push({ pid, cwd, args, since: Date.parse(m[2]) - 2000 }); // whole seconds, on both sides
+    } catch { /* it just closed */ }
+  }
+  return out;
+}
+const has = new Map<string, string>();  // terminal -> the thread it has open, as far as Relay can tell
+const seen = new Map<string, number>(); // threadId -> its last use when Relay last looked
+/** Which of the loaded threads those have open. at: when it was last used from outside Relay. */
+// ponytail: of two terminals in one folder, the one that moves on to another session is a guess, until the other is typed in.
+export function opened(terminals: Tui[], loaded: { id: string; cwd: string; at: number }[]): Set<string> {
+  const at = new Map(loaded.map((t) => [t.id, t.at])), last = (p: Tui) => at.get(has.get(p.pid)!) ?? 0;
+  for (const [pid, id] of has) if (!at.has(id) || !terminals.some((p) => p.pid === pid)) { has.delete(pid); seen.set(id, at.get(id) ?? 0); } // its last use was that terminal's
+  const free = (t: { id: string }) => ![...has.values()].includes(t.id);
+  const recent = [...loaded].sort((a, b) => b.at - a.at);
+  const none = terminals.filter((p) => !has.has(p.pid)), byId = (p: Tui) => p.args.find((a) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(a));
+  for (const p of none) { const id = byId(p); if (id && at.has(id)) has.set(p.pid, id); }
+  for (const p of none) if (!byId(p)) {
+    const mine = recent.filter((t) => t.at >= p.since && free(t)); // else nothing yet, or a session from another folder
+    const t = mine.find((x) => x.cwd === p.cwd) ?? mine[0];
+    if (t) has.set(p.pid, t.id);
+  }
+  // Used since the last look, by none of those: a terminal went on to it (/new, /resume).
+  for (const t of recent) if (t.at > (seen.get(t.id) ?? 0) && free(t)) {
+    const p = terminals.filter((x) => has.has(x.pid) && x.since <= t.at && last(x) < t.at).sort((a, b) => +(b.cwd === t.cwd) - +(a.cwd === t.cwd) || last(a) - last(b))[0];
+    if (p) has.set(p.pid, t.id);
+  }
+  seen.clear();
+  for (const t of loaded) seen.set(t.id, t.at);
+  return new Set(has.values());
+}
+
+let looking: Promise<void> | undefined, soon: NodeJS.Timeout | undefined;
+const lookSoon = () => { if (shared && conn) soon ??= setTimeout(() => { soon = undefined; void lookAround(); }, 300).unref(); };
+const lookAround = () => (looking ??= lookNow().catch((e) => { if (!quitting) console.error('codex terminals:', (e as Error).message); }).finally(() => { looking = undefined; }));
+/** Brings in what terminals have open, and follows every loaded thread Relay has a chat for. */
+async function lookNow() {
+  if (quitting) return;
+  if (!conn || !shared) {
+    if (!(await there(SHARED))) { inTerminal.clear(); return; } // else one that a terminal started
+    if (await whyNotShared()) return;
+    if (conn) { // Relay runs its own: over to the shared one once nothing goes on in it
+      if (!child || loading.size || working.size || [...threads.values(), ...kids.values()].some((t) => t.turnId || t.next)) return;
+      const over = closed;
+      child.kill();
+      await over;
+    }
+  }
+  const rpc = await connect();
+  if (!shared) return;
+  const [terminals, ids] = await Promise.all([tuis(), loadedIds(rpc)]);
+  for (const id of touched.keys()) if (!ids.includes(id)) touched.delete(id);
+  const read = (await Promise.all(ids.filter((id) => !kids.has(id) && !deleted.has(id)).map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter((t) => t && !t.ephemeral && !t.parentThreadId && !t.source?.subAgent);
+  // Not heard of yet (Relay just started): as of its last use. One Relay made counts only once it's used from outside.
+  for (const t of read) if (!touched.has(t.id)) touched.set(t.id, ours(t) ? t.updatedAt * 1000 : 0);
+  const open = opened(terminals, read.map((t) => ({ id: t.id, cwd: t.cwd, at: touched.get(t.id)! })));
+  inTerminal.clear();
+  for (const id of open) inTerminal.add(id);
+  for (const t of read) {
+    const s = sessions.bySdk(t.id);
+    // One nobody has said anything in yet isn't a session, and Codex has nothing of it to load.
+    if (!s) { if (open.has(t.id) && ours(t) && (t.preview || t.status?.type === 'active')) await bringIn(t.id).catch(() => {}); }
+    else if (!s.archived && !threads.has(t.id) && !loading.has(s.id)) await pickUp(s.id);
+  }
+}
+export function watchTerminals() {
+  void whyNotShared().then((why) => {
+    likelyShared = !why;
+    void lookAround();
+    if (UNIX && process.env.RELAY_CODEX_SHARED !== '0') setInterval(() => void lookAround(), 4000).unref();
+  });
+}
+
+/** What happens to threads, told to everyone on the server whether they follow them or not. */
+function threadNews(method: string, p: any, t: Thread | undefined) {
+  const id: string = p.threadId ?? p.thread?.id;
+  if (!shared || !id || kids.has(id)) return;
+  const s = sessions.bySdk(id), gone = method === 'thread/closed' || method === 'thread/deleted' || p.status?.type === 'notLoaded';
+  if (gone && t) { // unloaded: nothing more is heard of it until it's loaded again
+    if (t.turnId) finish(t, { id: t.turnId, status: 'interrupted' });
+    threads.delete(id);
+  }
+  if (method === 'thread/deleted' && s && !deleted.has(id)) note(s.id, 'This conversation was deleted in Codex on your computer. What was said stays here, but it can\'t go on');
+  if (s && method === 'thread/archived') sessions.mirror(s.id, true);
+  if (s && method === 'thread/unarchived') sessions.mirror(s.id, false);
+  if (p.thread?.threadSource === 'relay') touched.set(id, 0); // Relay's own new one
+  if (!t && !gone && touched.get(id) !== 0 && method !== 'thread/archived' && ![...importing.keys()].some((k) => k.startsWith(id))) touch(id); else lookSoon();
 }
 
 /** What was said before Relay had the thread, as its events. A turn still running: only its prompts, the rest is pickUp's. */
