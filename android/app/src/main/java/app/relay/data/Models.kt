@@ -76,10 +76,10 @@ data class ServerUpdate(
     val available: Boolean = false, val staged: String? = null, val error: String? = null, val installing: Boolean = false,
 )
 
-/** A Claude Code session started outside Relay (terminal, desktop app), from GET /api/outside-sessions. */
+/** A Claude Code or Codex session started outside Relay (terminal, desktop app), from GET /api/outside-sessions. */
 @Serializable
 data class Outside(val id: String, val title: String, val cwd: String, val source: String,
-    @SerialName("updated_at") val updatedAt: Long, val snippet: String? = null, @SerialName("open_in") val openIn: String? = null)
+    @SerialName("updated_at") val updatedAt: Long, val snippet: String? = null, @SerialName("open_in") val openIn: String? = null, val agent: String = "claude")
 
 /** Another computer of the owner on the tailnet (`/api/peers`); it may or may not run Relay. */
 @Serializable

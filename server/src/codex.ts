@@ -8,14 +8,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
 import { db, sessions, events, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
-import { mimeOf } from './fsguard.js';
-import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
+import { insideRoot, mimeOf } from './fsguard.js';
+import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, saveImages, RELAY_INSTRUCTIONS, RANK, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
 const UNIX = process.platform !== 'win32';
@@ -140,6 +141,20 @@ const cards = new Map<string, string>();             // Relay approval id -> ses
 const threadOf = (sessionId: string) => { const t = sessions.get(sessionId)?.sdk_session_id; return t ? threads.get(t) : undefined; };
 export const isLive = (sessionId: string) => !!threadOf(sessionId);
 
+/** What a thread is loaded with. The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can
+ *  fall back if that's refused. runtimeWorkspaceRoots: a thread from a terminal keeps the folders it was given (--add-dir), and
+ *  those stay writable in any sandbox. update_plan: Codex's to-do list, off by default for some models; the apps pin it
+ *  (turn/plan/updated). */
+const baseOf = (s: Pick<Session, 'cwd' | 'model' | 'permission_mode'>) => {
+  const { sandbox, approvalPolicy } = policy(s.permission_mode);
+  return { cwd: s.cwd, runtimeWorkspaceRoots: [s.cwd], model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
+};
+/** Codex lets one process at a time have a thread open. Its refusal, in words that say what to do. */
+const resume = (rpc: Rpc, params: object) => rpc.call('thread/resume', { ...params, excludeTurns: true }).catch((e: Error) => {
+  if (!/active writer/i.test(e.message)) throw e;
+  throw Object.assign(new Error('This conversation is still open in Codex somewhere else on this computer. Close it there, wait about two minutes (Codex keeps it a little longer), then try again.'), { statusCode: 409 });
+});
+
 function load(rpc: Rpc, s: Session): Promise<Thread> {
   let p = loading.get(s.id);
   const have = threadOf(s.id);
@@ -148,12 +163,9 @@ function load(rpc: Rpc, s: Session): Promise<Thread> {
     // Followed before it's resumed: one with a turn still running sends that turn's items and waiting approvals along.
     const old = s.sdk_session_id ? track(s.id, s.sdk_session_id) : undefined;
     if (old) for (const b of blocksIn(events.after(s.id, 0))) if (b.type === 'tool_use') old.used.add(itemOf(b.id));
-    const { sandbox, approvalPolicy } = policy(s.permission_mode);
-    // The user reviews until a turn says otherwise (send): it states the mode's reviewer, and can fall back if that's refused.
-    // update_plan: Codex's to-do list, off by default for some models; the apps pin it (turn/plan/updated).
-    const base = { cwd: s.cwd, model: s.model, sandbox, approvalPolicy, approvalsReviewer: 'user', config: { 'tools.update_plan.enabled': true } };
+    const base = baseOf(s);
     p = (s.sdk_session_id
-      ? rpc.call('thread/resume', { threadId: s.sdk_session_id, ...base, excludeTurns: true })
+      ? resume(rpc, { threadId: s.sdk_session_id, ...base })
       // ponytail: dynamic tools are set at thread/start only (resume has no field for them); threads made before this keep none.
       : rpc.call('thread/start', { ...base, serviceName: 'relay', dynamicTools: codexTools(), developerInstructions: RELAY_INSTRUCTIONS })
     ).then(async (r) => {
@@ -275,7 +287,7 @@ async function deliver(sessionId: string, text: string, images: Image[], clientU
   // Codex's own plan mode gives a real plan item and blocking questions. It sticks to the thread, so every turn says which
   // mode it is; its settings win over model and effort.
   const collaborationMode = { mode: now.permission_mode === 'plan' ? 'plan' : 'default', settings: { model: now.model, reasoning_effort: effort, developer_instructions: null } };
-  const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: now.model, approvalPolicy, sandboxPolicy, collaborationMode,
+  const start = () => rpc.call('turn/start', { threadId: t.threadId, input, clientUserMessageId, model: now.model, runtimeWorkspaceRoots: [now.cwd], approvalPolicy, sandboxPolicy, collaborationMode,
     approvalsReviewer: t.noReviewer ? 'user' : approvalsReviewer, ...(effort ? { effort } : {}) });
   await begin(t, { mode: now.permission_mode, stops: asOf }, () => start().catch((e: Error) => {
     if (approvalsReviewer === 'user' || t.noReviewer || !/review/i.test(e.message)) throw e;
@@ -704,8 +716,13 @@ function completed(t: Thread, item: any) {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
       // Typed on another client attached to this thread (a laptop running `codex --remote`).
       const text = (item.content ?? []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n');
+      const images = saveImages((item.content ?? []).flatMap((c: any) => {
+        const src = c.type === 'localImage' ? imageFile(c.path)?.source : undefined;
+        const [, media_type, data] = /^data:([\w/]+);base64,(.+)$/s.exec(c.type === 'image' ? c.url ?? '' : '') ?? [];
+        return src ? [src] : data && IMAGE_TYPES[media_type] ? [{ media_type, data }] : [];
+      }));
       dropCards(t.sessionId);
-      if (text) emit(t.sessionId, 'relay_prompt', { text, from: 'user', cid: item.clientId ?? item.id });
+      if (text || images.length) emit(t.sessionId, 'relay_prompt', { text, from: 'user', cid: item.clientId ?? item.id, ...(images.length ? { images } : {}) });
       return;
     }
     case 'agentMessage':
@@ -950,5 +967,127 @@ function lost() {
       emit(t.sessionId, 'relay_error', { message: `Codex stopped. ${why}`.trim(), turn_id });
       turnEnded(t.sessionId, t.lastText, true);
     });
+  }
+}
+
+// ---------------------------------------------------------------- sessions started outside Relay (terminal, desktop app, IDE)
+const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex');
+/** Nothing to list where Codex never ran, so it isn't started for it either. */
+const everRan = () => existsSync(join(CODEX_HOME, 'sessions'));
+
+/** Where a thread was started, as a label and in a sentence. */
+const NAMES: [RegExp, string, string][] = [[/desktop/i, 'Desktop app', 'desktop app'], [/vscode/i, 'VS Code', 'editor'], [/tui|cli/i, 'Terminal', 'terminal']];
+const nameOf = (t: any) => NAMES.find(([re]) => re.test(t.originator ?? String(t.source))) ?? [/./, 'Other app', 'other app'];
+
+/** Another process has the thread open. Codex holds a lock file for it (seen in 0.179; an older one without says so on resume),
+ *  which a crash leaves behind: only the lock itself counts, where the system lists those (Linux). */
+function openIn(t: any): string | null {
+  if (t.status?.type !== 'notLoaded') return null; // Relay's own Codex has it
+  try {
+    const { ino } = statSync(join(CODEX_HOME, 'thread-writer-locks', `${t.id}.lock`));
+    let locks = '';
+    try { locks = readFileSync('/proc/locks', 'utf8'); } catch { /* not Linux */ }
+    return !locks || locks.includes(`:${ino} `) ? nameOf(t)[2] : null;
+  } catch { return null; }
+}
+
+/** Not one Relay started, a sub-agent's or a throwaway, and in a folder Relay may work in. */
+const ours = (t: any) => !t.ephemeral && !t.parentThreadId && !t.source?.subAgent && t.originator !== 'relay' && !!insideRoot(t.cwd ?? '');
+const titleOf = (t: any) => String(t.name || t.preview || 'Codex session').replace(/\s+/g, ' ').trim().slice(0, 80);
+
+async function look(q: string, inRelay: Set<string>, limit: number) {
+  const rpc = await connect();
+  const needle = q.trim().toLowerCase();
+  // Codex's text search leaves titles and folders out, so those are matched here. Without sourceKinds both give the
+  // interactive sessions only, as Codex's own list does: no `codex exec` runs, no sub-agents.
+  const hits = new Map<string, { t: any; snippet: string | null }>();
+  const said = needle ? rpc.call('thread/search', { searchTerm: q.trim(), sortKey: 'updated_at', limit: 100 }).then((r) => r.data ?? [], () => []) : [];
+  let cursor: string | null = null;
+  // ponytail: titles and folders of the newest 1000 only
+  for (let i = 0; i < 10 && hits.size < limit; i++) {
+    const page: any = await rpc.call('thread/list', { cursor, limit: 100, sortKey: 'updated_at' });
+    for (const t of page.data ?? []) if (!inRelay.has(t.id) && ours(t) && (!needle || `${titleOf(t)}\n${t.cwd}`.toLowerCase().includes(needle))) hits.set(t.id, { t, snippet: null });
+    if (!(cursor = page.nextCursor ?? null)) break;
+  }
+  for (const { thread: t, snippet } of await said) {
+    if (inRelay.has(t.id) || !ours(t) || /<environment_context>/.test(snippet)) continue; // what Codex told the model about the computer, not what was said
+    hits.set(t.id, { t, snippet: String(snippet).replace(/\s+/g, ' ').trim() });
+  }
+  return [...hits.values()].map(({ t, snippet }) => ({ id: String(t.id), agent: 'codex' as const, title: titleOf(t), cwd: String(t.cwd), source: `Codex · ${nameOf(t)[1]}`,
+    updated_at: t.updatedAt * 1000, snippet, open_in: openIn(t) })).sort((a, b) => b.updated_at - a.updated_at).slice(0, limit);
+}
+let late: Promise<unknown> | undefined;
+/** Codex's own sessions, in the shape of terminal.ts outsideSessions. Never throws, and never holds Claude Code's up for long:
+ *  a Codex that's slow is left out until it has answered. */
+export async function outsideThreads(q: string, inRelay: Set<string>, limit = 60, wait = 3000): Promise<Awaited<ReturnType<typeof look>>> {
+  if (late || !everRan()) return [];
+  const p = look(q, inRelay, limit).catch((e) => { console.error('codex sessions:', (e as Error).message); return []; });
+  const r = await Promise.race([p, sleep(wait, null, { ref: false })]);
+  if (!r) { late = p; void p.then(() => { late = undefined; }); }
+  return r ?? [];
+}
+
+const importing = new Map<string, Promise<Session | null>>();
+/** The Relay session for a Codex thread from outside, made the first time. copy: a fork of it, which works while it's open
+ *  elsewhere and leaves it as it is. null = no such session. */
+export function bringIn(threadId: string, copy = false): Promise<Session | null> {
+  const have = sessions.bySdk(threadId);
+  if (have) return Promise.resolve(have);
+  if (!everRan()) return Promise.resolve(null);
+  const key = `${threadId}:${copy}`;
+  let p = importing.get(key);
+  if (!p) importing.set(key, (p = take(threadId, copy).finally(() => importing.delete(key))));
+  return p;
+}
+async function take(threadId: string, copy: boolean): Promise<Session | null> {
+  const rpc = await connect();
+  const t = await rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null);
+  if (!t || !ours(t)) return null;
+  const list = await modelList().catch(() => []);
+  const model = list.find((m) => m.value === t.model) ?? (t.modelProvider === 'openai' ? list.find((m) => m.isDefault) : undefined); // a retired one: the default
+  // The mode is the one a new Relay session gets, whatever the thread ran with before.
+  const s = { cwd: String(t.cwd), model: model?.value ?? String(t.model ?? ''), permission_mode: 'acceptEdits' };
+  let id = threadId;
+  if (copy) id = (await rpc.call('thread/fork', { threadId, ...baseOf(s), excludeTurns: true })).thread.id;
+  // First, so that nobody else writes to it from here on. One that's loaded here already is resumed by load(), once its
+  // session exists: a turn may be running, whose approvals need one.
+  else if (t.status?.type === 'notLoaded') await resume(rpc, { threadId, ...baseOf(s) });
+  try {
+    const turns: any[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: any = await rpc.call('thread/turns/list', { threadId: id, cursor, limit: 50, sortDirection: 'asc', itemsView: 'full' });
+      turns.push(...(page.data ?? []));
+      cursor = page.nextCursor ?? null;
+    } while (cursor);
+    const rid = randomUUID();
+    sessions.create({ id: rid, ...s, agent: 'codex', title: titleOf(t), effort: model?.efforts.includes(t.reasoningEffort) ? t.reasoningEffort : null, compact_window: null });
+    sessions.update(rid, { sdk_session_id: id });
+    writeHistory(rid, id, turns);
+    if (turns.at(-1)?.status === 'inProgress') void pickUp(rid); else void load(rpc, sessions.get(rid)!).catch(() => {}); // the next message tries again, and says why
+    return sessions.get(rid)!;
+  } catch (e) {
+    void rpc.call(copy ? 'thread/delete' : 'thread/unsubscribe', { threadId: id }).catch(() => {});
+    throw e;
+  }
+}
+
+/** What was said before Relay had the thread, as its events. A turn still running: only its prompts, the rest is pickUp's. */
+export function writeHistory(sessionId: string, threadId: string, turns: any[]) {
+  for (const turn of turns) {
+    const t: Thread = { sessionId, threadId, mine: new Set(), items: new Map(), used: new Set(), toldNoNetwork: true };
+    const runs = turn.status === 'inProgress';
+    for (const item of turn.items ?? []) {
+      if (runs && item.type !== 'userMessage') continue;
+      // A sub-agent's row: nothing more comes from its thread, so it's done.
+      if ((item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') || item.type === 'subAgentActivity') {
+        use(t, item);
+        if (t.used.has(item.id)) toolResult(t, item.id, Object.values<any>(item.agentsStates ?? {}).map((x) => x?.message ?? '').join('\n'), item.status === 'failed');
+      } else completed(t, { ...item, questions: null }); // a question from back then isn't waiting for an answer
+    }
+    if (runs) continue;
+    if (turn.status === 'failed') emit(sessionId, 'relay_error', { message: turn.error?.message ?? 'Codex turn failed', turn_id: turn.id });
+    emit(sessionId, 'result', { type: 'result', session_id: threadId, turn_id: turn.id, subtype: turn.status === 'interrupted' ? 'error_during_execution' : 'success', is_error: false,
+      result: t.lastText ?? '', ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   }
 }
