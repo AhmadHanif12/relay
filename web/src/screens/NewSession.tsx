@@ -161,10 +161,10 @@ export default function NewSession() {
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
           {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
         </section>
-        <AnimatePresence>{start.isError && <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="text-[13px] text-bad">{start.error.message}</motion.p>}</AnimatePresence>
       </main>
 
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-b from-ivory/0 to-ivory to-30% px-5 pt-3" style={{ paddingBottom: 'max(28px, env(safe-area-inset-bottom))' }}>
+        <AnimatePresence>{start.isError && <motion.p initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="line-clamp-4 pb-2.5 text-[13px] text-bad">{start.error.message}</motion.p>}</AnimatePresence>
         <Button size="lg" className="w-full" disabled={!folder || !model || (!prompt.trim() && !att.items.length) || start.isPending} onClick={() => start.mutate()}>
           <AnimatePresence mode="popLayout" initial={false}>
             <motion.span key={start.isPending ? 'p' : 'i'} initial={{ y: 14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -14, opacity: 0 }} className="flex items-center gap-2">

@@ -322,15 +322,6 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 }
                 }
             }
-
-            // Keep the last message around so the exit animation doesn't show an empty line.
-            var shownError by remember { mutableStateOf("") }
-            if (error != null) shownError = error!!
-            AnimatedVisibility(error != null,
-                enter = fadeIn(Motion.snappy()) + slideInVertically(Motion.bouncy()) { -it / 2 } + expandVertically(Motion.snappy()),
-                exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy())) {
-                Text(shownError, style = Type.small.copy(fontSize = 13.sp, color = Relay.Bad))
-            }
         }
 
         // Bottom bar: imePadding above consumes IME insets, so nav bar padding collapses while typing.
@@ -347,6 +338,14 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                         pf.insertMention(at, q, title)
                     }
                 }
+            }
+            // Next to the button: at the end of the form it was off screen, and Start seemed dead. Keep the last message around so the exit animation doesn't show an empty line.
+            var shownError by remember { mutableStateOf("") }
+            if (error != null) shownError = error!!
+            AnimatedVisibility(error != null,
+                enter = fadeIn(Motion.snappy()) + slideInVertically(Motion.bouncy()) { -it / 2 } + expandVertically(Motion.snappy()),
+                exit = fadeOut(Motion.snappy()) + shrinkVertically(Motion.snappy())) {
+                Text(shownError, Modifier.padding(bottom = 10.dp), maxLines = 4, overflow = TextOverflow.Ellipsis, style = Type.small.copy(fontSize = 13.sp, color = Relay.Bad))
             }
             StartButton(machine.name, enabled = canStart, busy = busy) {
                 val cwd = folder ?: return@StartButton
