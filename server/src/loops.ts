@@ -288,9 +288,12 @@ export async function tick(now = Date.now()) {
       set(id, listOf(id).flatMap((l) => (l.there === 'theirs' ? [] : [{ ...l, there: undefined }])));
       for (const l of theirs) codex.note(id, `Ended with Claude Code on your computer, which was closed: ${l.text}`);
     }
-    if (isLive(id)) { if (listOf(id).some((l) => l.state === 'limited')) release(id); continue; } // its own clock runs them
-    const mine = listOf(id).filter((l) => !l.there), due = mine.find((l) => (l.held || l.once) && (l.at ?? 0) <= now);
+    const live = isLive(id);
+    if (live && listOf(id).some((l) => l.state === 'limited')) { release(id); continue; }
+    // A live one's own clock runs all but a held wakeup, which an earlier process took with it.
+    const mine = listOf(id).filter((l) => !l.there), due = mine.find((l) => (l.held || (l.once && !live)) && (l.at ?? 0) <= now);
     if (due) { send(id, due, there && !bridgeOf(sdk), now); continue; }
+    if (live) continue;
     const jobs = mine.filter((l) => l.kind === 'cron' && !(l.state === 'limited' && l.at! > now) && !(l.once && l.at! - now < 30_000));
     if (!jobs.length) continue;
     const t = tries.get(id) ?? { n: 0, at: 0 };

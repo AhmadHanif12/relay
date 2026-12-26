@@ -178,7 +178,7 @@ test('its process gone: the job is started again, the lost wakeup is sent once w
   assert.deepEqual(of(id, 'relay_prompt').length, 2);
   await say(id, 'ask'); // that process doesn't know the wakeup: still Relay's
   assert.equal(list(id).find((l) => l.kind === 'wakeup')!.held, true);
-  release(id);
+  assert.equal(isLive(id), true, 'and sent though the jobs keep that one open');
   const n = turns(id);
   await Promise.all([loops.tick(Date.now() + FAR + 1000), loops.tick(Date.now() + FAR + 1000)]);
   await until('sent', () => turns(id) > n);

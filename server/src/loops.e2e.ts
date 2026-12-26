@@ -83,7 +83,7 @@ test('Claude Code: a job and a loop outlive Relay, and each has a Stop that work
   assert.equal((await session(id)).loops.find((l: any) => l.kind === 'wakeup')?.held, true);
   // The job ticks again in a Claude Code nobody had to start; the lost wakeup comes from Relay, once.
   await until('the job runs again', async () => (await chat(id)).includes('Every minute: Reply only: TICK'), 150_000);
-  await until('the loop runs', async () => /run by Relay[^]*PEAR/.test((await chat(id)).split('> /loop')[0] + (await chat(id))), 150_000);
+  await until('the loop runs', async () => /run by Relay[^]*^PEAR$/m.test(await chat(id)), 150_000);
   await until('the loop is over', async () => !(await session(id)).loops.some((l: any) => l.kind === 'wakeup'));
   assert.equal(count(await chat(id), '> /loop'), 1);
 
