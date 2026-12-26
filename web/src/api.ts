@@ -123,9 +123,9 @@ export const relay = (base: string) => {
     /** Deletes the session and its sub-sessions for good, with their images. */
     remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
-    /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
     /** Ends one of the session's loops, scheduled jobs or its goal; only a goal can be paused. */
     loop: (id: string, loop: string, what: 'stop' | 'pause' | 'resume') => r(`/api/sessions/${id}/loops/${loop}/${what}`, {}),
+    /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
     events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),
