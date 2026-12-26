@@ -276,11 +276,19 @@ app.post('/api/bridge/ask', async (req, reply) => {
 app.post('/api/bridge/ask/:id/wait', async (req, reply) => bridge.waitAnswer((req.params as { id: string }).id, gone(reply)));
 app.post('/api/bridge/ask/:id/cancel', async (req) => { bridge.cancelPhone((req.params as { id: string }).id); return { ok: true }; });
 
-// Claude Code sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
-app.get('/api/outside-sessions', async (req) => outsideSessions(String((req.query as { q?: unknown }).q ?? '').slice(0, 200), sessions.sdkIds()));
+// Claude Code and Codex sessions started outside Relay (terminal, desktop app): list/search, then bring one in.
+app.get('/api/outside-sessions', async (req) => {
+  const q = String((req.query as { q?: unknown }).q ?? '').slice(0, 200), inRelay = sessions.sdkIds();
+  return (await Promise.all([outsideSessions(q, inRelay), codex.outsideThreads(q, inRelay)])).flat().sort((a, b) => b.updated_at - a.updated_at);
+});
 app.post('/api/outside-sessions/:id/resume', async (req, reply) => {
   // Already brought in: that one. Shared with the bridge's imports so the two never make a copy each.
-  return (await bridge.bringIn((req.params as { id: string }).id, 'acceptEdits')) ?? reply.code(404).send({ error: 'session not found' });
+  const { id } = req.params as { id: string };
+  const claude = await bridge.bringIn(id, 'acceptEdits');
+  if (claude) return claude;
+  // copy (Codex only): continue in a fork, for one that's still open on the computer.
+  try { return (await codex.bringIn(id, (req.body as { copy?: unknown } | null)?.copy === true)) ?? reply.code(404).send({ error: 'session not found' }); }
+  catch (e) { return reply.code((e as { statusCode?: number }).statusCode ?? 502).send({ error: (e as Error).message }); }
 });
 
 app.get('/api/recent-folders', async () => sessions.recentCwds().filter((c) => existsSync(c)));

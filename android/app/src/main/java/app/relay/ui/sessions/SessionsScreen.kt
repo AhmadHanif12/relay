@@ -940,7 +940,7 @@ private fun Welcome(onMachines: () -> Unit, modifier: Modifier) {
 }
 
 /**
- * Claude Code sessions started outside Relay (terminal, desktop app) on every machine, newest first,
+ * Claude Code and Codex sessions started outside Relay (terminal, desktop app) on every machine, newest first,
  * searchable. Picking one brings it into Relay and opens the chat; the server resumes the same conversation.
  */
 @Composable
@@ -952,6 +952,24 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    fun open(m: Machine, o: app.relay.data.Outside, copy: Boolean) {
+        busy = o.id
+        scope.launch {
+            runCatching { m.api.resumeOutside(o.id, copy) }
+                .onSuccess { onOpen(m.id, it.id) }
+                .onFailure { error = it.message ?: "Couldn't resume" }
+            busy = null
+        }
+    }
+    // Codex lets one program at a time have a conversation open; a copy works right away.
+    var copying by remember { mutableStateOf<Pair<Machine, app.relay.data.Outside>?>(null) }
+    copying?.let { (m, o) ->
+        AlertDialog(onDismissRequest = { copying = null }, containerColor = Relay.Ivory,
+            title = { Text("Continue in a copy?", style = Type.sheetTitle, color = Relay.Ink) },
+            text = { Text("This is still open in the ${o.openIn}. The original stays as it is there.\n\nTo continue the original, close it there and wait about two minutes.", style = Type.small, color = Relay.Body) },
+            confirmButton = { TextButton(onClick = { copying = null; open(m, o, true) }) { Text("Continue in a copy", color = Relay.Ink, fontWeight = FontWeight.SemiBold) } },
+            dismissButton = { TextButton(onClick = { copying = null }) { Text("Cancel", color = Relay.Ink) } })
+    }
     val results by produceState<List<Pair<Machine, app.relay.data.Outside>>?>(null, q, machines) {
         value = null; error = null
         if (q.isNotEmpty()) delay(250)
@@ -962,7 +980,7 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
         SearchBar(query, { query = it }, "Search terminal sessions", onClose = onBack,
             Modifier.statusBarsPadding().padding(start = 16.dp, end = 8.dp, top = 20.dp, bottom = 4.dp))
-        Text("Claude Code sessions from your terminal or desktop app. Close it there before continuing here.",
+        Text("Claude Code and Codex sessions from your terminal or desktop app. Close it there before continuing here.",
             style = Type.small.copy(fontSize = 13.sp), modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
         val list = results
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp,
@@ -975,15 +993,7 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
                 }
                 else -> itemsIndexed(list, key = { _, (m, o) -> m.id + o.id }) { i, (m, o) ->
                     Column(Modifier.animateItem().fillMaxWidth().cardSlice(i == 0, i == list.lastIndex)
-                        .pressable(busy == null) {
-                            busy = o.id
-                            scope.launch {
-                                runCatching { m.api.resumeOutside(o.id) }
-                                    .onSuccess { onOpen(m.id, it.id) }
-                                    .onFailure { error = it.message ?: "Couldn't resume" }
-                                busy = null
-                            }
-                        }
+                        .pressable(busy == null) { if (o.agent == "codex" && o.openIn != null) copying = m to o else open(m, o, false) }
                         .graphicsLayer { alpha = if (busy != null && busy != o.id) 0.5f else 1f }
                         .padding(horizontal = 16.dp, vertical = 13.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -992,7 +1002,7 @@ fun ResumeScreen(onBack: () -> Unit, onOpen: (machineId: String, id: String) -> 
                         }
                         Text(listOfNotNull(o.source, if (multi) m.name else null, o.cwd).joinToString(" · "), style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         o.snippet?.let { Text(highlight(it, q), style = Type.small.copy(fontSize = 13.sp, color = Relay.Body), maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                        o.openIn?.let { Text("Open in the $it. Close it there before continuing here.", style = Type.small.copy(fontSize = 12.5.sp, color = Relay.Amber)) }
+                        o.openIn?.let { Text("Open in the $it. " + if (o.agent == "codex") "Close it there, or continue in a copy." else "Close it there before continuing here.", style = Type.small.copy(fontSize = 12.5.sp, color = Relay.Amber)) }
                     }
                 }
             }

@@ -66,8 +66,8 @@ class RelayApi private constructor(val base: String) {
     suspend fun sessions(): List<Session> = get("/api/sessions")
     suspend fun peers(): List<Peer> = get("/api/peers")
     suspend fun outsideSessions(q: String): List<Outside> = get("/api/outside-sessions?q=${java.net.URLEncoder.encode(q, "UTF-8")}")
-    /** Brings an outside session into Relay (or returns the one already brought in). */
-    suspend fun resumeOutside(id: String): Session = json.decodeFromString(call("/api/outside-sessions/$id/resume", JsonObject(emptyMap())))
+    /** Brings an outside session into Relay (or returns the one already brought in). [copy] (Codex): a fork, for one still open elsewhere. */
+    suspend fun resumeOutside(id: String, copy: Boolean = false): Session = json.decodeFromString(call("/api/outside-sessions/$id/resume", buildJsonObject { put("copy", copy) }))
     suspend fun prompts(id: String): List<PromptRef> = get("/api/sessions/$id/prompts")
     suspend fun search(q: String): List<Session> = get("/api/search?q=${java.net.URLEncoder.encode(q, "UTF-8")}")
     suspend fun session(id: String): Session = get("/api/sessions/$id")

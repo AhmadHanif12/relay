@@ -19,8 +19,8 @@ export type Session = {
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
   wf?: number; // of those, workflows
 };
-/** A Claude Code session started outside Relay (terminal, desktop app). */
-export type Outside = { id: string; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
+/** A Claude Code or Codex session started outside Relay (terminal, desktop app). agent: missing = Claude, or an older server. */
+export type Outside = { id: string; agent?: Agent; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
 export type Settings = Partial<Pick<Session, 'model' | 'permission_mode' | 'effort' | 'compact_window'>>;
 export type Command = { name: string; description: string; argumentHint: string; builtin: boolean };
@@ -77,8 +77,8 @@ export const relay = (base: string) => {
     sessions: () => r<Session[]>('/api/sessions'),
     search: (q: string) => r<Session[]>(`/api/search?q=${encodeURIComponent(q)}`),
     outsideSessions: (q: string) => r<Outside[]>(`/api/outside-sessions?q=${encodeURIComponent(q)}`),
-    /** Brings an outside session into Relay (or returns the one already brought in). */
-    resumeOutside: (id: string) => r<Session>(`/api/outside-sessions/${id}/resume`, {}),
+    /** Brings an outside session into Relay (or returns the one already brought in). copy (Codex): a fork, for one still open elsewhere. */
+    resumeOutside: (id: string, copy = false) => r<Session>(`/api/outside-sessions/${id}/resume`, { copy }),
     session: (id: string) => r<Session>(`/api/sessions/${id}`),
     fs: (path?: string, files = false) => r<Dir>(`/api/fs?${[path && `path=${encodeURIComponent(path)}`, files && 'files=1'].filter(Boolean).join('&')}`),
     recentFolders: () => r<string[]>('/api/recent-folders'),

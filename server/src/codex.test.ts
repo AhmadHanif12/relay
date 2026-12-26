@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -9,6 +9,8 @@ import { WebSocketServer } from 'ws';
 
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-db-'));
 process.env.CODEX_BIN = 'false'; // never a real one
+const HOME = process.env.CODEX_HOME = mkdtempSync(join(homedir(), '.relay-test-codex-')); // under home, as a session's folder must be
+after(() => rmSync(HOME, { recursive: true, force: true }));
 const codex = await import('./codex.ts');
 const { answerApproval, ask, sendPrompt, waitingOn } = await import('./runner.ts');
 const { rewind } = await import('./rewind.ts');
@@ -460,4 +462,72 @@ test('against a stand-in Codex', { skip: process.platform === 'win32' }, async (
     assert.deepEqual(waitingOn(id), []);
     assert.equal(answerApproval(id, card, { decision: 'allow' }), false);
   });
+});
+
+const unix = process.platform === 'win32' && 'the stand-in Codex needs a unix socket';
+const outsideThread = (over: object = {}) => ({ id: randomUUID(), cwd: HOME, preview: 'Fix the bug', name: null, originator: 'codex-tui', source: 'vscode', status: { type: 'notLoaded' },
+  parentThreadId: null, ephemeral: false, model: 'gpt-old', modelProvider: 'openai', reasoningEffort: 'low', updatedAt: 1000, ...over });
+
+test('Codex sessions from outside: none without Codex history, not Relay\'s or a sub-agent\'s, searched by title, folder and text, and a slow Codex is left out', { skip: unix }, async () => {
+  const n = calls.length;
+  assert.deepEqual(await codex.outsideThreads('', new Set()), []);
+  assert.equal(await codex.bringIn(randomUUID()), null);
+  assert.equal(calls.length, n, 'Codex never ran here: not asked');
+  mkdirSync(join(HOME, 'sessions'));
+
+  const mine = outsideThread({ name: 'Pears', updatedAt: 3000 }), known = outsideThread();
+  const all = [mine, known, outsideThread({ originator: 'relay' }), outsideThread({ parentThreadId: 'p' }), outsideThread({ ephemeral: true }), outsideThread({ cwd: '/etc' })];
+  const text = outsideThread({ originator: 'Codex Desktop' }), noise = outsideThread();
+  answer = (m, p) => (m === 'thread/list' ? (p.cursor ? { data: [text], nextCursor: null } : { data: all, nextCursor: 'two' })
+    : m === 'thread/search' && p.searchTerm === 'apples' ? { data: [{ thread: text, snippet: 'about  apples' }, { thread: noise, snippet: '<environment_context> apples' }] } : {});
+  const list = await codex.outsideThreads('', new Set([known.id]));
+  assert.deepEqual(list.map((t) => [t.id, t.agent, t.title, t.source, t.updated_at, t.open_in]),
+    [[mine.id, 'codex', 'Pears', 'Codex · Terminal', 3000_000, null], [text.id, 'codex', 'Fix the bug', 'Codex · Desktop app', 1000_000, null]]);
+  assert.deepEqual((await codex.outsideThreads('PEARS', new Set())).map((t) => t.id), [mine.id]);
+  // as thread/search answers: whatever matched there
+  answer = ((was) => (m: string, p: any) => (m === 'thread/list' ? { data: all, nextCursor: null } : was(m, p)))(answer);
+  assert.deepEqual((await codex.outsideThreads('apples', new Set())).map((t) => [t.id, t.snippet]), [[text.id, 'about apples']]);
+  answer = () => { throw new Error('broken'); };
+  assert.deepEqual(await codex.outsideThreads('', new Set()), []);
+  answer = () => { for (const end = Date.now() + 20; Date.now() < end;); return { data: [mine], nextCursor: null }; };
+  assert.deepEqual(await codex.outsideThreads('', new Set(), 60, 0), [], 'too slow');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await codex.outsideThreads('', new Set())).length, 1, 'answered since');
+});
+
+test('bringing a Codex session in: its conversation, in the default mode without the folders it was given; one open elsewhere only as a copy', { skip: unix }, async () => {
+  mkdirSync(join(HOME, 'sessions'), { recursive: true });
+  const t = outsideThread(), fork = randomUUID();
+  const turns = [{ id: 't1', status: 'completed', durationMs: 5, items: [
+    { type: 'userMessage', id: 'u1', clientId: null, content: [{ type: 'text', text: 'hi' }, { type: 'image', url: 'data:image/png;base64,iVBORw0KGgo=' }] },
+    { type: 'commandExecution', id: 'c1', command: 'ls', status: 'completed', exitCode: 0, aggregatedOutput: 'a' },
+    { type: 'subAgentActivity', id: 's1', kind: 'started', agentThreadId: 'kid', agentPath: 'helper' },
+    { type: 'agentMessage', id: 'm1', text: 'hello', questions: [{ title: 'Which?', options: [] }] }] }];
+  let open = true;
+  answer = (m) => {
+    if (m === 'thread/read') return { thread: t };
+    if (m === 'thread/resume' && open) throw new Error(`thread ${t.id} already has an active writer`);
+    if (m === 'thread/resume') return { thread: { id: t.id, status: { type: 'idle' } } };
+    if (m === 'thread/fork') return { thread: { id: fork } };
+    return m === 'thread/turns/list' ? { data: turns, nextCursor: null } : { data: [] };
+  };
+  await assert.rejects(codex.bringIn(t.id), (e: any) => e.statusCode === 409 && /still open/.test(e.message));
+  assert.equal(sessions.bySdk(t.id), undefined);
+
+  const copy = (await codex.bringIn(t.id, true))!;
+  assert.equal(copy.sdk_session_id, fork);
+  assert.equal(calls.filter((c) => c.method === 'thread/delete').length, 0);
+  open = false;
+  const from = calls.length;
+  const [s, twice] = await Promise.all([codex.bringIn(t.id), codex.bringIn(t.id)]);
+  assert.equal(s!.id, twice!.id);
+  assert.deepEqual([s!.agent, s!.sdk_session_id, s!.permission_mode, s!.title], ['codex', t.id, 'acceptEdits', 'Fix the bug']);
+  for (const p of [calls.find((c) => c.method === 'thread/fork')!.params, calls.slice(from).find((c) => c.method === 'thread/resume')!.params])
+    assert.deepEqual([p.sandbox, p.approvalPolicy, p.approvalsReviewer, p.runtimeWorkspaceRoots], ['workspace-write', 'on-request', 'user', [HOME]]);
+  const ev = log(s!.id);
+  assert.deepEqual(ev.map((e) => e.type), ['relay_prompt', 'assistant', 'user', 'assistant', 'user', 'assistant', 'result']);
+  assert.equal((ev[0].data as any).images.length, 1);
+  assert.equal(waitingOn(s!.id).length, 0, 'an old question asks nothing now');
+  assert.equal((ev.at(-1)!.data as any).result, 'hello');
+  assert.equal((await codex.bringIn(t.id))!.id, s!.id);
 });
