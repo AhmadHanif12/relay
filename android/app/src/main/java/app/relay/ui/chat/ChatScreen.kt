@@ -746,10 +746,9 @@ private fun Header(sharedKey: String, session: Session?, onParent: (() -> Unit)?
         }
         Box(Modifier.padding(start = 4.dp).size(36.dp).clip(CircleShape).pressable(onClick = onFind).semantics { contentDescription = "Find in chat" },
             contentAlignment = Alignment.Center) { app.relay.ui.Glyph(G.SEARCH, Relay.Ink, 19.dp) }
-        if (session?.agent != "codex") // side chat forks a Claude transcript; Codex has none yet
-            Text("btw", Modifier.padding(start = 4.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
-                .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
-                fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
+        Text("btw", Modifier.padding(start = 4.dp).clip(CircleShape).pressable(onClick = onBtw).background(Relay.Sand)
+            .padding(horizontal = 12.dp, vertical = 6.dp).semantics { contentDescription = "Side chat" },
+            fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 12.sp, color = Relay.Muted)
     }
 }
 

@@ -468,7 +468,7 @@ export function sendPrompt(sessionId: string, text: string, from: 'user' | 'chil
   if (sessions.get(sessionId)?.agent === 'codex') {
     if (from === 'user') codex.dropCards(sessionId);
     const cid = randomUUID(); // names the message in Codex's history, so a rewind finds its turn
-    if (!shown) emit(sessionId, 'relay_prompt', { ...shownAs, cid });
+    if (!shown) emit(sessionId, 'relay_prompt', { ...shownAs, cid, own: true }); // own: sent from here, so a restart can tell it never arrived
     setStatus(sessionId, 'running');
     void codex.send(sessionId, note + withFiles(from === 'user' ? withMentions(text, sessionId) : text, files), images, cid, from === 'user');
     return;
@@ -512,9 +512,30 @@ export function unsent(jsonl: string, now = Date.now()): string[] {
 
 const RESUME = "[Relay restarted on the user's computer while you were working, which stopped you mid-turn: a command running then was killed. Carry on from where you left off.]";
 
-/** Sessions whose turn a restart cut off (db.cutOff): the chat says so, and a Claude one goes on, with what was queued. */
+/** What Codex gets to go on after a restart: RESUME for a turn it cut off, then the prompts that never reached it. The chat is told. */
+function codexGoesOn(id: string, { ok, cut, unsent, tries, error }: codex.LeftOver): codex.Message[] {
+  const s = sessions.get(id), n = unsent.length;
+  if (!s || (ok && !n)) return [];
+  const them = n === 1 ? 'the message you sent' : `the ${n} messages you sent`;
+  // Once by itself: cut off again before it finished, it may be what brings Relay down (the machine ran out of memory).
+  if ((cut || n) && !error && !s.archived && !tries) {
+    const cid = randomUUID();
+    emit(id, 'relay_error', { restart: true, cid, message: cut ? `Relay restarted while Codex was working, which stopped it mid-turn. It carries on from there${n ? `, then answers ${them} meanwhile` : ''}.`
+      : `Relay restarted before Codex got ${them}. It gets ${n === 1 ? 'it' : 'them'} now.` });
+    turnStarting(id);
+    setStatus(id, 'running');
+    return [...(cut ? [{ text: RESUME, images: [], cid, typed: false }] : []),
+      ...unsent.map((p) => ({ text: withFiles(p.from === 'user' ? withMentions(p.text, id) : p.text, p.files ?? []), images: p.images ?? [], cid: p.cid, typed: p.from === 'user' }))];
+  }
+  emit(id, 'relay_error', { restart: true, message: ok ? `Relay restarted before Codex got ${them}. Send ${n === 1 ? 'it' : 'them'} again.`
+    : `Relay restarted while Codex was working, which stopped it${tries ? ' again after it had carried on by itself, so it waits for you now' : ''}. ${error ? `${error} ` : ''}Send a message to carry on${n ? ` (${them} last did not run)` : ''}.` });
+  if (!ok) setStatus(id, 'idle');
+  return [];
+}
+
+/** Sessions whose turn a restart cut off (db.cutOff): the chat says so, and it goes on, with what was queued. */
 export async function resumeCutOff(ids: string[], send = sendPrompt) {
-  const codexTurns: Promise<void>[] = [];
+  const codexTurns: Promise<unknown>[] = [];
   for (const id of ids) {
     const s = sessions.get(id);
     if (!s) continue;
@@ -522,11 +543,7 @@ export async function resumeCutOff(ids: string[], send = sendPrompt) {
     if (s.agent === 'claude' && s.sdk_session_id && heldOnComputer(s.sdk_session_id)) continue;
     if (s.agent !== 'claude') {
       // Codex is a server of its own: its turn may still run, or have finished meanwhile.
-      codexTurns.push(codex.pickUp(id).then((ok) => {
-        if (ok) return;
-        emit(id, 'relay_error', { message: 'Relay restarted while Codex was working, which stopped it. Send a message to carry on.', restart: true });
-        setStatus(id, 'idle');
-      }));
+      codexTurns.push(codex.pickUp(id, (left) => codexGoesOn(id, left)));
       continue;
     }
     const file = s.sdk_session_id ? await transcriptFile(s.sdk_session_id) : null;
@@ -918,12 +935,13 @@ const BTW_DENY = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, p
 
 export async function btw(sessionId: string, text: string, history: BtwTurn[]): Promise<string> {
   const s = sessions.get(sessionId)!;
-  if (s.agent === 'codex') throw new Error('Side questions are not available for Codex sessions yet');
   if (!s.sdk_session_id) throw new Error('Nothing to ask about yet: send a first message in this session');
   const prior = history.map((h) => `Earlier side question: ${h.q}\nYour answer: ${h.a}`).join('\n\n');
+  const prompt = '[Side question: the main work carries on separately. Answer directly and concisely from the conversation so far. ' +
+    'Tools are off here, so do not offer to run or change anything.]\n\n' + (prior ? `${prior}\n\nNew side question: ` : '') + text;
+  if (s.agent === 'codex') return codex.sideAnswer(s, prompt);
   const q = query({
-    prompt: '[Side question: the main work carries on separately. Answer directly and concisely from the conversation so far. ' +
-      'Tools are off here, so do not offer to run or change anything.]\n\n' + (prior ? `${prior}\n\nNew side question: ` : '') + text,
+    prompt,
     options: {
       cwd: s.cwd,
       model: s.model,
