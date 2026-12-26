@@ -22,7 +22,7 @@ import { watchForUpdate, updatePending, supervisedRun } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
 import { startAwake } from './awake.js';
-import { copyHere } from './clipboard.js';
+import { copyHere, resumeCommand } from './clipboard.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
 import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer, heldWhere, desktopFamily } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
@@ -324,7 +324,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
   }
   const cur = sessions.get(id)! as Record<string, unknown>;
   for (const k of Object.keys(p) as (keyof typeof p)[]) if (cur[k] === p[k]) delete p[k];
-  if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id) }; // no-op: no note in the chat
+  if (!Object.keys(p).length) return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.SOCKET) }; // no-op: no note in the chat
   sessions.update(id, p);
   await applySettings(id, p);
   // A computer holds it but can't take the mode: the phone goes back to showing the one it really runs in.
@@ -332,7 +332,7 @@ app.patch('/api/sessions/:id', async (req, reply) => {
     sessions.update(id, { permission_mode: String(cur.permission_mode) });
     emit(id, 'relay_settings', { permission_mode: cur.permission_mode });
   }
-  return { ...sessions.get(id), live: isLive(id) };
+  return { ...sessions.get(id), live: isLive(id), resume: resumeCommand(sessions.get(id)!, codex.SOCKET) };
 });
 
 app.post('/api/sessions/:id/approvals/:aid', async (req, reply) => {
@@ -465,7 +465,8 @@ app.get('/api/sessions/:id', async (req, reply) => {
   // With the bridge mod connected, prompts run in that copy instead, so it's no longer behind.
   const b = bridge.bridgeInfo(s.sdk_session_id);
   const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
-  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id) };
+  // resume: what continues it in a terminal here; null = can't.
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id), resume: resumeCommand(s, codex.SOCKET) };
 });
 
 // "Continue on your computer": the resume command onto this computer's clipboard. Built here from the session, so the
@@ -473,8 +474,12 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.post('/api/sessions/:id/copy-resume', async (req, reply) => {
   const s = sessions.get((req.params as { id: string }).id);
   if (!s?.sdk_session_id) return reply.code(404).send({ error: 'not found' });
-  try { await copyHere(`cd "${s.cwd}"; ${s.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${s.sdk_session_id}`); }
-  catch (e) { return reply.code(409).send({ error: (e as Error).message }); }
+  const cmd = resumeCommand(s, codex.SOCKET);
+  if (!cmd) return reply.code(409).send({ error: "Codex sessions can't be continued in a terminal on Windows yet." });
+  try {
+    if (s.agent === 'codex') await codex.loadThread(s); // its server is up and the thread loaded by the time it's pasted
+    await copyHere(cmd);
+  } catch (e) { return reply.code(409).send({ error: (e as Error).message }); }
   return { ok: true };
 });
 

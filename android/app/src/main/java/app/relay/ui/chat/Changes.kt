@@ -46,6 +46,7 @@ import app.relay.data.Session
 import app.relay.data.baseName
 import app.relay.data.changesLine
 import app.relay.data.diffKind
+import app.relay.data.hunks
 import app.relay.data.tilde
 import app.relay.ui.G
 import app.relay.ui.Glyph
@@ -202,7 +203,7 @@ fun DiffSheet(api: RelayApi, t: DiffTarget, home: String?, onDismiss: () -> Unit
                     d.isBlank() -> Text("No differences.", Modifier.padding(14.dp), style = Type.small)
                     else -> BoxWithConstraints {
                         // ponytail: one composable per line, capped; a 1 MB diff shows its first 3000 lines.
-                        val lines = remember(d) { d.trimEnd('\n').lines() }
+                        val lines = remember(d) { hunks(d).ifEmpty { listOf("(no textual changes)") } }
                         val shown = lines.take(3000)
                         SelectionContainer {
                             Column(Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { relay, type Answer } from '@/api';
@@ -32,10 +32,11 @@ export const summary = (input: any, tool?: string): string => {
 const pre = 'm-0 max-h-60 overflow-auto rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap text-body';
 
 function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
+  const lines = (s: string) => (s ? s.split('\n') : []); // a new file has no old side
   return (
     <pre className={cn(pre, 'px-0')}>
-      {a.split('\n').map((l, i) => <div key={`a${i}`} className="bg-bad-tint px-3 text-bad">- {l}</div>)}
-      {b.split('\n').map((l, i) => <div key={`b${i}`} className="bg-ok-tint px-3 text-ok">+ {l}</div>)}
+      {lines(a).map((l, i) => <div key={`a${i}`} className="bg-bad-tint px-3 text-bad">- {l}</div>)}
+      {lines(b).map((l, i) => <div key={`b${i}`} className="bg-ok-tint px-3 text-ok">+ {l}</div>)}
     </pre>
   );
 }
@@ -43,18 +44,16 @@ function Diff({ old: a = '', next: b = '' }: { old?: string; next?: string }) {
 /** A tool call's input as a person reads it: the command, the diff, the path; other tools field by field. */
 export function ToolInput({ tool, input, home }: { tool: string; input: any; home?: string }) {
   const i = input ?? {};
-  const path = (p?: string) => p && <div className="truncate font-mono text-[12px] text-ink">{tilde(p, home)}</div>;
+  const path = (p?: string) => p && <div className="font-mono text-[12px] break-all text-ink">{tilde(p, home)}</div>;
   switch (tool) {
     case 'Bash': return <><pre className={pre}>{i.command}</pre>{i.description && <p className="text-[13px] text-body">{i.description}</p>}</>;
     case 'Edit': return <>{path(i.file_path)}<Diff old={i.old_string} next={i.new_string} /></>;
-    case 'MultiEdit': return <>{path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <Diff key={n} old={e.old_string} next={e.new_string} />)}</>;
-    case 'Write': {
-      const lines = String(i.content ?? '').split('\n');
-      return <>{path(i.file_path)}<pre className={pre}>{lines.slice(0, 12).join('\n')}{lines.length > 12 && `\n… ${lines.length - 12} more lines`}</pre></>;
-    }
+    // Codex: several files in one card, each edit naming its own.
+    case 'MultiEdit': return <>{!i.edits?.[0]?.file_path && path(i.file_path)}{(i.edits ?? []).map((e: any, n: number) => <div key={n} className="flex flex-col gap-1">{path(e.file_path)}<Diff old={e.old_string} next={e.new_string} /></div>)}</>;
+    case 'Write': return <>{path(i.file_path)}<pre className={pre}>{i.content}</pre></>;
     case 'Read': case 'Glob': case 'Grep':
       return <>{path(i.file_path ?? i.path)}{i.pattern && <pre className={pre}>{i.pattern}</pre>}</>;
-    case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}</div>;
+    case 'WebFetch': case 'WebSearch': return <div className="font-mono text-[12px] break-all text-ink">{i.url ?? i.query}{i.prompt && <pre className={cn(pre, 'mt-2')}>{i.prompt}</pre>}</div>;
     // Each field on its own line, strings as written (real newlines), the rest as JSON.
     default: return <pre className={pre}>{Object.entries(i).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v, null, 2)}`).join('\n')}</pre>;
   }
@@ -74,13 +73,13 @@ function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
   return [`${r.decision === 'always' ? 'Always allowed' : 'Allowed'} · ${what}`, 'ok'];
 }
 
-export function ApprovalCard({ a, pending, base, sid, home }: { a: Approval; pending: boolean; base: string; sid: string; home?: string }) {
+export function ApprovalCard({ a, pending, base, sid, home, who }: { a: Approval; pending: boolean; base: string; sid: string; home?: string; who: string }) {
   const live = !a.result && pending;
   return (
     <motion.div layout transition={spring} className={cn('overflow-hidden border', live ? 'rounded-[16px] border-amber-line bg-amber-wash' : 'rounded-[12px] border-line bg-surface')}>
       <AnimatePresence mode="popLayout" initial={false}>
         {live
-          ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} /></motion.div>
+          ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} who={who} /></motion.div>
           : <motion.div key="done" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={soft}><Settled a={a} /></motion.div>}
       </AnimatePresence>
     </motion.div>
@@ -100,9 +99,13 @@ function Settled({ a }: { a: Approval }) {
   );
 }
 
-function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: string; home?: string }) {
+function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid: string; home?: string; who: string }) {
   const [busy, setBusy] = useState(false);
   const [why, setWhy] = useState<string | null>(null); // non-null: the deny/feedback field is open
+  // Phones hide scrollbars: say so when part of it is out of sight.
+  const body = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+  useLayoutEffect(() => { const el = body.current; setMore(!!el && [el, ...el.querySelectorAll('pre')].some((x) => x.scrollHeight > x.clientHeight + 4)); }, [a.input]);
   const send = async (b: Answer) => {
     buzz(12); setBusy(true);
     try { await relay(base).approve(sid, a.id, b); }
@@ -114,7 +117,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
   const reasonField = why !== null && (
     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={soft} className="flex flex-col gap-2 overflow-hidden">
       <textarea autoFocus rows={2} value={why} onChange={(e) => setWhy(e.target.value)} aria-label={plan ? 'Feedback on the plan' : 'Reason for denying'}
-        placeholder={plan ? 'What should change?' : 'Tell Claude why (optional)'}
+        placeholder={plan ? 'What should change?' : `Tell ${who} why (optional)`}
         className="w-full resize-none rounded-xl border border-field bg-surface px-3 py-2 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
       <div className="flex gap-2">
         <Button variant="outline" className="flex-1" disabled={busy} onClick={() => setWhy(null)}>Back</Button>
@@ -128,20 +131,19 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
       <div className="flex items-center gap-2">
         <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
         <span className="text-[11.5px] font-semibold tracking-wide text-amber uppercase">
-          {a.tool === 'AskUserQuestion' ? 'Claude asks' : plan ? 'Plan ready' : 'Allow?'}
+          {a.tool === 'AskUserQuestion' ? `${who} asks` : plan ? 'Plan ready' : 'Allow?'}
         </span>
         {!plan && a.tool !== 'AskUserQuestion' && <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{toolLabel(a.tool)}</span>}
       </div>
 
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
         : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
-          : <ToolInput tool={a.tool} input={a.input} home={home} />}
+          // Many edits scroll in here, so the buttons stay a short way down.
+          : <div ref={body} className="flex max-h-[50dvh] flex-col gap-2.5 overflow-y-auto [&>*]:shrink-0"><ToolInput tool={a.tool} input={a.input} home={home} /></div>}
+      {more && <p className="-mt-1 text-[12.5px] font-medium text-amber">There's more: scroll to see all of it</p>}
 
-      {(a.blockedPath || a.reason) && (
-        <p className="text-[12.5px] text-muted">
-          {a.blockedPath ? `Outside the project folder: ${tilde(a.blockedPath, home)}` : a.reason}
-        </p>
-      )}
+      {a.reason && <p className="text-[12.5px] break-words text-muted">{a.reason}</p>}
+      {a.blockedPath && <p className="text-[12.5px] break-all text-muted">Outside the project folder: {tilde(a.blockedPath, home)}</p>}
 
       {a.tool === 'AskUserQuestion' ? null : why !== null ? reasonField : plan ? (
         <div className="flex flex-col gap-2">
@@ -179,7 +181,7 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
     });
     if (!q.multiSelect) setOther((o) => ({ ...o, [q.question]: undefined }));
   };
-  const chip = (on: boolean) => cn('min-h-10 rounded-full border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
+  const chip = (on: boolean) => cn('min-h-10 rounded-[20px] border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
     on ? 'border-rust bg-rust-tint text-rust-ink' : 'border-line bg-surface text-body');
 
   return (
@@ -189,9 +191,10 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
           <p className="text-[14.5px] font-semibold text-ink">{q.question}{q.multiSelect && <span className="font-normal text-muted"> · pick any</span>}</p>
           <div className="flex flex-wrap gap-2">
             {q.options.map((o) => (
-              <motion.button key={o.label} whileTap={{ scale: 0.95 }} title={o.description} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
+              <motion.button key={o.label} whileTap={{ scale: 0.95 }} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
                 onClick={() => toggle(q, o.label)} className={chip(picked[q.question]?.includes(o.label) ?? false)}>
                 {o.label}
+                {o.description && <span className="block text-[12.5px] font-normal text-muted">{o.description}</span>}
               </motion.button>
             ))}
             <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
@@ -201,9 +204,6 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
                 if (open && !q.multiSelect) setPicked((p) => ({ ...p, [q.question]: [] }));
               }}>Other…</motion.button>
           </div>
-          {q.options.some((o) => o.description && picked[q.question]?.includes(o.label)) && (
-            <p className="text-[12.5px] text-muted">{q.options.filter((o) => picked[q.question]?.includes(o.label)).map((o) => o.description).filter(Boolean).join(' · ')}</p>
-          )}
           {other[q.question] !== undefined && (
             <input autoFocus value={other[q.question]} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
               placeholder="Your answer" className="h-11 rounded-xl border border-field bg-surface px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />

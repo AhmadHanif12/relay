@@ -9,6 +9,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import app.relay.data.ChatItem
 import app.relay.data.approvalLine
+import app.relay.data.codeLines
 import app.relay.data.expired
 import app.relay.data.tilde
 import app.relay.data.toolLabel
@@ -72,7 +76,7 @@ private fun mcpParts(tool: String, server: String?): Pair<String, String>? {
  * AskUserQuestion and ExitPlanMode get their own bodies. Decided or expired: springs down to one line.
  */
 @Composable
-fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, modifier: Modifier, onAnswer: suspend (JsonObject) -> Boolean) {
+fun ApprovalCard(a: ChatItem.Approval, who: String, waiting: Set<String>?, home: String?, modifier: Modifier, onAnswer: suspend (JsonObject) -> Boolean) {
     val phase = when { a.result != null -> 1; a.expired(waiting) -> 2; else -> 0 }
     AnimatedContent(phase, modifier.fillMaxWidth(), label = "approval", transitionSpec = {
         (fadeIn(Motion.soft()) togetherWith fadeOut(Motion.snappy())) using SizeTransform(clip = true) { _, _ -> Motion.snappy() }
@@ -83,9 +87,9 @@ fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, mod
                 Column(Modifier.fillMaxWidth().clip(shape).background(Relay.Surface).border(1.dp, Relay.Amber.copy(alpha = 0.35f), shape)
                     .padding(12.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (a.tool) {
-                        "AskUserQuestion" -> QuestionBody(a, onAnswer)
-                        "ExitPlanMode" -> PlanBody(a, onAnswer)
-                        else -> ToolBody(a, home, onAnswer)
+                        "AskUserQuestion" -> QuestionBody(a, who, onAnswer)
+                        "ExitPlanMode" -> PlanBody(a, who, onAnswer)
+                        else -> ToolBody(a, who, home, onAnswer)
                     }
                 }
             }
@@ -118,31 +122,34 @@ private fun DecidedLine(a: ChatItem.Approval, expired: Boolean) {
 private fun Title(text: String, sub: String? = null) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(Relay.Amber))
-        Text(text, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Relay.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false))
+        Text(text, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Relay.Ink, modifier = Modifier.weight(1f, fill = false))
         if (sub != null) Text(sub, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
+/** All of [text], scrolling inside a short box so the buttons stay close by. */
 @Composable
-private fun MonoBlock(text: String, maxLines: Int = 14) {
-    val shown = text.lines().let { l -> if (l.size > maxLines) (l.take(maxLines) + "…").joinToString("\n") else text }
-    Text(shown, Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(horizontal = 10.dp, vertical = 8.dp),
-        style = Type.code.copy(fontSize = 12.sp, color = Relay.Body))
-}
+private fun MonoBlock(text: String) = Lines(remember(text) { codeLines(text, 0) })
 
+/** Lazy: a 1 MB file is as cheap as a short one. */
 @Composable
-private fun Diff(old: String, new: String) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper).padding(vertical = 4.dp)) {
-        // ponytail: whole old block red, whole new block green (no line diffing); cap keeps a huge edit compact.
-        fun lines(s: String) = s.lines().let { if (it.size > 10) it.take(10) + "…" else it }
-        lines(old).forEach { Text("- $it", Modifier.fillMaxWidth().background(Relay.BadTint).padding(horizontal = 10.dp), style = Type.code.copy(fontSize = 12.sp, color = Relay.Bad)) }
-        lines(new).forEach { Text("+ $it", Modifier.fillMaxWidth().background(Relay.OkTint).padding(horizontal = 10.dp), style = Type.code.copy(fontSize = 12.sp, color = Relay.Ok)) }
+private fun Lines(lines: List<Pair<Int, String>>) {
+    val at = rememberLazyListState()
+    // The hint lies over the box: a card that changes height mid-scroll can crash the chat's list ("Placement happened before lookahead").
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper)) {
+        LazyColumn(state = at, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+            items(lines) { (k, l) ->
+                Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
+                    style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; 2 -> Relay.Ink; else -> Relay.Body }, fontWeight = if (k == 2) FontWeight.SemiBold else null))
+            }
+        }
+        if (at.canScrollForward) Text("There's more: scroll to see all of it", Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Relay.Paper).padding(horizontal = 10.dp, vertical = 4.dp),
+            style = Type.small.copy(color = Relay.Amber, fontWeight = FontWeight.Medium))
     }
 }
 
 @Composable
-private fun ToolBody(a: ChatItem.Approval, home: String?, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun ToolBody(a: ChatItem.Approval, who: String, home: String?, onAnswer: suspend (JsonObject) -> Boolean) {
     val inp = a.input
     val path = inp.str("file_path") ?: inp.str("notebook_path") ?: inp.str("path")
     val mcp = mcpParts(a.tool, a.mcpServer)
@@ -153,29 +160,36 @@ private fun ToolBody(a: ChatItem.Approval, home: String?, onAnswer: suspend (Jso
             inp.str("description")?.let { Text(it, style = Type.small) }
         }
         "Edit", "MultiEdit" -> {
-            path?.let { Text(tilde(it, home), style = Type.path, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             val edits = inp.arr("edits")?.toList() ?: listOf(inp)
-            edits.take(4).forEach { Diff(it.str("old_string").orEmpty(), it.str("new_string").orEmpty()) }
-            if (edits.size > 4) Text("+${edits.size - 4} more edits", style = Type.small)
+            // Codex: several files in one card, each edit naming its own.
+            val many = inp.arr("edits")?.firstOrNull().str("file_path") != null
+            if (!many) path?.let { Text(tilde(it, home), style = Type.path) }
+            // ponytail: whole old block red, whole new block green (no line diffing).
+            Lines(remember(inp, home) {
+                edits.flatMap { e ->
+                    listOfNotNull(e.str("file_path")?.takeIf { many }?.let { 2 to tilde(it, home) }) +
+                        listOf("old_string" to -1, "new_string" to 1).flatMap { (k, kind) -> e.str(k)?.takeIf { it.isNotEmpty() }?.let { codeLines(it, kind) }.orEmpty() }
+                }
+            })
         }
         "Write" -> {
-            path?.let { Text(tilde(it, home), style = Type.path, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            MonoBlock(inp.str("content").orEmpty(), maxLines = 12)
+            path?.let { Text(tilde(it, home), style = Type.path) }
+            MonoBlock(inp.str("content").orEmpty())
         }
-        "Read", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit" -> MonoBlock(listOfNotNull(
-            inp.str("pattern"), (inp.str("file_path") ?: inp.str("path") ?: inp.str("notebook_path"))?.let { tilde(it, home) },
+        "Read", "Glob", "Grep", "WebFetch", "WebSearch" -> MonoBlock(listOfNotNull(
+            inp.str("pattern"), path?.let { tilde(it, home) },
             inp.str("url"), inp.str("query"), inp.str("prompt")?.takeIf { a.tool == "WebFetch" },
         ).joinToString("\n").ifEmpty { inp.toString() })
-        else -> MonoBlock(inp.toString(), maxLines = 10)
+        else -> MonoBlock(readable(inp.toString()))
     }
     a.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = Type.small) }
     a.blockedPath?.let { Text("Outside the project folder: ${tilde(it, home)}", style = Type.small) }
-    DecisionRow(a.canAlways, onAnswer)
+    DecisionRow(a.canAlways, who, onAnswer)
 }
 
 /** Allow / Always allow / Deny; a reason field opens from long-press on Deny or the "Deny with reason…" link. */
 @Composable
-private fun DecisionRow(canAlways: Boolean, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun DecisionRow(canAlways: Boolean, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     var busy by remember { mutableStateOf(false) }
     var reasonOpen by remember { mutableStateOf(false) }
     var reason by remember { mutableStateOf("") }
@@ -193,7 +207,7 @@ private fun DecisionRow(canAlways: Boolean, onAnswer: suspend (JsonObject) -> Bo
         if (!open) Text("Deny with reason…", Modifier.clip(RoundedCornerShape(8.dp)).pressable { reasonOpen = true }.padding(vertical = 2.dp, horizontal = 2.dp),
             style = Type.small.copy(color = Relay.Rust, fontWeight = FontWeight.Medium))
         else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(reason, "Tell Claude why, or what to do instead", autofocus = true) { reason = it }
+            Field(reason, "Tell $who why, or what to do instead", autofocus = true) { reason = it }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Btn("Cancel", enabled = !busy, modifier = Modifier.weight(1f)) { reasonOpen = false }
                 Btn("Deny", danger = true, enabled = !busy && reason.isNotBlank(), modifier = Modifier.weight(1f)) {
@@ -210,7 +224,7 @@ private data class Q(val question: String, val header: String, val options: List
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     val qs = remember(a.input) {
         a.input.arr("questions").orEmpty().map { q ->
             Q(q.str("question").orEmpty(), q.str("header").orEmpty(),
@@ -230,15 +244,15 @@ private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) ->
     }
     fun go(body: JsonObject) { if (busy) return; busy = true; scope.launch { if (!onAnswer(body)) busy = false } }
 
-    Title("Claude has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
+    Title("$who has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
     qs.forEachIndexed { i, q ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (q.header.isNotEmpty()) SectionLabel(q.header)
             Text(q.question, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                q.options.forEach { (label, _) ->
+                q.options.forEach { (label, desc) ->
                     val on = label in sel[i].orEmpty()
-                    Choice(label, on) {
+                    Choice(label, on, desc) {
                         haptic(HapticFeedbackType.TextHandleMove)
                         val cur = sel[i].orEmpty()
                         if (q.multi) sel[i] = if (on) cur - label else cur + label
@@ -251,8 +265,6 @@ private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) ->
                     if (open && !q.multi) sel[i] = emptySet()
                 }
             }
-            val desc = q.options.filter { it.first in sel[i].orEmpty() && it.second.isNotEmpty() }.joinToString("\n") { it.second }
-            if (desc.isNotEmpty()) Text(desc, style = Type.small)
             if (otherOpen[i] == true) Field(other[i].orEmpty(), "Your answer", autofocus = true) { other[i] = it }
         }
     }
@@ -266,17 +278,20 @@ private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) ->
 }
 
 @Composable
-private fun Choice(text: String, on: Boolean, onClick: () -> Unit) {
+private fun Choice(text: String, on: Boolean, desc: String = "", onClick: () -> Unit) {
     val bg by animateColorAsState(if (on) Relay.Ink else Relay.Surface, Motion.soft(), label = "choice")
-    Text(text, Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
-        .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
-        style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body), maxLines = 1)
+    val shape = RoundedCornerShape(18.dp)
+    Column(Modifier.clip(shape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, shape)
+        .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp)) {
+        Text(text, style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body))
+        if (desc.isNotEmpty()) Text(desc, style = Type.small.copy(color = if (on) Relay.Ivory.copy(alpha = 0.8f) else Relay.Muted))
+    }
 }
 
 // ---------------------------------------------------------------- ExitPlanMode
 
 @Composable
-private fun PlanBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun PlanBody(a: ChatItem.Approval, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     var busy by remember { mutableStateOf(false) }
     var feedbackOpen by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
@@ -286,7 +301,7 @@ private fun PlanBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boo
     Box(Modifier.fillMaxWidth().heightIn(max = 420.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
         .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)) {
         val plan = a.input.str("plan").orEmpty()
-        if (plan.isBlank()) Text("Claude didn't send the plan text. Check its messages above.", style = Type.small)
+        if (plan.isBlank()) Text("$who didn't send the plan text. Check its messages above.", style = Type.small)
         else Markdown(plan)
     }
     Btn("Approve, auto-accept edits", primary = true, enabled = !busy, modifier = Modifier.fillMaxWidth()) {

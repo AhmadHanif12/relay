@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, MODES, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -336,7 +336,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             seen.add(key);
             return (
               <div key={row.key} data-index={row.index} ref={v.measureElement} className={cn('absolute inset-x-0 top-0 flex flex-col rounded-[14px] transition-colors duration-300', row.index === foundRow && 'bg-rust-tint')} style={{ transform: `translateY(${row.start}px)` }}>
-                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, home, isPending, cwd: session?.cwd, title: session?.title, rewind: (seq, text) => setRewinding({ seq, text }), later: !!session?.bridge?.running && !!session.bridge.lacks?.includes('midturn') }} tasks={byToolUse} openTask={openTask} />
+                <ItemView it={items[row.index]} fresh={fresh} mid={m.id} approval={{ base, sid: id, who: agentName(session?.agent), home, isPending, cwd: session?.cwd, title: session?.title, rewind: (seq, text) => setRewinding({ seq, text }), later: !!session?.bridge?.running && !!session.bridge.lacks?.includes('midturn') }} tasks={byToolUse} openTask={openTask} />
               </div>
             );
           })}
@@ -369,7 +369,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
             initial={{ opacity: 0, y: 12, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.9 }}
             className="z-10 mx-auto mb-1 flex h-10 items-center gap-2 rounded-full border border-amber-line bg-amber-tint px-4 text-[13px] font-semibold text-amber shadow-[0_6px_20px_rgba(138,75,18,.15)]">
             <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ scale: [1, 1.4, 1] }} transition={{ repeat: Infinity, duration: 1.2 }} />
-            Claude needs your approval
+            {agentName(session?.agent)} needs your approval
           </motion.button>
         )}
       </AnimatePresence>
@@ -469,7 +469,7 @@ const BubbleBody = ({ text, images, files, base, mid }: { text: string; images?:
 );
 
 // later: a turn runs on a computer whose Claude Code can't take a prompt mid-turn: what's queued goes when it ends.
-type ApprovalCtx = { base: string; sid: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string; rewind?: (seq: number, text: string) => void; later?: boolean };
+type ApprovalCtx = { base: string; sid: string; who: string; home?: string; isPending: (id: string) => boolean; cwd?: string; title?: string; rewind?: (seq: number, text: string) => void; later?: boolean };
 
 function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item; fresh: boolean; mid: string; approval: ApprovalCtx; tasks: Map<string, Task>; openTask: (id: string) => void }) {
   // Text replaces the streamed copy and user bubbles replace the optimistic one, so neither re-animates.
@@ -482,7 +482,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;
   if (it.k === 'thinking') return <motion.div {...enter}><Thinking text={it.text} /></motion.div>;
-  if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} /></motion.div>;
+  if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} who={ac.who} /></motion.div>;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'next') return <motion.div {...enter}><NextCard n={it} base={ac.base} sid={ac.sid} /></motion.div>;
@@ -612,7 +612,7 @@ function RewindSheet({ base, id, at, running, codex, onClose, lacking }: { base:
     },
     onError: (e) => toast.error((e as Error).message),
   });
-  const who = codex ? 'Codex' : 'Claude';
+  const who = agentName(codex ? 'codex' : 'claude');
   // Codex keeps no copies of the files it edits: the conversation only.
   const opts = ([[false, 'Rewind conversation', `${who} forgets this prompt and everything after it. Files stay as they are.`],
     [true, 'Rewind conversation and code', 'Also puts back the files Claude edited since (not changes made by commands).']] as const).filter(([code]) => !codex || !code);
@@ -742,7 +742,7 @@ function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindLis
         <motion.button {...press} onMouseDown={(e) => e.preventDefault()} onClick={toggleSlash} aria-label="Skills and commands" aria-pressed={q !== null}
           className={cn('-ml-1.5 flex size-10 shrink-0 items-center justify-center rounded-full font-mono text-[17px] transition-colors', q !== null ? 'bg-rust-tint text-rust-ink' : 'text-muted')}>/</motion.button>
         <AttachButton onClick={att.pick} />
-        <label htmlFor="composer" className="sr-only">Message Claude</label>
+        <label htmlFor="composer" className="sr-only">Message {agentName(agent)}</label>
         <textarea id="composer" ref={field} rows={1} value={text} onChange={(e) => { setText(e.target.value); at.track(e); }} onSelect={at.track} onPaste={att.onPaste}
           onKeyDown={(e) => { at.onKeyDown(e); if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); if (e.key === 'Escape' && q !== null) setText(''); }}
           placeholder={running ? 'Queue a follow-up…' : 'Reply…'}
@@ -750,7 +750,7 @@ function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindLis
         <AnimatePresence initial={false}>
           {running && (
             <motion.div key="stop" initial={{ scale: 0, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0, opacity: 0 }}>
-              <Button variant="dark" size="round" aria-label="Stop Claude" onClick={() => api.interrupt(id)}><Icon.Stop /></Button>
+              <Button variant="dark" size="round" aria-label={`Stop ${agentName(agent)}`} onClick={() => api.interrupt(id)}><Icon.Stop /></Button>
             </motion.div>
           )}
         </AnimatePresence>
@@ -797,7 +797,7 @@ function ModeStrip({ base, session, onModes }: { base: string; session: Session;
   const toggle = () => {
     buzz(15);
     patch.mutate({ permission_mode: bypass ? lastSafe.current : 'bypassPermissions' });
-    if (!bypass) toast("Bypass on: Claude won't ask before running anything");
+    if (!bypass) toast(`Bypass on: ${agentName(session.agent)} won't ask before running anything`);
   };
   return (
     <div className="flex items-center justify-between px-1.5 pt-1.5 text-[12.5px]">
@@ -822,6 +822,8 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
   const [view, setView] = useState<View>('main');
   const efforts = models.find((m) => m.value === session.model)?.efforts ?? [];
   const patch = useSessionPatch(base, session);
+  // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.
+  const resume = session.resume !== undefined ? session.resume : session.sdk_session_id && session.agent !== 'codex' ? `cd "${session.cwd}"; claude --resume ${session.sdk_session_id}` : null;
   const set = (b: Settings & { title?: string }) => { buzz(10); patch.mutate(b); setView('main'); };
   const pickModel = (m: string) => {
     if (m === session.model) return setView('main');
@@ -853,10 +855,10 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
                 <PickerRow label="Compact conversation" value="" hint="Summarize earlier messages to free up context"
                   onClick={async () => { await relay(base).prompt(session.id, '/compact').catch((e) => toast.error((e as Error).message)); onOpenChange(false); }} />
               </div>
-              {session.sdk_session_id && <section className="flex flex-col gap-2">
+              {resume && <section className="flex flex-col gap-2">
                 <h2 className="section-label">Continue on your computer</h2>
-                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.</p>
-                <CodeBox cmd={`cd "${session.cwd}"; ${session.agent === 'codex' ? 'codex resume' : 'claude --resume'} ${session.sdk_session_id}`}
+                <p className="px-1 text-[13px] text-muted">Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. {session.agent === 'codex' ? 'It joins the same live chat: what you say there shows here, and the other way round.' : "Use one place at a time so the two don't drift apart."}</p>
+                <CodeBox cmd={resume}
                   alsoComputer={() => relay(base).copyResume(session.id)} />
               </section>}
               <UsageCard base={base} open={open} agent={session.agent ?? 'claude'} />
@@ -867,7 +869,7 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
               {view === 'rename' && <RenameForm title={session.title} onSave={(t) => (t === session.title ? setView('main') : set({ title: t }))} />}
               {view === 'model' && <Options options={models.map((m) => ({ key: m.value, label: m.displayName, desc: m.description }))} value={session.model} onPick={pickModel} />}
               {view === 'effort' && <Options options={effortOptions(efforts)} value={session.effort ?? ''} onPick={(k) => set({ effort: k || null })} />}
-              {view === 'mode' && <Options options={MODES.map((m) => ({ ...m, off: session.bridge?.lacks?.includes(m.key) ? `Not from the phone in ${bridgeWhere(session.bridge)}` : undefined }))} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
+              {view === 'mode' && <Options options={modesOf(session.agent).map((m) => ({ ...m, off: session.bridge?.lacks?.includes(m.key) ? `Not from the phone in ${bridgeWhere(session.bridge)}` : undefined }))} value={session.permission_mode} onPick={(k) => set({ permission_mode: k })} />}
               {view === 'mode' && session.bridge?.lacks?.includes('plan') && <div className="mt-3"><HeldBanner base={base} id={session.id} where={bridgeWhere(session.bridge)} canTake={!session.bridge.running}
                 text={`Plan mode can't be set from the phone in ${bridgeWhere(session.bridge)}. Pick it there, or take this session over to use it here.`} /></div>}
               {view === 'window' && <Options options={WINDOWS} value={session.compact_window ?? 'auto'} onPick={(k) => set({ compact_window: k })} />}

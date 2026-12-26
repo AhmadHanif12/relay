@@ -87,6 +87,7 @@ import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
 import app.relay.data.Step
 import app.relay.data.UsageWindow
+import app.relay.data.agentName
 import app.relay.data.modesFor
 import app.relay.data.ModelInfo
 import app.relay.data.RelayException
@@ -451,7 +452,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 ) {
                     Box(Modifier.size(7.dp).background(Relay.Ivory, CircleShape))
                     Spacer(Modifier.width(8.dp))
-                    Text("Claude needs your approval", color = Relay.Ivory, fontFamily = Inter, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("${agentName(session?.agent)} needs your approval", color = Relay.Ivory, fontFamily = Inter, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
             }
 
@@ -519,13 +520,13 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().padding(horizontal = 14.dp, vertical = 10.dp))
         }
         Composer(
-            api = api, sessionId = sessionId,
+            api = api, sessionId = sessionId, codex = codex,
             running = state.running,
             suggestion = state.suggestion,
             commands = commands?.let { c -> if (c.any { it.name == "rewind" }) c else c + Command("rewind", "Go back to an earlier prompt", builtin = true) },
             onRewindList = { rewindList = true },
             mode = session?.permissionMode,
-            onMode = { m -> pickMode(m); if (m == "bypassPermissions") flash("Bypass on: Claude won't ask before running anything") },
+            onMode = { m -> pickMode(m); if (m == "bypassPermissions") flash("Bypass on: ${agentName(session?.agent)} won't ask before running anything") },
             onModes = { modesOpen = true },
             model = session?.let { s -> models.find { it.value == s.model }?.displayName ?: modelLabel(s.model) },
             onModels = { modelsOpen = true },
@@ -542,7 +543,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
 
     val s = session
-    if (modesOpen && s != null) OptionSheet("Permissions", modesFor(s.bridge), s.permissionMode, onDismiss = { modesOpen = false }) { m ->
+    if (modesOpen && s != null) OptionSheet("Permissions", modesFor(s.bridge, s.agent), s.permissionMode, onDismiss = { modesOpen = false }) { m ->
         modesOpen = false; pickMode(m)
     }
     if (modelsOpen && s != null) OptionSheet("Model", modelOptions(models), s.model, onDismiss = { modelsOpen = false }) { m ->
@@ -568,7 +569,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
         onMode = { m -> pickMode(m); if (m in s.bridge?.lacks.orEmpty()) settingsOpen = false },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
-        onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true })
+        onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true },
+        onCompact = { settingsOpen = false; scope.launch { try { api.prompt(sessionId, "/compact") } catch (e: CancellationException) { throw e } catch (e: Exception) { flash("Couldn't compact: ${e.message}") } } })
     if (changesOpen && s != null) ChangesSheet(api, s, home, onDismiss = { changesOpen = false }, onDiff = { diff = it }, onDone = { flash(it, ok = true) })
     if (previewOpen) PreviewSheet(api, onDismiss = { previewOpen = false }, onOpen = { preview(it) })
     diff?.let { DiffSheet(api, it, home) { diff = null } }
@@ -582,7 +584,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 private fun SettingsSheet(
     api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
-    onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit,
+    onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit, onCompact: () -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var sub by remember { mutableStateOf<String?>(null) }
@@ -590,7 +592,6 @@ private fun SettingsSheet(
     var ctxMsg by remember { mutableStateOf<String?>(null) }
     var plan by remember { mutableStateOf<PlanUsage?>(null) }
     var planMsg by remember { mutableStateOf<String?>(null) }
-    val sheetScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         try { plan = api.usage(s.agent) } catch (e: CancellationException) { throw e } catch (e: Exception) { planMsg = e.message ?: "Couldn't load usage" }
     }
@@ -639,17 +640,18 @@ private fun SettingsSheet(
             }
             // Summarize the conversation so far to free context. Messages sent meanwhile wait their turn.
             Column(Modifier.fillMaxWidth().card()) {
-                PickerRow("Compact conversation", "", "Summarize earlier messages to free up context") {
-                    sheetScope.launch { runCatching { api.prompt(s.id, "/compact") }; onDismiss() }
-                }
+                PickerRow("Compact conversation", "", "Summarize earlier messages to free up context", onCompact)
             }
             // Same conversation in a terminal on the computer: the CLI resumes it by its own id.
-            s.sdkSessionId?.let { sid ->
+            // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.
+            val codex = s.agent == "codex"
+            (if (s.resume != "") s.resume else s.sdkSessionId?.takeIf { !codex }?.let { "cd \"${s.cwd}\"; claude --resume $it" })?.let { cmd ->
                 SectionLabel("Continue on your computer", Modifier.padding(top = 10.dp))
                 Column(Modifier.fillMaxWidth().card().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. Use one place at a time so the two don't drift apart.",
+                    Text("Run this in a terminal on the computer to pick up this conversation there. Copy puts it on the computer's clipboard too. " +
+                        if (codex) "It joins the same live chat: what you say there shows here, and the other way round." else "Use one place at a time so the two don't drift apart.",
                         style = Type.small.copy(lineHeight = 18.sp))
-                    app.relay.ui.machines.CommandBox("cd \"${s.cwd}\"; " + if (s.agent == "codex") "codex resume $sid" else "claude --resume $sid",
+                    app.relay.ui.machines.CommandBox(cmd,
                         alsoComputer = { api.copyResume(s.id) })
                 }
             }
@@ -671,7 +673,7 @@ private fun SettingsSheet(
     when (sub) {
         "model" -> OptionSheet("Model", modelOptions(models), s.model, onDismiss = { sub = null }, onPick = onModel)
         "effort" -> OptionSheet("Effort", effortOptions(info), s.effort.orEmpty(), onDismiss = { sub = null }) { onEffort(it.ifEmpty { null }) }
-        "mode" -> OptionSheet("Permissions", modesFor(s.bridge), s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
+        "mode" -> OptionSheet("Permissions", modesFor(s.bridge, s.agent), s.permissionMode, onDismiss = { sub = null }, onPick = onMode)
         "window" -> OptionSheet("Auto-compact at", WINDOWS, s.compactWindow ?: "auto", onDismiss = { sub = null }, onPick = onWindow)
     }
 }
@@ -812,7 +814,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Report -> ReportNote(it, modifier.entrance(fresh))
         is ChatItem.Thinking -> Thinking(it.text, modifier.entrance(fresh))
         is ChatItem.File -> app.relay.ui.FileRow(api, it.path, it.name, it.size, modifier.entrance(fresh).fillMaxWidth().card(14.dp).padding(horizontal = 12.dp, vertical = 10.dp))
-        is ChatItem.Approval -> ApprovalCard(it, waiting, home, modifier.entrance(fresh), onAnswer)
+        is ChatItem.Approval -> ApprovalCard(it, agentName(session?.agent), waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
         is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
     }
@@ -1032,7 +1034,7 @@ private fun ChatSkeleton() {
 
 private val prettyJson = Json { prettyPrint = true }
 /** A tool's input as a person reads it: a command as written, other tools field by field, strings with their real newlines. */
-private fun readable(s: String): String {
+internal fun readable(s: String): String {
     val o = runCatching { Json.parseToJsonElement(s) }.getOrNull() as? JsonObject ?: return s
     fun text(v: JsonElement) = (v as? JsonPrimitive)?.takeIf { it.isString }?.content ?: prettyJson.encodeToString(JsonElement.serializer(), v)
     o["command"]?.let { c -> return text(c) + (o["description"]?.let { "\n\n# " + text(it) } ?: "") }
@@ -1132,7 +1134,7 @@ private fun StatusPill(status: Int) {
 
 @Composable
 private fun Composer(
-    api: RelayApi, sessionId: String,
+    api: RelayApi, sessionId: String, codex: Boolean,
     running: Boolean, suggestion: String?, commands: List<Command>?, onRewindList: (() -> Unit)? = null, mode: String?, onMode: (String) -> Unit, onModes: () -> Unit,
     model: String?, onModels: () -> Unit,
     onSend: suspend (String, List<OutImage>, List<String>) -> Unit, onStop: suspend () -> Unit,
@@ -1320,7 +1322,7 @@ private fun Composer(
                         scope.launch {
                             try { onStop() } catch (e: CancellationException) { throw e } catch (e: Exception) { err = e.message ?: "Couldn't stop" }
                         }
-                    }.size(40.dp).clip(CircleShape).background(Relay.Ink).semantics { contentDescription = "Stop Claude" },
+                    }.size(40.dp).clip(CircleShape).background(Relay.Ink).semantics { contentDescription = "Stop ${agentName(if (codex) "codex" else null)}" },
                     contentAlignment = Alignment.Center,
                 ) { Box(Modifier.size(12.dp).clip(RoundedCornerShape(2.dp)).background(Relay.Ivory)) }
             }
@@ -1433,7 +1435,7 @@ private fun CommandRow(c: Command, onPick: (Command) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             // The name always shows in full; a long argument hint is what gets cut.
-            Text("/${c.name}", style = Type.code.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Relay.Ink), maxLines = 1)
+            Text("/${c.name}", style = Type.code.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Relay.Ink))
             if (c.argumentHint.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
                 Text(c.argumentHint, style = Type.path, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
@@ -1512,7 +1514,7 @@ private fun RewindSheet(text: String, running: Boolean, codex: Boolean, onDismis
         Column(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Rewind to here", style = Type.sheetTitle, color = Relay.Ink)
             Text(text, style = Type.small, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            val who = if (codex) "Codex" else "Claude"
+            val who = agentName(if (codex) "codex" else null)
             if (running) Text("$who is working. Stop it first, then rewind.", style = Type.body)
             else Column(Modifier.fillMaxWidth().card()) {
                 // Codex keeps no copies of the files it edits: the conversation only.

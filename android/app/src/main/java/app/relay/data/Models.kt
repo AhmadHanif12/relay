@@ -28,6 +28,7 @@ data class Session(
     val snippet: String? = null,             // GET /api/search: the matching chat text, null if only the title matched
     val agent: String = "claude",            // claude | codex
     @SerialName("sdk_session_id") val sdkSessionId: String? = null,
+    val resume: String? = "",                // GET /api/sessions/:id: the terminal command that continues it there; null = can't, "" = older server
     val bg: Int = 0,                         // GET /api/sessions: background tasks still running in the live CLI
     val wf: Int = 0,                         // of those, workflows
     val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there
@@ -65,7 +66,7 @@ data class Bridge(val surface: String = "terminal", val running: Boolean = false
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
 /** The permission modes, those the computer's Claude Code can't take from the phone greyed out. */
-fun modesFor(b: Bridge?) = MODES.map { if (b != null && it.key in b.lacks) it.copy(off = "Not from the phone in ${b.where}") else it }
+fun modesFor(b: Bridge?, agent: String) = modesOf(agent).map { if (b != null && it.key in b.lacks) it.copy(off = "Not from the phone in ${b.where}") else it }
 
 /** Relay's own updates on one machine (GET /api/update). staged = downloaded, switches over once nothing is running;
  *  managed = false for a source checkout (updated with git, not by Relay). */
@@ -170,6 +171,16 @@ val MODES = listOf(
     Option("auto", "Auto", "A classifier approves safe actions, blocks risky ones"),
     Option("bypassPermissions", "Bypass", "Runs every tool without asking"),
 )
+/** Codex has its own sandbox and reviewer, so the modes mean something else there. */
+private val CODEX_MODES = mapOf(
+    "default" to "Asks before most commands. No network, even for commands you allow",
+    "acceptEdits" to "Edits the project freely, asks before going outside it. No network unless you allow it",
+    "auto" to "Like Auto edits, but Codex's reviewer decides instead of you",
+    "plan" to "Read-only. Proposes a plan for you to approve",
+)
+fun modesOf(agent: String) = if (agent != "codex") MODES else MODES.map { it.copy(desc = CODEX_MODES[it.key] ?: it.desc) }
+/** What to call the agent in a sentence. */
+fun agentName(agent: String?) = if (agent == "codex") "Codex" else "Claude"
 fun modelLabel(k: String) = (RelayApi.lastModels ?: FALLBACK_MODELS).find { it.value == k }?.displayName
     ?: FALLBACK_MODELS.find { it.value == k }?.displayName ?: k
 fun modeLabel(k: String) = MODES.find { it.key == k }?.label ?: k
@@ -261,12 +272,25 @@ fun changesLine(files: List<ChangedFile>, truncated: Boolean = false): String {
     return "$n · +${files.sumOf { it.add ?: 0 }} \u2212${files.sumOf { it.del ?: 0 }}"
 }
 
-/** Unified diff line kind: 1 added, -1 removed, 2 hunk/header, 0 context. */
+/** Diff lines from the first hunk on: git's header lines are noise on a phone. Keeps "Binary files differ" and the truncation note. */
+fun hunks(diff: String): List<String> {
+    val lines = diff.removeSuffix("\n").lines()
+    val at = lines.indexOfFirst { it.startsWith("@@") }
+    return if (at < 0) lines.filter { it.startsWith("Binary") || it.startsWith("…") } else lines.take(at).filter { it.startsWith("Binary") } + lines.drop(at)
+}
+
+/** Line kind in a diff's [hunks]: 1 added, -1 removed, 2 hunk start, 0 context. No headers there: "--- x" is a removed "-- x". */
 fun diffKind(line: String) = when {
-    line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("@@") -> 2
+    line.startsWith("@@") -> 2
     line.startsWith("+") -> 1
     line.startsWith("-") -> -1
     else -> 0
+}
+
+/** [text] as rows for a lazy list, marked "- "/"+ " for [kind] -1/1. A very long line is split: one row of 1 MB would stall layout. */
+fun codeLines(text: String, kind: Int): List<Pair<Int, String>> {
+    val mark = when (kind) { 1 -> "+ "; -1 -> "- "; else -> "" }
+    return text.lines().flatMap { l -> if (l.isEmpty()) listOf(mark.ifEmpty { " " }) else l.chunked(2000).mapIndexed { i, c -> if (i == 0) mark + c else c } }.map { kind to it }
 }
 
 private val LOCAL_LINK = Regex("^https?://(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\]):(\\d{1,5})([/?][^#]*)?(#.*)?$", RegexOption.IGNORE_CASE)
@@ -340,6 +364,13 @@ data class TreeRow(val s: Session, val depth: Int, val kids: List<Session>? = nu
 }
 /** Sessions whose parent isn't in [all] (or that have none). */
 fun topLevel(all: List<Session>): List<Session> { val ids = all.mapTo(HashSet()) { it.id }; return all.filter { it.parentId == null || it.parentId !in ids } }
+/** [all] without the sessions in [keys] and everything under them. */
+fun withoutTrees(all: List<Session>, keys: Set<String>): List<Session> {
+    if (keys.isEmpty()) return all
+    val by = all.associateBy { it.id }
+    fun hidden(s: Session): Boolean = s.key in keys || s.parentId?.let(by::get)?.let(::hidden) == true
+    return all.filterNot(::hidden)
+}
 /** [tops] with their children nested under a toggle row; a parent's children show only when [open]. */
 fun sessionTree(tops: List<Session>, all: List<Session>, open: (Session) -> Boolean): List<TreeRow> {
     val kids = all.groupBy { it.parentId }
