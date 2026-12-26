@@ -259,10 +259,35 @@ const assistant = (t: Thread, content: unknown[]) =>
 const toolResult = (t: Thread, id: string, content: string, isError: boolean) =>
   emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
 
-/** A unified diff as the old/new pair the apps' Edit view draws: removed lines, then added lines. */
-export function patchInput(changes: { path: string; diff: string; kind?: { type: string } }[]) {
-  const pick = (sign: string) => changes.map((c) => c.diff.split('\n').filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1)).join('\n')).join('\n');
-  return { file_path: changes.map((c) => c.path).join(', '), old_string: pick('-'), new_string: pick('+') };
+type Change = { path: string; diff: string; kind?: { type: string; move_path?: string | null } };
+const movedTo = (c: Change) => (c.kind?.move_path && c.kind.move_path !== c.path ? c.kind.move_path : undefined);
+
+/** Changes as the old/new pair the apps' Edit view draws: removed lines, then added lines. */
+export function patchInput(changes: Change[]) {
+  const pick = (sign: '-' | '+') => changes.map((c) => {
+    // A new or deleted file comes as its plain text, not as a diff.
+    if (c.kind?.type === 'add' || c.kind?.type === 'delete') return (c.kind.type === 'add') === (sign === '+') ? c.diff.replace(/\n$/, '') : '';
+    // Only what's before the first hunk is a header: a removed "-- note" is a "--- note" line inside one.
+    const lines = c.diff.split('\n');
+    return lines.slice(lines.findIndex((l) => l.startsWith('@@')) + 1).filter((l) => l.startsWith(sign)).map((l) => l.slice(1)).join('\n');
+  }).join('\n');
+  return { file_path: changes.map((c) => (movedTo(c) ? `${c.path} → ${movedTo(c)}` : c.path)).join(', '), old_string: pick('-'), new_string: pick('+') };
+}
+
+/** One file's change as the tool call that shows it. old_path / new_path: a rename's real paths, for trackCalls (runner.ts). */
+function changeCall(c: Change): { name: string; input: Record<string, unknown> } {
+  if (c.kind?.type === 'add') return { name: 'Write', input: { file_path: c.path, content: c.diff } };
+  return { name: 'Edit', input: { ...(c.kind?.type === 'delete' && { title: `delete ${c.path}` }), ...patchInput([c]), ...(movedTo(c) && { old_path: c.path, new_path: movedTo(c) }) } };
+}
+const changeLine = (c: Change) => (movedTo(c) ? `rename ${c.path} to ${movedTo(c)}` : `${{ add: 'create', delete: 'delete' }[c.kind?.type ?? ''] ?? 'edit'} ${c.path}`);
+
+/** The approval card for a patch: one file as its chat row, several as one diff each, with a line that says what happens to which. */
+export function patchCard(changes: Change[]): { name: string; input: Record<string, unknown>; reason?: string } {
+  if (!changes.length) return { name: 'Edit', input: patchInput([]), reason: "Codex didn't say which files this changes." };
+  const [c] = changes;
+  if (changes.length === 1) return { ...changeCall(c), ...((c.kind?.type === 'delete' || movedTo(c)) && { reason: `This will ${changeLine(c)}` }) };
+  const { file_path } = patchInput(changes);
+  return { name: 'MultiEdit', input: { file_path, edits: changes.map((x) => patchInput([x])) }, reason: `${changes.length} files, in this order: ${changes.map(changeLine).join('; ')}` };
 }
 
 /** tool_use blocks for a Codex item, once per item. */
@@ -271,8 +296,7 @@ function use(t: Thread, item: any) {
   const block = (id: string, name: string, input: unknown) => ({ type: 'tool_use', id, name, input });
   let blocks: unknown[] = [];
   if (item.type === 'commandExecution') blocks = [block(item.id, 'Bash', { command: item.command })];
-  else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: any, i: number) => block(`${item.id}:${i}`, c.kind?.type === 'add' ? 'Write' : 'Edit',
-    c.kind?.type === 'add' ? { file_path: c.path, content: patchInput([c]).new_string } : patchInput([c])));
+  else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: Change, i: number) => { const u = changeCall(c); return block(`${item.id}:${i}`, u.name, u.input); });
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
   else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query })];
   else if (item.type === 'dynamicToolCall') blocks = [block(item.id, `mcp__relay__${item.tool}`, item.arguments ?? {})];
@@ -306,7 +330,7 @@ function completed(t: Thread, item: any) {
       return toolResult(t, item.id, item.aggregatedOutput ?? '', item.status !== 'completed' || (item.exitCode ?? 0) !== 0);
     case 'fileChange':
       use(t, item);
-      (item.changes ?? []).forEach((c: any, i: number) => toolResult(t, `${item.id}:${i}`, item.status === 'completed' ? `${c.kind?.type ?? 'update'} ${c.path}` : item.status, item.status !== 'completed'));
+      (item.changes ?? []).forEach((c: any, i: number) => toolResult(t, `${item.id}:${i}`, item.status === 'completed' ? changeLine(c) : item.status, item.status !== 'completed'));
       return;
     case 'mcpToolCall':
       use(t, item);
@@ -378,18 +402,21 @@ const decision = (a: Answer) => (a.decision === 'deny' ? 'decline' : a.always ? 
 export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
-  const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown) =>
+  const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown, reason?: string) =>
     asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => {
       asks.delete(id);
       rpc.reply(id, answer(a));
       // Codex's decline carries no text: the reason the user typed goes in as a message to the running turn.
       if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined that. ${a.message.trim()}`, []);
-    }));
+    }, reason));
   switch (method) {
     case 'item/commandExecution/requestApproval':
       return go('Bash', { command: p.command ?? '', ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
-    case 'item/fileChange/requestApproval':
-      return go('Edit', patchInput(t.items.get(p.itemId)?.changes ?? []), true, (a) => ({ decision: decision(a) }));
+    case 'item/fileChange/requestApproval': {
+      const card = patchCard(t.items.get(p.itemId)?.changes ?? []);
+      const why = [card.reason, p.reason, p.grantRoot && `It also asks to write anywhere under ${p.grantRoot} for the rest of the session.`].filter(Boolean).join(' · ');
+      return go(card.name, card.input, true, (a) => ({ decision: decision(a) }), why || undefined);
+    }
     case 'item/tool/requestUserInput': {
       const qs: any[] = p.questions ?? [];
       return go('AskUserQuestion', { questions: qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: q.options ?? [] })) }, false,

@@ -60,18 +60,18 @@ const noticeListeners = new Set<(n: Notice) => void>();
 export function subscribeNotices(fn: (n: Notice) => void) {
   noticeListeners.add(fn);
   // Catch the subscriber up on approvals still waiting (phone was offline / service restarted).
-  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length));
+  for (const [approvalId, p] of pending) fn(approvalNotice(p.sessionId, approvalId, p.tool, p.input, p.canAlways ?? !!p.suggestions?.length, p.reason));
   return () => noticeListeners.delete(fn);
 }
 const notice = (n: Notice) => noticeListeners.forEach((fn) => fn(n));
 
-function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean): Notice {
+function approvalNotice(sessionId: string, approvalId: string, tool: string, input: Record<string, any>, canAlways: boolean, reason?: string): Notice {
   const title = sessions.get(sessionId)?.title ?? 'Session';
   const q = input.questions?.[0]?.question;
   const arg = input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.query ?? q ?? input.plan?.split('\n')[0] ?? '';
   const label = tool === 'AskUserQuestion' ? 'Question' : tool === 'ExitPlanMode' ? 'Plan ready' : tool;
   return { kind: 'approval', sessionId, title, approvalId, tool, canAlways,
-    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`,
+    summary: `${label}${arg ? `: ${String(arg).replace(/\s+/g, ' ').slice(0, 160)}` : ''}${reason ? ` · ${reason.slice(0, 200)}` : ''}`,
     simple: tool !== 'AskUserQuestion' && tool !== 'ExitPlanMode' }; // simple = Allow/Deny right from the notification
 }
 
@@ -263,6 +263,7 @@ function trackCalls(sessionId: string, type: string, data: any) {
       else if (!QUIET_TOOLS.has(b.name) || b.name === 'Bash') c.unknown = true; // a subagent's command: not ours to show
       const p = EDIT_TOOLS.has(b.name) ? b.input?.file_path ?? b.input?.notebook_path : undefined;
       if (typeof p === 'string') c.edited.push(p);
+      if (EDIT_TOOLS.has(b.name) && b.input?.old_path && b.input.new_path) c.edited.push(b.input.old_path, b.input.new_path); // a Codex rename
     } else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
   }
 }
@@ -805,7 +806,7 @@ function reportToParent(childId: string, text: string | undefined, error: boolea
 // Anything the permission mode doesn't auto-allow lands here and waits for the phone.
 type Pending = {
   sessionId: string; tool: string; input: Record<string, unknown>; suggestions?: PermissionUpdate[]; resolve: (r: PermissionResult) => void;
-  canAlways?: boolean; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
+  canAlways?: boolean; reason?: string; respond?: (a: Answer) => void; // Codex: the phone's answer goes back as-is
 };
 const pending = new Map<string, Pending>();
 
@@ -824,12 +825,13 @@ function askPhone(sessionId: string): CanUseTool {
   });
 }
 
-/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. Returns its id. */
-export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void): string {
+/** An approval asked by Codex (or any non-SDK source): shown and notified like Claude's. `reason`: what the input alone
+ *  doesn't say (a file is deleted, a sub-agent asks). Returns its id. */
+export function ask(sessionId: string, tool: string, input: Record<string, unknown>, canAlways: boolean, respond: (a: Answer) => void, reason?: string): string {
   const id = randomUUID();
-  pending.set(id, { sessionId, tool, input, canAlways, respond, resolve: () => {} });
-  notice(approvalNotice(sessionId, id, tool, input, canAlways));
-  emit(sessionId, 'relay_approval', { id, tool, input, canAlways });
+  pending.set(id, { sessionId, tool, input, canAlways, reason, respond, resolve: () => {} });
+  notice(approvalNotice(sessionId, id, tool, input, canAlways, reason));
+  emit(sessionId, 'relay_approval', { id, tool, input, canAlways, ...(reason && { reason }) });
   return id;
 }
 /** elsewhere: settled on the computer (the bridged session's own dialog), not by anyone here. */

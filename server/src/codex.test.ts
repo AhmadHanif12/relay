@@ -128,3 +128,43 @@ test('a plan-mode turn ends in a plan card; approving switches mode and starts t
   assert.equal(sessions.get(id)!.permission_mode, 'default');
   assert.match(last(id, 'relay_prompt').text, /plan is approved/);
 });
+
+// The changes of one real patch, as Codex 0.179 sends them.
+const PATCH = [
+  { path: '/w/a.txt', kind: { type: 'update', move_path: null }, diff: '@@ -2,2 +2,2 @@\n two\n--- sql\n+++count;\n' },
+  { path: '/w/d.txt', kind: { type: 'delete' }, diff: 'del1\n-del2\n' },
+  { path: '/w/m.txt', kind: { type: 'update', move_path: '/w/m2.txt' }, diff: '@@ -1,3 +1,3 @@\n x\n-y\n+Y\n z\n\n\nMoved to: /w/m2.txt' },
+  { path: '/w/n.txt', kind: { type: 'add' }, diff: 'one\n+two\n' },
+];
+
+test('edit rows show new and deleted files, both names of a rename, and lines that start with -- or ++', () => {
+  const { id, threadId } = session();
+  onNotify('item/started', { threadId, item: { id: 'f1', type: 'fileChange', changes: PATCH } });
+  assert.deepEqual(last(id, 'assistant').message.content.map((b: any) => [b.name, b.input]), [
+    ['Edit', { file_path: '/w/a.txt', old_string: '-- sql', new_string: '++count;' }],
+    ['Edit', { title: 'delete /w/d.txt', file_path: '/w/d.txt', old_string: 'del1\n-del2', new_string: '' }],
+    ['Edit', { file_path: '/w/m.txt → /w/m2.txt', old_string: 'y', new_string: 'Y', old_path: '/w/m.txt', new_path: '/w/m2.txt' }],
+    ['Write', { file_path: '/w/n.txt', content: 'one\n+two\n' }],
+  ]);
+});
+
+test('the edit card tells what its patch does, file by file', () => {
+  const { id, threadId } = session();
+  const { rpc } = fakeRpc();
+  const card = (changes: unknown[], extra = {}) => {
+    onNotify('item/started', { threadId, item: { id: 'f', type: 'fileChange', changes } });
+    onRequest(rpc, randomUUID(), 'item/fileChange/requestApproval', { threadId, itemId: 'f', ...extra });
+    return last(id, 'relay_approval');
+  };
+  const all = card(PATCH);
+  assert.equal(all.tool, 'MultiEdit');
+  assert.deepEqual(all.input.edits.map((e: any) => [e.file_path, e.old_string, e.new_string]), [
+    ['/w/a.txt', '-- sql', '++count;'], ['/w/d.txt', 'del1\n-del2', ''], ['/w/m.txt → /w/m2.txt', 'y', 'Y'], ['/w/n.txt', '', 'one\n+two'],
+  ]);
+  assert.equal(all.reason, '4 files, in this order: edit /w/a.txt; delete /w/d.txt; rename /w/m.txt to /w/m2.txt; create /w/n.txt');
+  const add = card([PATCH[3]]);
+  assert.deepEqual([add.tool, add.input.content, add.reason], ['Write', 'one\n+two\n', undefined]);
+  assert.match(card([PATCH[1]]).reason, /delete \/w\/d\.txt/);
+  assert.match(card([PATCH[0]], { grantRoot: '/w' }).reason, /write anywhere under \/w/);
+  assert.match(card([]).reason, /didn't say which files/);
+});
