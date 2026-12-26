@@ -115,7 +115,8 @@ import app.relay.ui.rememberModelsState
 import app.relay.ui.stagger
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import app.relay.data.MODES
+import app.relay.data.agentName
+import app.relay.data.modesOf
 import app.relay.data.Option
 import app.relay.data.RelayApi
 import app.relay.data.Machines
@@ -241,7 +242,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
 
             Section("Setup") {
                 Column(Modifier.fillMaxWidth().card()) {
-                    val p = MODES.first { it.key == mode }
+                    val p = modesOf(agent).first { it.key == mode }
                     PickerRow("Agent", AGENTS.first { it.key == agent }.label, null) { sheet = SheetKind.Agent }
                     HorizontalDivider(color = Relay.LineSoft)
                     PickerRow("Model", modelInfo?.displayName ?: if (claude) modelLabel(model) else if (modelsError != null) "Unavailable" else "Loading…",
@@ -288,7 +289,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     decorator = { inner ->
                         Box {
-                            if (prompt.isEmpty()) Text("What should Claude work on?", style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f)))
+                            if (prompt.isEmpty()) Text("What should ${agentName(agent)} work on?", style = Type.body.copy(fontSize = 15.sp, color = Relay.Muted.copy(alpha = 0.7f)))
                             inner()
                         }
                     },
@@ -349,7 +350,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
         SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { model = it }
         SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { effort = it.ifEmpty { null } }
         SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }
-        SheetKind.Mode -> OptionSheet("Permissions", MODES, mode, onDismiss = { sheet = null }) { mode = it }
+        SheetKind.Mode -> OptionSheet("Permissions", modesOf(agent), mode, onDismiss = { sheet = null }) { mode = it }
         SheetKind.Folder -> FolderSheet(api, start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }
         null -> {}
     }

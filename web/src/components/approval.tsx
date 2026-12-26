@@ -71,13 +71,13 @@ function settledLine(a: Approval): [string, 'ok' | 'bad' | 'muted'] {
   return [`${r.decision === 'always' ? 'Always allowed' : 'Allowed'} · ${what}`, 'ok'];
 }
 
-export function ApprovalCard({ a, pending, base, sid, home }: { a: Approval; pending: boolean; base: string; sid: string; home?: string }) {
+export function ApprovalCard({ a, pending, base, sid, home, who }: { a: Approval; pending: boolean; base: string; sid: string; home?: string; who: string }) {
   const live = !a.result && pending;
   return (
     <motion.div layout transition={spring} className={cn('overflow-hidden border', live ? 'rounded-[16px] border-amber-line bg-amber-wash' : 'rounded-[12px] border-line bg-surface')}>
       <AnimatePresence mode="popLayout" initial={false}>
         {live
-          ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} /></motion.div>
+          ? <motion.div key="live" exit={{ opacity: 0, scale: 0.98 }}><LiveBody a={a} base={base} sid={sid} home={home} who={who} /></motion.div>
           : <motion.div key="done" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={soft}><Settled a={a} /></motion.div>}
       </AnimatePresence>
     </motion.div>
@@ -97,7 +97,7 @@ function Settled({ a }: { a: Approval }) {
   );
 }
 
-function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: string; home?: string }) {
+function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid: string; home?: string; who: string }) {
   const [busy, setBusy] = useState(false);
   const [why, setWhy] = useState<string | null>(null); // non-null: the deny/feedback field is open
   const send = async (b: Answer) => {
@@ -111,7 +111,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
   const reasonField = why !== null && (
     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} transition={soft} className="flex flex-col gap-2 overflow-hidden">
       <textarea autoFocus rows={2} value={why} onChange={(e) => setWhy(e.target.value)} aria-label={plan ? 'Feedback on the plan' : 'Reason for denying'}
-        placeholder={plan ? 'What should change?' : 'Tell Claude why (optional)'}
+        placeholder={plan ? 'What should change?' : `Tell ${who} why (optional)`}
         className="w-full resize-none rounded-xl border border-field bg-surface px-3 py-2 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />
       <div className="flex gap-2">
         <Button variant="outline" className="flex-1" disabled={busy} onClick={() => setWhy(null)}>Back</Button>
@@ -125,7 +125,7 @@ function LiveBody({ a, base, sid, home }: { a: Approval; base: string; sid: stri
       <div className="flex items-center gap-2">
         <motion.span className="size-2 rounded-full bg-amber-dot" animate={{ opacity: [1, 0.35, 1] }} transition={{ repeat: Infinity, duration: 1.4 }} />
         <span className="text-[11.5px] font-semibold tracking-wide text-amber uppercase">
-          {a.tool === 'AskUserQuestion' ? 'Claude asks' : plan ? 'Plan ready' : 'Allow?'}
+          {a.tool === 'AskUserQuestion' ? `${who} asks` : plan ? 'Plan ready' : 'Allow?'}
         </span>
         {!plan && a.tool !== 'AskUserQuestion' && <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{toolLabel(a.tool)}</span>}
       </div>

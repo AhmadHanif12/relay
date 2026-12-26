@@ -23,6 +23,8 @@ export function ContextView({ data }: { data: Context }) {
         <span className="text-[13px] font-medium text-muted tabular-nums">{data.percentage}% used</span>
       </div>
       <div className="flex h-2.5 overflow-hidden rounded-full bg-sand" role="meter" aria-valuenow={data.percentage} aria-valuemin={0} aria-valuemax={100} aria-label="Context used">
+        {/* No breakdown (Codex sends none): one segment for the total. */}
+        {!used.length && <motion.span className="h-full bg-clay" initial={{ width: 0 }} animate={{ width: `${Math.min(100, data.percentage)}%` }} transition={soft} />}
         {used.map((c, i) => (
           <motion.span key={c.name} className="h-full" style={{ backgroundColor: SWATCH[i % SWATCH.length] }}
             initial={{ width: 0 }} animate={{ width: w(c) }} transition={{ ...soft, delay: i * 0.04 }} />

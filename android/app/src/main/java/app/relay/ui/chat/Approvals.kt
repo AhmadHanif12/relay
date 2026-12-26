@@ -75,7 +75,7 @@ private fun mcpParts(tool: String, server: String?): Pair<String, String>? {
  * AskUserQuestion and ExitPlanMode get their own bodies. Decided or expired: springs down to one line.
  */
 @Composable
-fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, modifier: Modifier, onAnswer: suspend (JsonObject) -> Boolean) {
+fun ApprovalCard(a: ChatItem.Approval, who: String, waiting: Set<String>?, home: String?, modifier: Modifier, onAnswer: suspend (JsonObject) -> Boolean) {
     val phase = when { a.result != null -> 1; a.expired(waiting) -> 2; else -> 0 }
     AnimatedContent(phase, modifier.fillMaxWidth(), label = "approval", transitionSpec = {
         (fadeIn(Motion.soft()) togetherWith fadeOut(Motion.snappy())) using SizeTransform(clip = true) { _, _ -> Motion.snappy() }
@@ -86,9 +86,9 @@ fun ApprovalCard(a: ChatItem.Approval, waiting: Set<String>?, home: String?, mod
                 Column(Modifier.fillMaxWidth().clip(shape).background(Relay.Surface).border(1.dp, Relay.Amber.copy(alpha = 0.35f), shape)
                     .padding(12.dp).animateContentSize(Motion.snappy()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (a.tool) {
-                        "AskUserQuestion" -> QuestionBody(a, onAnswer)
-                        "ExitPlanMode" -> PlanBody(a, onAnswer)
-                        else -> ToolBody(a, home, onAnswer)
+                        "AskUserQuestion" -> QuestionBody(a, who, onAnswer)
+                        "ExitPlanMode" -> PlanBody(a, who, onAnswer)
+                        else -> ToolBody(a, who, home, onAnswer)
                     }
                 }
             }
@@ -142,7 +142,7 @@ private fun Lines(lines: List<Pair<Int, String>>) {
 }
 
 @Composable
-private fun ToolBody(a: ChatItem.Approval, home: String?, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun ToolBody(a: ChatItem.Approval, who: String, home: String?, onAnswer: suspend (JsonObject) -> Boolean) {
     val inp = a.input
     val path = inp.str("file_path") ?: inp.str("notebook_path") ?: inp.str("path")
     val mcp = mcpParts(a.tool, a.mcpServer)
@@ -171,12 +171,12 @@ private fun ToolBody(a: ChatItem.Approval, home: String?, onAnswer: suspend (Jso
     }
     a.reason?.takeIf { it.isNotBlank() }?.let { Text(it, style = Type.small) }
     a.blockedPath?.let { Text("Outside the project folder: ${tilde(it, home)}", style = Type.small) }
-    DecisionRow(a.canAlways, onAnswer)
+    DecisionRow(a.canAlways, who, onAnswer)
 }
 
 /** Allow / Always allow / Deny; a reason field opens from long-press on Deny or the "Deny with reason…" link. */
 @Composable
-private fun DecisionRow(canAlways: Boolean, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun DecisionRow(canAlways: Boolean, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     var busy by remember { mutableStateOf(false) }
     var reasonOpen by remember { mutableStateOf(false) }
     var reason by remember { mutableStateOf("") }
@@ -194,7 +194,7 @@ private fun DecisionRow(canAlways: Boolean, onAnswer: suspend (JsonObject) -> Bo
         if (!open) Text("Deny with reason…", Modifier.clip(RoundedCornerShape(8.dp)).pressable { reasonOpen = true }.padding(vertical = 2.dp, horizontal = 2.dp),
             style = Type.small.copy(color = Relay.Rust, fontWeight = FontWeight.Medium))
         else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(reason, "Tell Claude why, or what to do instead", autofocus = true) { reason = it }
+            Field(reason, "Tell $who why, or what to do instead", autofocus = true) { reason = it }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Btn("Cancel", enabled = !busy, modifier = Modifier.weight(1f)) { reasonOpen = false }
                 Btn("Deny", danger = true, enabled = !busy && reason.isNotBlank(), modifier = Modifier.weight(1f)) {
@@ -211,7 +211,7 @@ private data class Q(val question: String, val header: String, val options: List
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     val qs = remember(a.input) {
         a.input.arr("questions").orEmpty().map { q ->
             Q(q.str("question").orEmpty(), q.str("header").orEmpty(),
@@ -231,7 +231,7 @@ private fun QuestionBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) ->
     }
     fun go(body: JsonObject) { if (busy) return; busy = true; scope.launch { if (!onAnswer(body)) busy = false } }
 
-    Title("Claude has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
+    Title("$who has ${if (qs.size == 1) "a question" else "${qs.size} questions"}")
     qs.forEachIndexed { i, q ->
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (q.header.isNotEmpty()) SectionLabel(q.header)
@@ -277,7 +277,7 @@ private fun Choice(text: String, on: Boolean, onClick: () -> Unit) {
 // ---------------------------------------------------------------- ExitPlanMode
 
 @Composable
-private fun PlanBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boolean) {
+private fun PlanBody(a: ChatItem.Approval, who: String, onAnswer: suspend (JsonObject) -> Boolean) {
     var busy by remember { mutableStateOf(false) }
     var feedbackOpen by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
@@ -287,7 +287,7 @@ private fun PlanBody(a: ChatItem.Approval, onAnswer: suspend (JsonObject) -> Boo
     Box(Modifier.fillMaxWidth().heightIn(max = 420.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper)
         .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)) {
         val plan = a.input.str("plan").orEmpty()
-        if (plan.isBlank()) Text("Claude didn't send the plan text. Check its messages above.", style = Type.small)
+        if (plan.isBlank()) Text("$who didn't send the plan text. Check its messages above.", style = Type.small)
         else Markdown(plan)
     }
     Btn("Approve, auto-accept edits", primary = true, enabled = !busy, modifier = Modifier.fillMaxWidth()) {

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FileRow } from '@/components/files';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModelList, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, MODES, WINDOWS, AGENTS, type Agent } from '@/api';
+import { relay, fileUrl, useHome, useModelList, useCommands, modelLabel, effortLabel, windowLabel, defaultModel, modesOf, agentName, WINDOWS, AGENTS, type Agent } from '@/api';
 import { Options, PickerRow, Radio, SlashPicker, slashQuery, withCommand, insertCommand, MentionPicker, useMentions } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { useAttachments, AttachButton, Thumbs } from '@/components/images';
@@ -38,6 +38,7 @@ export default function NewSession() {
   const [picked, setModel] = useState<string | null>(null); // null = the agent's default
   const model = picked ?? defaultModel(agent, models);
   const [mode, setMode] = useState('acceptEdits');
+  const modeInfo = modesOf(agent).find((m) => m.key === mode)!;
   const [effort, setEffort] = useState<string | null>(null);
   const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
@@ -108,7 +109,7 @@ export default function NewSession() {
             <PickerRow label="Model" value={model ? modelLabel(models, model) : modelsError ? 'Unavailable' : 'Loading…'} hint={model ? undefined : modelsError?.message}
               onClick={() => setSheet('model')} />
             <PickerRow label="Effort" value={effortLabel(effort)} onClick={() => setSheet('effort')} />
-            <PickerRow label="Permissions" value={MODES.find((m) => m.key === mode)!.label} hint={MODES.find((m) => m.key === mode)!.desc} onClick={() => setSheet('mode')} />
+            <PickerRow label="Permissions" value={modeInfo.label} hint={modeInfo.desc} onClick={() => setSheet('mode')} />
             {claude && <PickerRow label="Context" value={windowLabel(win)} hint="Auto-compact threshold" onClick={() => setSheet('window')} />}
           </div>
         </section>
@@ -141,7 +142,7 @@ export default function NewSession() {
           </div>
           {att.input}
           <Thumbs items={att.items} onRemove={att.remove} />
-          <textarea id="first" ref={first} rows={4} {...att.drop} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} onPaste={att.onPaste} placeholder="What should Claude work on?"
+          <textarea id="first" ref={first} rows={4} {...att.drop} value={prompt} onChange={(e) => { setPrompt(e.target.value); at.track(e); }} onSelect={at.track} onKeyDown={at.onKeyDown} onPaste={att.onPaste} placeholder={`What should ${agentName(agent)} work on?`}
             className={cn('w-full resize-none rounded-2xl border border-field bg-surface px-3.5 py-3 text-[15px] leading-[1.45] text-ink transition-shadow outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]', att.over && 'border-clay bg-rust-tint shadow-[0_0_0_2px_var(--color-clay)]')} />
           {q !== null && <SlashPicker commands={commands} query={q} onPick={pickSkill} className="max-h-72" />}
           {at.query !== null && <MentionPicker base={base} query={at.query} home={home} onPick={at.pick} className="max-h-72" />}
@@ -180,7 +181,7 @@ export default function NewSession() {
         <SlashPicker commands={commands} query="" onPick={pickSkill} className="mx-5 min-h-0 flex-1" />
       </Sheet>
       <Sheet open={sheet === 'mode'} onOpenChange={close} title="Permissions">
-        <Options options={MODES} value={mode} onPick={(k) => { setMode(k); setSheet(null); }} />
+        <Options options={modesOf(agent)} value={mode} onPick={(k) => { setMode(k); setSheet(null); }} />
       </Sheet>
       {/* handleOnly: the list's own pull-to-refresh owns downward drags; the handle dismisses. */}
       <Sheet open={sheet === 'folder'} onOpenChange={close} title="Choose folder" tall handleOnly>

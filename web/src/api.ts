@@ -185,4 +185,12 @@ export const MODES = [
   { key: 'auto', label: 'Auto', desc: 'A classifier approves safe actions, blocks risky ones' },
   { key: 'bypassPermissions', label: 'Bypass', desc: 'Runs every tool without asking' },
 ];
+// Codex works differently in these: its sandbox keeps commands off the network whatever is allowed, and Auto is its own reviewer.
+const CODEX_MODES: Record<string, string> = {
+  default: 'Asks before running commands. They get no network, even when allowed',
+  auto: "Codex's own reviewer checks risky actions instead of asking you",
+};
+export const modesOf = (agent?: Agent) => (agent === 'codex' ? MODES.map((m) => ({ ...m, desc: CODEX_MODES[m.key] ?? m.desc })) : MODES);
+/** What to call the agent in a sentence. */
+export const agentName = (agent?: Agent) => (agent === 'codex' ? 'Codex' : 'Claude');
 export const modeLabel = (k: string) => MODES.find((m) => m.key === k)?.label ?? k;

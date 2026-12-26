@@ -66,7 +66,7 @@ data class Bridge(val surface: String = "terminal", val running: Boolean = false
     val where get() = when (surface) { "desktop" -> "the desktop app"; "vscode" -> "VS Code"; else -> "a terminal" }
 }
 /** The permission modes, those the computer's Claude Code can't take from the phone greyed out. */
-fun modesFor(b: Bridge?) = MODES.map { if (b != null && it.key in b.lacks) it.copy(off = "Not from the phone in ${b.where}") else it }
+fun modesFor(b: Bridge?, agent: String) = modesOf(agent).map { if (b != null && it.key in b.lacks) it.copy(off = "Not from the phone in ${b.where}") else it }
 
 /** Relay's own updates on one machine (GET /api/update). staged = downloaded, switches over once nothing is running;
  *  managed = false for a source checkout (updated with git, not by Relay). */
@@ -171,6 +171,16 @@ val MODES = listOf(
     Option("auto", "Auto", "A classifier approves safe actions, blocks risky ones"),
     Option("bypassPermissions", "Bypass", "Runs every tool without asking"),
 )
+/** Codex works differently in these: its sandbox keeps commands off the network whatever is allowed, and Auto is its own reviewer. */
+fun modesOf(agent: String) = if (agent != "codex") MODES else MODES.map {
+    when (it.key) {
+        "default" -> it.copy(desc = "Asks before running commands. They get no network, even when allowed")
+        "auto" -> it.copy(desc = "Codex's own reviewer checks risky actions instead of asking you")
+        else -> it
+    }
+}
+/** What to call the agent in a sentence. */
+fun agentName(agent: String?) = if (agent == "codex") "Codex" else "Claude"
 fun modelLabel(k: String) = (RelayApi.lastModels ?: FALLBACK_MODELS).find { it.value == k }?.displayName
     ?: FALLBACK_MODELS.find { it.value == k }?.displayName ?: k
 fun modeLabel(k: String) = MODES.find { it.key == k }?.label ?: k
