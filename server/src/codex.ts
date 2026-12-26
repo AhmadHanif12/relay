@@ -489,6 +489,16 @@ export async function planUsage() {
   } catch { return null; }
 }
 
+/** When the plan limit that is used up resets (ms): the later one if several are. null = none is, or unknown. */
+async function limitReset(): Promise<number | null> {
+  const r = await (await connect()).call('account/rateLimits/read');
+  for (const b of [r.rateLimits, ...Object.values<any>(r.rateLimitsByLimitId ?? {})]) { // the plan's own first, then per-model ones
+    const at = Math.max(0, ...[b?.primary, b?.secondary].filter((w) => w?.usedPercent >= 100 && w.resetsAt).map((w) => w.resetsAt * 1000));
+    if (at > Date.now()) return at;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- Codex -> Relay events
 const assistant = (t: Thread, content: unknown[]) =>
   emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: t.agent ?? null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
@@ -706,6 +716,8 @@ function finish(t: Thread, turn: any) {
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   turnEnded(t.sessionId, t.lastText, failed);
+  if (failed && turn.error?.codexErrorInfo === 'usageLimitExceeded')
+    void limitReset().then((resetsAt) => { if (resetsAt && sessions.get(t.sessionId)?.status !== 'running') emit(t.sessionId, 'relay_limit', { resetsAt }); }).catch(() => {});
   t.lastText = t.plan = undefined; t.usageAtStart = undefined;
   if (t.compact) { t.compact = false; void send(t.sessionId, '/compact', []); }
   if (planned) card(t.sessionId, 'ExitPlanMode', { plan: planned });

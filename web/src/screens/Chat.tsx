@@ -27,9 +27,11 @@ type Tool = { k: 'tool'; id: string; name: string; input: any; result?: { text: 
 type Child = { k: 'child'; id: string; title: string; status: 'running' | 'idle' | 'error'; summary?: string };
 type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
+// open: nothing said since, so it can still be scheduled. set: what became of it (relay_limit_set).
+type Limit = { k: 'limit'; seq: number; resetsAt: number; open: boolean; set?: { state: 'scheduled' | 'cancelled' | 'sent'; at?: number; again?: boolean } };
 type Sent = { path: string; name: string; size: number };
 type Item = { k: 'user'; text: string; images?: string[]; files?: Sent[]; seq?: number; queued?: boolean; cancelled?: boolean; sent?: boolean } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next | Limit;
 
 // Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
 // list (relay_plan events); it's pinned above the composer (PlanBar), not drawn as tool rows.
@@ -61,6 +63,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const children = new Map<string, Child>();
   const approvals = new Map<string, Approval>();
   const changes = new Map<number, Changes>();
+  let limit: Limit | null = null;
   let next: Next | null = null; // shown at the end of its turn, like the desktop app's box
   const flush = () => { if (next) items.push(next); next = null; };
   // A prompt waiting on the computer (sent mid-turn, or held by a Stop there: relay_queued) is drawn last, marked, until it
@@ -76,6 +79,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const user = (e: RelayEvent, mark?: { queued?: boolean; cancelled?: boolean; sent?: boolean }): Item => ({ k: 'user', seq: e.seq, text: e.data.text, images: e.data.images?.map((i: { id: string; media_type: string }) => uploadUrl(base, i)), files: e.data.files, ...mark });
   for (const [n, e] of events.entries()) {
     const { type, data, seq } = e;
+    if (limit && ((type === 'relay_prompt' && data.from !== 'child') || type === 'relay_rewind' || type === 'relay_limit')) limit.open = false;
     const ran = type === 'relay_unqueued' && unqueued.get(data.seq) === 'ran' ? prompts.get(data.seq) : undefined;
     const how = unqueued.get(seq);
     if (isQueued(e) && how !== 'dropped' && how !== 'cancelled') {
@@ -91,6 +95,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
       items.push({ k: 'report', title: m?.[1] ?? 'sub-session', text: m ? data.text.slice(m[0].length) : data.text });
     } else if (type === 'relay_prompt') items.push(user(e, how === 'cancelled' ? { cancelled: true } : undefined));
     else if (type === 'relay_held') items.push({ k: 'note', text: data.detached ? DETACHED : `Stopped in the ${data.surface === 'desktop' ? 'desktop app' : 'terminal'} on your computer. Claude Code there takes no prompts from your phone until someone types in that session; yours wait here.` });
+    else if (type === 'relay_limit') items.push(limit = { k: 'limit', seq, resetsAt: data.resetsAt, open: true });
+    else if (type === 'relay_limit_set') { const l = items.find((x): x is Limit => x.k === 'limit' && x.seq === data.seq); if (l) l.set = data; }
     else if (type === 'relay_takeover') items.push({ k: 'note', text: 'Taken over from your computer: Claude runs it here now' });
     else if (type === 'relay_rewind') items.push({ k: 'note', text: `Rewound${data.on === 'computer' ? ' on your computer' : ''}${data.files ? ` · ${data.files.length} file${data.files.length === 1 ? '' : 's'} restored` : ''}` });
     else if (type === 'relay_child') {
@@ -486,6 +492,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'next') return <motion.div {...enter}><NextCard n={it} base={ac.base} sid={ac.sid} /></motion.div>;
+  if (it.k === 'limit') return <motion.div {...enter}><LimitCard l={it} base={ac.base} sid={ac.sid} /></motion.div>;
   if (it.k === 'note' && it.mono)
     return <motion.pre {...enter} className={cn('m-0 max-h-80 overflow-auto rounded-[14px] bg-paper px-3 py-2.5 font-mono text-[11.5px] leading-normal break-words whitespace-pre-wrap', it.bad ? 'text-bad' : 'text-body')}>{it.text}</motion.pre>;
   if (it.k === 'note') return <motion.div {...enter} className={cn('text-center text-[12.5px]', it.bad ? 'text-bad' : 'text-muted')}>{it.text}</motion.div>;
@@ -881,13 +888,15 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
   );
 }
 
+/** "3:40 PM", or "Tue 3:40 PM" when that isn't within the day. */
+const clock = (t: string | number) => {
+  const d = new Date(t), near = Math.abs(d.getTime() - Date.now()) < 20 * 3600_000;
+  return d.toLocaleString(undefined, near ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+};
+
 function UsageCard({ base, open, agent }: { base: string; open: boolean; agent: Agent }) {
   const { data, error, isPending } = useQuery({ queryKey: [base, 'usage', agent], queryFn: () => relay(base).usage(agent), enabled: open, staleTime: 30_000 });
-  const reset = (iso: string | null) => {
-    if (!iso) return null;
-    const d = new Date(iso), soon = d.getTime() - Date.now() < 20 * 3600_000;
-    return `resets ${d.toLocaleString(undefined, soon ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' })}`;
-  };
+  const reset = (iso: string | null) => iso && `resets ${clock(iso)}`;
   return (
     <section className="flex flex-col gap-2">
       <h2 className="section-label">Plan usage</h2>
@@ -1055,6 +1064,29 @@ function NextCard({ n, base, sid }: { n: Next; base: string; sid: string }) {
       {n.open && !sent && n.actions.length > 0 && (
         <div className="flex flex-wrap gap-2 pt-0.5">
           {n.actions.map((a, i) => <Button key={a} size="default" variant={i ? 'outline' : 'dark'} className="h-9 rounded-full px-3.5 text-[13px]" onClick={() => reply(a)}>{a}</Button>)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A plan limit stopped the turn: Relay can carry on by itself once it resets, if the user says so. */
+function LimitCard({ l, base, sid }: { l: Limit; base: string; sid: string }) {
+  const [busy, setBusy] = useState(false);
+  const over = l.resetsAt <= Date.now(), on = l.set?.state === 'scheduled';
+  const act = async (f: () => Promise<unknown>) => {
+    buzz(10); setBusy(true);
+    try { await f(); } catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex flex-col gap-2 rounded-[14px] border border-line bg-surface px-3.5 py-3">
+      <p className="text-[14.5px] font-medium text-ink">Limit reached, {over ? 'reset' : 'resets'} {clock(l.resetsAt)}</p>
+      {on && <p className="text-[13px] leading-[1.45] text-muted">{l.set!.again ? 'The limit still held. ' : ''}Scheduled: Relay carries on at {clock(l.set!.at!)}{l.set!.again ? ', one last try,' : ''} and notifies you. Sending a message cancels it.</p>}
+      {l.set?.state === 'sent' && <p className="text-[13px] leading-[1.45] text-muted">Relay carried on after the reset</p>}
+      {(on || l.open) && (
+        <div className="pt-0.5">
+          <Button size="default" disabled={busy} variant={on ? 'outline' : 'dark'} className="h-9 rounded-full px-3.5 text-[13px]"
+            onClick={() => act(() => (on ? relay(base).cancelContinue(sid) : relay(base).continueAtReset(sid, l.seq)))}>{on ? 'Cancel' : over ? 'Continue now' : 'Continue then'}</Button>
         </div>
       )}
     </div>

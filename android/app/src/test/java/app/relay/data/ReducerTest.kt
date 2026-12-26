@@ -126,6 +126,16 @@ class ReducerTest {
 | xlsx | claude.ai sync | < 20 |
 """
 
+    @Test fun limitCardFollowsItsSchedule() {
+        val hit = listOf(ev(1, "relay_prompt", """{"text":"go"}"""), ev(2, "relay_limit", """{"resetsAt":5000}"""))
+        assertEquals(ChatItem.Limit(2, 5000), toItems(hit).last())
+        val on = hit + ev(3, "relay_limit_set", """{"seq":2,"state":"scheduled","at":65000}""")
+        assertEquals(ChatItem.Limit(2, 5000, state = "scheduled", at = 65000), toItems(on).last())
+        assertEquals(ChatItem.Limit(2, 5000, open = true, state = "scheduled", at = 65000), toItems(on + ev(4, "relay_prompt", """{"text":"report","from":"child"}"""))[1])
+        val typed = on + ev(4, "relay_limit_set", """{"seq":2,"state":"cancelled"}""") + ev(5, "relay_prompt", """{"text":"never mind"}""")
+        assertEquals(ChatItem.Limit(2, 5000, open = false, state = "cancelled"), toItems(typed)[1])
+    }
+
     @Test fun parsesContextOutput() {
         val r = parseContext(contextMd)!!
         assertEquals(30_400L, r.usage.totalTokens)

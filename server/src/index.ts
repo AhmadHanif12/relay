@@ -27,6 +27,7 @@ import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from '.
 import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer, heldWhere, desktopFamily } from './terminal.js';
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
+import * as limit from './limit.js';
 import type { Agent } from './db.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -552,6 +553,15 @@ app.delete('/api/sessions/:id/queued/:seq', async (req, reply) => {
     ? "Claude Code on your computer already has it: it runs when this turn ends and can't be taken back from there"
     : "It isn't waiting anymore: it ran, or was dropped" });
 });
+// A turn stopped by a plan limit: carry on once it resets (limit.ts), or not after all.
+app.post('/api/sessions/:id/limit/:seq', async (req, reply) => {
+  const { id, seq } = req.params as { id: string; seq: string };
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  const why = limit.schedule(id, Number(seq));
+  return why ? reply.code(409).send({ error: why }) : { ok: true };
+});
+app.delete('/api/sessions/:id/limit', async (req, reply) =>
+  limit.cancel((req.params as { id: string }).id) ? { ok: true } : reply.code(409).send({ error: "It isn't scheduled anymore" }));
 app.post('/api/sessions/:id/interrupt', async (req) => {
   const { id } = req.params as { id: string };
   if (!isLive(id) && bridge.interruptBridge(id)) return { ok: true };
@@ -580,6 +590,7 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   // Archive the whole subtree with it.
   const ids = [id];
   for (let i = 0; i < ids.length; i++) ids.push(...sessions.children(ids[i]).map((c) => c.id));
+  ids.forEach(limit.cancel);
   await Promise.all(ids.map((x) => interrupt(x)));
   ids.slice(1).forEach((x) => sessions.archive(x));
   return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
@@ -753,6 +764,7 @@ rmSync(KEPT, { force: true });
 if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?? {}); }
 stopLostTasks();
 codex.restoreCards();
+limit.start();
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);

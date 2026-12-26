@@ -399,7 +399,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                         ItemView(api, it, fresh, onOpen, { viewing = it }, state.tasks, openTask, state.waiting, home, { b -> answer((it as ChatItem.Approval).id, b) }, session, { diff = it }, ::secondOpinion, { flash(it, ok = true) },
                             { t -> scope.launch { runCatching { store.send(t) }.onFailure { e -> flash("Couldn't send: ${e.message}") } } },
                             rewindTo,
-                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp))) { seq ->
+                            Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).background(hit, RoundedCornerShape(14.dp)),
+                            onLimit = { l -> runCatching { if (l.state == "scheduled") api.cancelContinue(sessionId) else api.continueAtReset(sessionId, l.seq) }.onFailure { e -> flash(e.message ?: "Couldn't reach Relay") } }) { seq ->
                             scope.launch { runCatching { store.cancelQueued(seq) }.onFailure { e -> flash(if ((e as? RelayException)?.code == 409) "Already on your computer" else "Couldn't cancel: ${e.message}") } }
                         }
                     }
@@ -678,14 +679,16 @@ private fun SettingsSheet(
     }
 }
 
+/** "3:40 PM", or "Tue 3:40 PM" when that isn't within the day. */
+private fun clock(ms: Long): String = java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault())
+    .format(java.time.format.DateTimeFormatter.ofPattern(if (kotlin.math.abs(ms - System.currentTimeMillis()) < 20 * 3_600_000L) "h:mm a" else "EEE h:mm a"))
+
 /** One plan limit: label, % used and when it resets, and a bar (amber past 75%, red past 90%). */
 @Composable
 private fun UsageRow(w: UsageWindow) {
     val reset = remember(w.resetsAt) {
         runCatching {
-            val t = java.time.OffsetDateTime.parse(w.resetsAt).atZoneSameInstant(java.time.ZoneId.systemDefault())
-            val soon = java.time.Duration.between(java.time.ZonedDateTime.now(), t).toHours() < 20
-            "resets " + t.format(java.time.format.DateTimeFormatter.ofPattern(if (soon) "h:mm a" else "EEE h:mm a"))
+            "resets " + clock(java.time.OffsetDateTime.parse(w.resetsAt).toInstant().toEpochMilli())
         }.getOrNull()
     }
     val color = when { w.used >= 90 -> Relay.Bad; w.used >= 75 -> Relay.Amber; else -> Relay.Clay }
@@ -793,7 +796,7 @@ private fun Modifier.entrance(
 
 @Composable
 private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (String) -> Unit, onImage: (String) -> Unit, tasks: List<BgTask>, onTask: (String) -> Unit, waiting: Set<String>?, home: String?, onAnswer: suspend (JsonObject) -> Boolean,
-                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onCancel: (Long) -> Unit = {}) {
+                     session: Session?, onDiff: (DiffTarget) -> Unit, onSecond: (Long) -> Unit, onDone: (String) -> Unit, onReply: (String) -> Unit, onRewind: ((ChatItem.User) -> Unit)?, modifier: Modifier, onLimit: suspend (ChatItem.Limit) -> Unit = {}, onCancel: (Long) -> Unit = {}) {
     // User/Text replace the optimistic bubble / streamed text in place, so they never animate in.
     when (it) {
         is ChatItem.User -> UserBubble(api, it.text, it.images, onOpen, onImage, modifier, files = it.files, onRewind = onRewind?.takeIf { _ -> it.seq != null && !it.queued && !it.cancelled }?.let { f -> { f(it) } },
@@ -817,6 +820,7 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Approval -> ApprovalCard(it, agentName(session?.agent), waiting, home, modifier.entrance(fresh), onAnswer)
         is ChatItem.Changes -> ChangesCard(api, session, home, it, modifier.entrance(fresh), onDiff, onSecond, onDone)
         is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
+        is ChatItem.Limit -> LimitCard(it, modifier.entrance(fresh), onLimit)
     }
 }
 
@@ -872,6 +876,28 @@ private fun NextCard(n: ChatItem.Next, modifier: Modifier, onReply: (String) -> 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 n.actions.forEachIndexed { i, a -> Btn(a, primary = i == 0) { sent = true; onReply(a) } }
             }
+    }
+}
+
+/** A plan limit stopped the turn: Relay can carry on by itself once it resets, if the user says so. */
+@Composable
+private fun LimitCard(l: ChatItem.Limit, modifier: Modifier, onTap: suspend (ChatItem.Limit) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    val now by produceState(System.currentTimeMillis()) { while (true) { delay(30_000); value = System.currentTimeMillis() } }
+    val over = l.resetsAt <= now
+    val on = l.state == "scheduled"
+    Column(modifier.fillMaxWidth().card(14.dp).padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Limit reached, ${if (over) "reset" else "resets"} ${clock(l.resetsAt)}", fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 14.5.sp, color = Relay.Ink)
+        val line = when (l.state) {
+            "scheduled" -> (if (l.again) "The limit still held. " else "") + "Scheduled: Relay carries on at ${clock(l.at)}${if (l.again) ", one last try," else ""} and notifies you. Sending a message cancels it."
+            "sent" -> "Relay carried on after the reset"
+            else -> null
+        }
+        if (line != null) Text(line, style = Type.small.copy(fontSize = 13.sp, lineHeight = 18.sp))
+        if (on || l.open) Row { Btn(if (on) "Cancel" else if (over) "Continue now" else "Continue then", primary = !on) {
+            if (!busy) { busy = true; scope.launch { try { onTap(l) } finally { busy = false } } }
+        } }
     }
 }
 

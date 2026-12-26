@@ -55,11 +55,13 @@ class Fake {
     turn.items.push(item); t.terminals.push({ itemId: id, processId: item.processId });
     this.say('item/started', { threadId: t.id, turnId: turn.id, item });
   }
+  limits: any = {}; // account/rateLimits/read
   handle(method: string, p: any): any {
     const t = this.threads.get(p.threadId);
     if (this.draining && /^(turn\/(start|steer)|thread\/(resume|start))$/.test(method)) throw Object.assign(new Error('Server is draining; retry after reconnecting'), { data: { reason: 'serverShuttingDown' } });
     switch (method) {
       case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [] }] };
+      case 'account/rateLimits/read': return this.limits;
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
       case 'thread/resume': return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
@@ -294,6 +296,25 @@ it('only Relay went away: the turn is followed on, with what it said meanwhile a
     d.thread.turns.push({ id: 'z', items: [], ...turn });
     assert.equal(await codex.pickUp(d.id), false);
   }
+});
+
+it('a turn stopped by the plan limit offers to continue when the used-up window resets, and only then', async () => {
+  const soon = Math.floor(Date.now() / 1000) + 3600, fail = (codexErrorInfo: string) => ({ message: "You've hit your usage limit.", codexErrorInfo });
+  const run = async (codexErrorInfo: string, primary: number, secondary: number) => {
+    const { id, thread } = session();
+    fake.limits = { rateLimits: { primary: { usedPercent: primary, resetsAt: soon }, secondary: { usedPercent: secondary, resetsAt: soon + 9000 } } };
+    await codex.send(id, 'go', []);
+    await until('running', () => fake.running(thread));
+    Object.assign(fake.running(thread)!, { error: fail(codexErrorInfo) });
+    fake.end(thread, 'failed');
+    await until('ended', () => data(id, 'result').length);
+    await sleep(50);
+    return data(id, 'relay_limit');
+  };
+  assert.deepEqual(await run('usageLimitExceeded', 100, 40), [{ resetsAt: soon * 1000 }]);
+  assert.deepEqual(await run('usageLimitExceeded', 100, 100), [{ resetsAt: (soon + 9000) * 1000 }]);
+  assert.deepEqual(await run('usageLimitExceeded', 60, 40), [], 'out of credits: no reset helps');
+  assert.deepEqual(await run('serverOverloaded', 100, 40), []);
 });
 
 it('stopped along with Codex: turns are cut short, and stay marked running for the next Relay to tell', async () => {

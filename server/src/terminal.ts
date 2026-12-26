@@ -185,6 +185,13 @@ function wrapped(raw: string): TranscriptEvent[] | null {
 const calls = new Map<string, any>();
 const remember = (id: string, input: unknown) => { calls.set(id, input); if (calls.size > 500) calls.delete(calls.keys().next().value!); };
 
+/** When a plan limit that stopped a turn resets (ms), from Claude Code's rate limit info (unix seconds). null = unknown, over
+ *  already, not a limit (a passing 429), or one that waiting doesn't lift (credits). */
+export function limitReset(info: any, now = Date.now()): number | null {
+  const at = info?.status === 'rejected' && !info.errorCode && typeof info.resetsAt === 'number' ? info.resetsAt * 1000 : 0;
+  return at > now ? at : null;
+}
+
 const RENAMED = /^<local-command-stdout>Session renamed to:/;
 const KEPT = ['"type":"user"', '"type":"assistant"', '"type":"system"', '"queued_command"', '"hook_system_message"', '"type":"custom-title"'];
 export function transcriptEvents(raw: string, id: string, notRelay = false): TranscriptEvent[] {
@@ -218,6 +225,8 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     if (o.type === 'assistant') {
       for (const b of Array.isArray(o.message.content) ? o.message.content : []) if (b?.type === 'tool_use' && (b.name === 'Bash' || b.name === 'Agent' || b.name === 'Task')) remember(b.id, b.input);
       ev.push({ type: 'assistant', data: { type: 'assistant', message: o.message, parent_tool_use_id: null, session_id: id } });
+      const resetsAt = o.error === 'rate_limit' ? limitReset(o.quotaLimits) : null; // the transcript's own name for it
+      if (resetsAt) ev.push({ type: 'relay_limit', data: { resetsAt } });
       continue;
     }
     const c = o.message.content;
