@@ -17,7 +17,7 @@ const { sessions, events } = await import('./db.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
 
 type Turn = { id: string; status: string; items: any[]; completedAt?: number };
-type FakeThread = { id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string }[]; settings?: any };
+type FakeThread = { id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string }[]; settings?: any; asking?: string };
 /** Behaves as Codex 0.179 did when tried: a turn can't be stopped before it began, an interrupt leaves commands and sub-agents running. */
 class Fake {
   threads = new Map<string, FakeThread>();
@@ -48,6 +48,7 @@ class Fake {
     turn.status = status; turn.completedAt = Math.floor(Date.now() / 1000);
     this.say('turn/completed', { threadId: t.id, turn });
   }
+  ask(t: FakeThread, itemId: string) { this.sock!.send(JSON.stringify({ id: `ask-${itemId}`, method: 'item/commandExecution/requestApproval', params: { threadId: t.id, itemId, command: 'x' } })); t.asking = `ask-${itemId}`; }
   command(t: FakeThread, id: string) {
     const item = { id, type: 'commandExecution', command: 'sleep 99', status: 'inProgress', processId: `p-${id}` }, turn = this.running(t)!;
     turn.items.push(item); t.terminals.push({ itemId: id, processId: item.processId });
@@ -72,6 +73,7 @@ class Fake {
       case 'turn/interrupt': {
         const turn = this.running(t!);
         if (!turn || (p.turnId && turn.id !== p.turnId)) throw new Error('no active turn to interrupt');
+        if (!this.stubborn && t!.asking) this.say('serverRequest/resolved', { threadId: t!.id, requestId: t!.asking });
         if (!this.stubborn) this.end(t!, 'interrupted');
         return {};
       }
@@ -121,8 +123,15 @@ it('a stricter mode stops the turn, its command and its sub-agents, before the c
   await codex.send(id, 'go', []); await codex.send(other.id, 'go', []);
   const kid = fake.thread(randomUUID(), thread.id, thread.id);
   kid.turns.push({ id: 'k', status: 'inProgress', items: [] });
+  fake.say('item/completed', { threadId: thread.id, item: { id: 'a1', type: 'subAgentActivity', kind: 'started', agentThreadId: kid.id, agentPath: '/root/x' } });
   fake.command(thread, 'c1'); fake.command(kid, 'c2'); fake.command(other.thread, 'c3');
+  fake.ask(kid, 'c2');
+  await until('the sub-agent asks', () => data(id, 'relay_approval').length);
   await setMode(id, 'plan');
+  await until('its command\'s end', () => data(id, 'user').some((d) => d.message.content[0]?.tool_use_id === 'c2'));
+  assert.equal(data(id, 'relay_approval_result')[0]?.decision, 'cancelled');
+  assert.deepEqual(data(id, 'user').find((d) => d.message.content[0]?.tool_use_id === 'a1')?.message.content[0].is_error, true, 'its Agent row ended');
+  assert.equal(data(id, 'assistant').filter((d) => d.message.content[0].id === 'c2').length, 1, 'no second row');
   assert.deepEqual([fake.running(thread), fake.running(kid), thread.terminals, kid.terminals], [undefined, undefined, [], []]);
   assert.ok(fake.running(other.thread) && other.thread.terminals.length, 'another session goes on');
   const types = events.after(id, 0).map((e) => e.type);
