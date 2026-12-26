@@ -102,8 +102,9 @@ async function open(): Promise<Rpc> {
 }
 
 // ---------------------------------------------------------------- threads
-type Thread = { sessionId: string; threadId: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
+type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: string; lastText?: string; usage?: any; usageAtStart?: any; mine: Set<string>; items: Map<string, any>; used: Set<string> };
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
+const kids = new Map<string, Thread>();             // threadId -> a sub-agent's thread; its `agent` is the tool_use that started it
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
 const asks = new Map<unknown, string>();             // JSON-RPC request id -> Relay approval id
 const planAsks = new Map<string, string>();          // sessionId -> the "plan ready" card waiting after a plan-mode turn
@@ -182,6 +183,7 @@ export async function interrupt(sessionId: string) {
 export async function remove(s: Session) {
   if (!s.sdk_session_id) return;
   threads.delete(s.sdk_session_id);
+  for (const [id, k] of kids) if (k.sessionId === s.id) kids.delete(id);
   await connect().then((rpc) => rpc.call('thread/delete', { threadId: s.sdk_session_id })).catch(() => {});
 }
 
@@ -255,9 +257,9 @@ export async function planUsage() {
 
 // ---------------------------------------------------------------- Codex -> Relay events
 const assistant = (t: Thread, content: unknown[]) =>
-  emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
-const toolResult = (t: Thread, id: string, content: string, isError: boolean) =>
-  emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+  emit(t.sessionId, 'assistant', { type: 'assistant', session_id: t.threadId, parent_tool_use_id: t.agent ?? null, message: { role: 'assistant', model: sessions.get(t.sessionId)?.model, content } });
+const toolResult = (t: Thread, id: string, content: string, isError: boolean, parent: string | null = t.agent ?? null) =>
+  emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
 
 type Change = { path: string; diff: string; kind?: { type: string; move_path?: string | null } };
 const movedTo = (c: Change) => (c.kind?.move_path && c.kind.move_path !== c.path ? c.kind.move_path : undefined);
@@ -299,13 +301,41 @@ function use(t: Thread, item: any) {
   else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: Change, i: number) => { const u = changeCall(c); return block(`${item.id}:${i}`, u.name, u.input); });
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
   else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query })];
+  else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') blocks = [block(item.id, 'Agent', { description: String(item.prompt ?? '').split('\n')[0].slice(0, 200), prompt: item.prompt ?? '' })];
+  else if (item.type === 'subAgentActivity' && item.kind === 'started') blocks = [block(item.id, 'Agent', { description: item.agentPath ?? '' })];
   else if (item.type === 'dynamicToolCall') blocks = [block(item.id, `mcp__relay__${item.tool}`, item.arguments ?? {})];
   if (!blocks.length) return;
   t.used.add(item.id);
   assistant(t, blocks);
 }
 
+/** A sub-agent started (either of the two ways Codex reports it): its thread belongs to this session from here on. Only a
+ *  start counts: a sub-agent's own messages back name the parent's thread the same way. */
+function spawned(t: Thread, item: any) {
+  const ids: string[] = item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds ?? []
+    : item.type === 'subAgentActivity' && item.kind === 'started' ? [item.agentThreadId] : [];
+  for (const id of ids) if (!threads.has(id) && !kids.has(id)) kids.set(id, { sessionId: t.sessionId, threadId: id, agent: item.id, mine: new Set(), items: new Map(), used: new Set() });
+}
+
+/** What a sub-agent does. Its calls are logged under the Agent row that started it, as Claude Code's are: the apps don't
+ *  draw them, but its files aren't credited to the parent's commands. Its turn ending fills in that row, never ends the parent's. */
+function kidNotify(t: Thread, method: string, p: any) {
+  const item = p.item;
+  if (method === 'item/started' || method === 'item/completed') {
+    t.items.set(item.id, item);
+    spawned(t, item);
+    if (method === 'item/completed' || item.type !== 'fileChange') use(t, item); // an edit once it's made: it may wait long for an approval
+    if (method === 'item/completed' && item.type === 'agentMessage' && item.text?.trim()) t.lastText = item.text;
+    if (method === 'item/completed' && item.type === 'commandExecution') toolResult(t, item.id, '', false);
+  } else if (method === 'turn/completed') {
+    const s = p.turn?.status;
+    toolResult(t, t.agent!, s === 'completed' ? t.lastText ?? '' : p.turn?.error?.message ?? s ?? 'failed', s !== 'completed', null);
+    t.items.clear(); t.used.clear(); t.lastText = undefined;
+  }
+}
+
 function started(t: Thread, item: any) {
+  spawned(t, item);
   t.items.set(item.id, item);
   if (item.type === 'agentMessage') partial(t.sessionId, { type: 'message_start' });
   else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
@@ -314,7 +344,11 @@ function started(t: Thread, item: any) {
 
 function completed(t: Thread, item: any) {
   t.items.set(item.id, item);
+  spawned(t, item);
   switch (item.type) {
+    case 'collabAgentToolCall':
+      if (item.tool === 'spawnAgent' && item.status !== 'completed') { use(t, item); toolResult(t, item.id, "The sub-agent didn't start", true); } // else its own turn fills the row in
+      return;
     case 'userMessage': {
       if (item.clientId && t.mine.delete(item.clientId)) return; // sent from here: relay_prompt already logged it
       // Typed on another client attached to this thread (a laptop running `codex --remote`).
@@ -382,6 +416,8 @@ function offerPlan(sessionId: string, plan: string) {
 export function onNotify(method: string, p: any) {
   const t = p.threadId ? threads.get(p.threadId) : undefined;
   if (method === 'serverRequest/resolved') { const aid = asks.get(p.requestId); if (aid) { asks.delete(p.requestId); cancelAsk(aid); } return; }
+  const kid = kids.get(p.threadId);
+  if (kid) return kidNotify(kid, method, p);
   if (!t) return;
   switch (method) {
     case 'turn/started':
@@ -400,15 +436,15 @@ export function onNotify(method: string, p: any) {
 const decision = (a: Answer) => (a.decision === 'deny' ? 'decline' : a.always ? 'acceptForSession' : 'accept');
 
 export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
-  const t = p.threadId ? threads.get(p.threadId) : undefined;
+  const t = threads.get(p.threadId) ?? kids.get(p.threadId);
   if (!t) return rpc.reply(id, undefined, { code: -32601, message: 'Relay does not handle this request' });
   const go = (tool: string, input: unknown, canAlways: boolean, answer: (a: Answer) => unknown, reason?: string) =>
     asks.set(id, ask(t.sessionId, tool, input as Record<string, unknown>, canAlways, (a) => {
       asks.delete(id);
       rpc.reply(id, answer(a));
       // Codex's decline carries no text: the reason the user typed goes in as a message to the running turn.
-      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined that. ${a.message.trim()}`, []);
-    }, reason));
+      if (a.decision === 'deny' && a.message?.trim() && tool !== 'AskUserQuestion') void send(t.sessionId, `I declined ${t.agent ? 'what the sub-agent asked for' : 'that'}. ${a.message.trim()}`, []);
+    }, [t.agent && 'Asked by a sub-agent', reason].filter(Boolean).join(' · ') || undefined));
   switch (method) {
     case 'item/commandExecution/requestApproval':
       return go('Bash', { command: p.command ?? '', ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
@@ -452,4 +488,5 @@ function lost() {
     turnEnded(t.sessionId, t.lastText, true);
   }
   threads.clear();
+  kids.clear();
 }

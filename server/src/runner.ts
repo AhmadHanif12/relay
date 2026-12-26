@@ -246,7 +246,7 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const QUIET_TOOLS = new Set(['Bash', 'Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'ToolSearch', 'Skill', 'BashOutput',
   'TaskOutput', 'KillShell', 'TaskList', 'TaskGet', 'TaskCreate', 'TaskUpdate', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', ...EDIT_TOOLS]);
 const SLOW_SNAPSHOT_MS = 1500;
-type Calls = { last: Promise<Snap>; bash: Set<string>; edited: string[]; uses: number; unknown: boolean };
+type Calls = { last: Promise<Snap>; bash: Set<string>; theirs: Set<string>; edited: string[]; uses: number; unknown: boolean };
 const calls = new Map<string, Calls>();
 const slowRepo = new Set<string>(); // sessions whose repo snapshots too slowly to take one per call
 
@@ -255,21 +255,23 @@ function trackCalls(sessionId: string, type: string, data: any) {
   const base = turnBase.get(sessionId);
   if (!Array.isArray(content) || !base || slowRepo.has(sessionId)) return;
   let c = calls.get(sessionId);
-  if (!c) calls.set(sessionId, (c = { last: base, bash: new Set(), edited: [], uses: 0, unknown: false }));
+  if (!c) calls.set(sessionId, (c = { last: base, bash: new Set(), theirs: new Set(), edited: [], uses: 0, unknown: false }));
   for (const b of content) {
     if (type === 'assistant' && b?.type === 'tool_use') {
       c.uses++;
       if (b.name === 'Bash' && !data.parent_tool_use_id) c.bash.add(b.id);
-      else if (!QUIET_TOOLS.has(b.name) || b.name === 'Bash') c.unknown = true; // a subagent's command: not ours to show
+      else if (b.name === 'Bash') { c.unknown = true; c.theirs.add(b.id); } // a subagent's command: not ours to show, for as long as it runs
+      else if (!QUIET_TOOLS.has(b.name)) c.unknown = true;
       const p = EDIT_TOOLS.has(b.name) ? b.input?.file_path ?? b.input?.notebook_path : undefined;
       if (typeof p === 'string') c.edited.push(p);
       if (EDIT_TOOLS.has(b.name) && b.input?.old_path && b.input.new_path) c.edited.push(b.input.old_path, b.input.new_path); // a Codex rename
-    } else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
+    } else if (type === 'user' && b?.type === 'tool_result' && c.theirs.delete(b.tool_use_id)) c.unknown = true;
+    else if (type === 'user' && b?.type === 'tool_result' && c.bash.delete(b.tool_use_id)) callDone(sessionId, c, b.tool_use_id);
   }
 }
 
 function callDone(sessionId: string, c: Calls, id: string) {
-  const { uses, unknown } = c, edited = c.edited.splice(0);
+  const { uses } = c, unknown = c.unknown || c.theirs.size > 0, edited = c.edited.splice(0);
   c.unknown = false;
   const prev = c.last;
   const next: Promise<Snap> = prev.then((b) => {

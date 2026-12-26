@@ -168,3 +168,42 @@ test('the edit card tells what its patch does, file by file', () => {
   assert.match(card([PATCH[0]], { grantRoot: '/w' }).reason, /write anywhere under \/w/);
   assert.match(card([]).reason, /didn't say which files/);
 });
+
+test('a sub-agent: a row until its turn ends, its approvals reach the user, its turn never ends the parent\'s', () => {
+  // The two ways Codex reports a start: collabAgentToolCall (gpt-5.6), subAgentActivity (gpt-6).
+  for (const v2 of [false, true]) {
+    const { id, threadId } = session();
+    const { rpc, replies } = fakeRpc();
+    const kid = randomUUID(), rows = () => events.shownAfter(id, 0);
+    onNotify('turn/started', { threadId, turn: { id: 'u1' } });
+    const item = v2 ? { id: 's1', type: 'subAgentActivity', kind: 'started', agentThreadId: kid, agentPath: '/root/tests' }
+      : { id: 's1', type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'inProgress', receiverThreadIds: [], prompt: 'Write tests\nfor all' };
+    onNotify('item/started', { threadId, item });
+    onNotify('item/completed', { threadId, item: v2 ? item : { ...item, status: 'completed', receiverThreadIds: [kid] } });
+    const row = rows().filter((e) => e.type === 'assistant').at(-1)!.data as any;
+    assert.deepEqual([row.message.content[0].name, row.message.content[0].input.description], ['Agent', v2 ? '/root/tests' : 'Write tests']);
+
+    onNotify('turn/started', { threadId: kid, turn: { id: 'k1' } });
+    onNotify('item/started', { threadId: kid, item: { id: 'k-f', type: 'fileChange', changes: [PATCH[3]] } });
+    onRequest(rpc, 1, 'item/fileChange/requestApproval', { threadId: kid, itemId: 'k-f' });
+    const card = last(id, 'relay_approval');
+    assert.deepEqual([card.tool, card.input.file_path, card.reason], ['Write', '/w/n.txt', 'Asked by a sub-agent']);
+    assert.ok(answerApproval(id, card.id, { decision: 'allow' }));
+    assert.deepEqual(replies[0].result, { decision: 'accept' });
+    onNotify('item/completed', { threadId: kid, item: { id: 'k-f', type: 'fileChange', status: 'completed', changes: [PATCH[3]] } });
+    const call = last(id, 'assistant');
+    assert.deepEqual([call.message.content[0].name, call.parent_tool_use_id], ['Write', 's1'], 'logged, for crediting files');
+    // Its message back names the parent's thread: that one doesn't become a sub-agent of its own.
+    onNotify('item/started', { threadId: kid, item: { id: 'k-m', type: 'subAgentActivity', kind: 'interacted', agentThreadId: threadId, agentPath: '/root' } });
+    onNotify('item/completed', { threadId: kid, item: { id: 'k-t', type: 'agentMessage', text: 'tests written' } });
+    assert.ok(!rows().some((e) => e.type === 'user'), 'still running');
+    onNotify('turn/completed', { threadId: kid, turn: { status: 'completed' } });
+    const res = (rows().filter((e) => e.type === 'user').at(-1)!.data as any).message.content[0];
+    assert.deepEqual([res.tool_use_id, res.content, res.is_error], ['s1', 'tests written', false]);
+    assert.equal(rows().filter((e) => e.type === 'assistant').length, 1, "the sub-agent's own calls aren't drawn");
+    assert.equal(sessions.get(id)!.status, 'running');
+    assert.equal(last(id, 'result'), undefined);
+    onNotify('turn/completed', { threadId, turn: { status: 'completed' } });
+    assert.equal(sessions.get(id)!.status, 'idle');
+  }
+});
