@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { relay, useHome, type ApiError, type GitFile, type Session } from '@/api';
+import { PrForm, PushConfirm, ShipRows, useShip } from '@/components/ship';
 import { Options, PickerRow } from '@/components/pickers';
 import { Button } from '@/components/ui/button';
 import { Browser } from '@/screens/NewSession';
@@ -181,7 +182,7 @@ export function CallFiles({ c, base }: { c: CallChanges; base: string }) {
   );
 }
 
-/** Uncommitted changes of the session's repo, or of a worktree / folder the user points it at (remembered per session). */
+/** Uncommitted changes (or all on the branch, with push and pull request) of the session's repo, or of a worktree / folder the user points it at (remembered per session). */
 export function ChangesSheet({ base, session, open, onOpenChange }: { base: string; session: Session; open: boolean; onOpenChange: (o: boolean) => void }) {
   const api = relay(base);
   const home = useHome(base);
@@ -189,11 +190,16 @@ export function ChangesSheet({ base, session, open, onOpenChange }: { base: stri
   const key = `relay.changesDir.${session.id}`;
   const [dir, setDirState] = useState(() => { try { return localStorage.getItem(key) || session.cwd; } catch { return session.cwd; } });
   const setDir = (d: string) => { setDirState(d); try { localStorage.setItem(key, d); } catch { /* private mode */ } setView('list'); };
-  const [view, setView] = useState<GitFile | 'list' | 'where' | 'browse' | 'commit'>('list');
+  const [view, setView] = useState<GitFile | 'list' | 'where' | 'browse' | 'commit' | 'push' | 'pr'>('list');
+  const [all, setAll] = useState(false); // the whole branch against its base
   const { data, error, isPending } = useQuery({ queryKey: [base, 'git', dir], queryFn: () => api.git(dir), enabled: open, staleTime: 0 });
+  const ship = useShip(base, data?.root, open);
+  const root = data?.root ?? dir, info = ship.pr.data, prBase = info?.pr?.base;
+  const branch = useQuery({ queryKey: [base, 'git', root, 'branch', prBase], queryFn: () => api.branchChanges(root, prBase), enabled: open && all && !!data?.root, staleTime: 0, retry: false });
+  const shown = all ? branch.data : data;
   const commit = useMutation({
     mutationFn: (m: string) => api.commitAll(data?.root ?? dir, m),
-    onSuccess: (r) => { buzz(15); toast.success(`Committed ${r.commit}`); setView('list'); qc.invalidateQueries({ queryKey: [base, 'git', dir] }); },
+    onSuccess: (r) => { buzz(15); toast.success(`Committed ${r.commit}`); setView('list'); qc.invalidateQueries({ queryKey: [base, 'git'] }); },
     onError: (e) => toast.error(`Couldn't commit: ${e.message}`),
   });
   // The session's own folder stays one tap away, even after browsing to a non-repo or to a folder that's since gone.
@@ -201,7 +207,7 @@ export function ChangesSheet({ base, session, open, onOpenChange }: { base: stri
     ...(data?.worktrees ?? []).map((w) => ({ key: w.path, label: `${baseName(w.path)}${w.branch ? ` · ${w.branch}` : ''}`, desc: tilde(w.path, home) })),
     ...(dir !== session.cwd && !data?.worktrees.some((w) => w.path === session.cwd) ? [{ key: session.cwd, label: `${baseName(session.cwd)} · session folder`, desc: tilde(session.cwd, home) }] : []),
   ];
-  const title = view === 'where' || view === 'browse' ? 'Which folder' : view === 'commit' ? 'Commit all' : typeof view === 'object' ? baseName(view.path) : 'Changes';
+  const title = view === 'where' || view === 'browse' ? 'Which folder' : view === 'commit' ? 'Commit all' : view === 'push' ? 'Push?' : view === 'pr' ? 'New pull request' : typeof view === 'object' ? baseName(view.path) : 'Changes';
   return (
     <Sheet open={open} onOpenChange={(o) => { onOpenChange(o); if (!o) setTimeout(() => setView('list'), 300); }} title={title} tall handleOnly={view === 'browse'}>
       {view === 'list' && (
@@ -212,13 +218,21 @@ export function ChangesSheet({ base, session, open, onOpenChange }: { base: stri
           {error ? <p className="text-[13px] text-bad">Couldn't load changes: {error.message}</p>
             : isPending ? <div className="flex flex-col gap-2"><Skeleton className="h-11 w-full" /><Skeleton className="h-11 w-full" /></div>
             : !data.root ? <p className="text-[13px] text-muted">This folder isn't in a git repository. Tap above to pick another folder.</p>
-            : !data.files.length ? <p className="py-6 text-center text-[13.5px] text-muted">No uncommitted changes</p>
             : <>
-              <section className="flex flex-col gap-2">
-                <h2 className="section-label">{totals(data.files, data.truncated)}</h2>
-                <div className="overflow-hidden rounded-2xl border border-line bg-surface"><FileList files={data.files} onOpen={setView} /></div>
-              </section>
-              <Button size="lg" className="shrink-0" onClick={() => setView('commit')}>Commit all</Button>
+              <ShipRows ship={ship} onPush={() => setView('push')} onPr={() => setView('pr')} />
+              <div role="group" aria-label="Which changes" className="flex shrink-0 rounded-xl bg-paper p-1">
+                {[false, true].map((v) => <button key={String(v)} aria-pressed={all === v} onClick={() => setAll(v)}
+                  className={cn('h-9 flex-1 rounded-lg text-[13px] font-medium', all === v ? 'bg-surface text-ink' : 'text-muted')}>{v ? 'All on this branch' : 'Uncommitted'}</button>)}
+              </div>
+              {all && branch.error ? <p className="text-[13px] text-bad">{branch.error.message}</p>
+                : !shown ? <Skeleton className="h-11 w-full shrink-0" />
+                : !shown.files.length ? <p className="py-6 text-center text-[13.5px] text-muted">{all ? `Nothing different from ${branch.data!.base}` : 'No uncommitted changes'}</p>
+                : <section className="flex flex-col gap-2">
+                  <h2 className="section-label">{totals(shown.files, shown.truncated)}</h2>
+                  {all && <p className="text-[12.5px] text-muted">Since {branch.data!.base}: {branch.data!.commits} commit{branch.data!.commits === 1 ? '' : 's'}, and what isn't committed yet</p>}
+                  <div className="overflow-hidden rounded-2xl border border-line bg-surface"><FileList files={shown.files} onOpen={setView} /></div>
+                </section>}
+              {!all && !!data.files.length && <Button size="lg" className="shrink-0" onClick={() => setView('commit')}>Commit all</Button>}
             </>}
         </div>
       )}
@@ -231,7 +245,9 @@ export function ChangesSheet({ base, session, open, onOpenChange }: { base: stri
       </>}
       {view === 'browse' && <Browser base={base} start={dir} onPick={setDir} />}
       {view === 'commit' && <CommitForm initial={session.title} busy={commit.isPending} onCommit={(m) => commit.mutate(m)} />}
-      {typeof view === 'object' && data?.root && <DiffView base={base} dir={data.root} path={view.path} back={<Back onClick={() => setView('list')} label="Changes" />} />}
+      {view === 'push' && ship.push.data && <PushConfirm base={base} dir={root} sid={session.id} p={ship.push.data} onDone={() => setView('list')} />}
+      {view === 'pr' && ship.push.data && info && <PrForm base={base} dir={root} sid={session.id} p={ship.push.data} info={info} onDone={() => setView('list')} />}
+      {typeof view === 'object' && data?.root && <DiffView base={base} dir={data.root} path={view.path} from={all ? branch.data?.from : undefined} to={all ? branch.data?.to : undefined} back={<Back onClick={() => setView('list')} label="Changes" />} />}
     </Sheet>
   );
 }

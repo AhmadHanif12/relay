@@ -46,6 +46,11 @@ export type InImage = { media_type: string; data: string }; // base64, no data: 
 export type Dir = { path: string; parent: string | null; dirs: string[]; roots?: string[]; files?: { name: string; size: number }[] };
 export type GitFile = { path: string; status: 'A' | 'M' | 'D' | 'R'; add: number | null; del: number | null; old?: string }; // add/del null = binary
 export type Git = { root: string | null; branch: string | null; head: string | null; worktrees: { path: string; branch: string | null; current: boolean }[]; files: GitFile[]; truncated?: boolean };
+/** What a push would do: exactly what's shown to confirm, and sent back. */
+export type Push = { remote: string; url: string; branch: string; head: string; ahead: number; behind: number; isNew: boolean; isDefault: boolean };
+export type PR = { number: number; title: string; url: string; draft: boolean; base: string; checks: { total: number; pending: number; failed: string[] } };
+/** pr: the branch's open one, else null with what a new one starts from. isBase: it's the branch others merge into. */
+export type PRInfo = { pr: PR | null; repo: string; bases: string[]; title: string; body: string; isBase: boolean };
 export type Port = { port: number; name: string };
 /** Thrown by every call: `conflicts` on a 409 revert, `fix` on a refused preview. */
 export type ApiError = Error & { status?: number; conflicts?: string[]; fix?: string };
@@ -133,6 +138,14 @@ export const relay = (base: string) => {
     revert: (id: string, seq: number) => r<{ reverted: string[] }>(`/api/sessions/${id}/changes/${seq}/revert`, {}),
     commitTurn: (id: string, seq: number, message: string) => r<{ commit: string }>(`/api/sessions/${id}/changes/${seq}/commit`, { message }),
     commitAll: (dir: string, message: string) => r<{ commit: string }>('/api/git/commit', { dir, message }),
+    pushInfo: (dir: string) => r<Push>(`/api/git/push?${q({ dir })}`),
+    push: (dir: string, session: string, { remote, url, branch, head }: Push) => r('/api/git/push', { dir, session, remote, url, branch, head }),
+    prInfo: (dir: string) => r<PRInfo>(`/api/git/pr?${q({ dir })}`),
+    createPr: (dir: string, session: string, { branch, head }: Push, b: { base: string; title: string; body: string; draft: boolean }) => r<{ pr: PR; existing: boolean }>('/api/git/pr', { dir, session, branch, head, ...b }),
+    /** Everything on the branch since its base, uncommitted work included. */
+    branchChanges: (dir: string, base?: string) => r<{ base: string; commits: number; from: string; to: string; files: GitFile[]; truncated?: boolean }>(`/api/git/branch?${q({ dir, base })}`),
+    /** Sends the failing checks and their logs to the session as a prompt. */
+    fixChecks: (id: string, seq: number) => r(`/api/sessions/${id}/checks/${seq}/fix`, {}),
     secondOpinion: (id: string, seq?: number) => r<{ id: string; agent: Agent }>(`/api/sessions/${id}/second-opinion`, seq ? { seq } : {}),
     /** Listening dev servers; `fix` = the one-time setup command, when it's missing. */
     previews: () => r<{ ports: Port[]; url?: string; error?: string; fix?: string }>('/api/previews'),

@@ -8,6 +8,7 @@ import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel,
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
+import { ChecksCard, type Checks } from '@/components/ship';
 import { CallFiles, ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type CallChanges, type Changes } from '@/components/changes';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
 import { TasksChip, TasksSheet, AgentsPill, runningAgents, useTasks, taskLine, taskState } from '@/components/tasks';
@@ -29,7 +30,7 @@ type Step = { content: string; status: string; id?: string };
 type Next = { k: 'next'; recap: string; ask: string; actions: string[]; open: boolean };
 type Sent = { path: string; name: string; size: number };
 type Item = { k: 'user'; text: string; images?: string[]; files?: Sent[]; seq?: number; queued?: boolean; cancelled?: boolean; sent?: boolean } | { k: 'text'; text: string } | { k: 'thinking'; text: string } | Tool | { k: 'note'; text: string; bad?: boolean; mono?: boolean } | { k: 'context'; report: ContextReport }
-  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Next;
+  | Child | { k: 'report'; title: string; text: string } | Approval | { k: 'file'; path: string; name: string; size: number } | Changes | Checks | Next;
 
 // Task lists: the desktop app's update_plan, the CLI's TaskCreate/TaskUpdate, the SDK's TodoWrite. The server keeps the
 // list (relay_plan events); it's pinned above the composer (PlanBar), not drawn as tool rows.
@@ -61,6 +62,7 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
   const children = new Map<string, Child>();
   const approvals = new Map<string, Approval>();
   const changes = new Map<number, Changes>();
+  const checks = new Map<number, Checks>();
   let next: Next | null = null; // shown at the end of its turn, like the desktop app's box
   const flush = () => { if (next) items.push(next); next = null; };
   // A prompt waiting on the computer (sent mid-turn, or held by a Stop there: relay_queued) is drawn last, marked, until it
@@ -101,6 +103,8 @@ function toItems(events: RelayEvent[], models: Model[], base: string): Item[] {
     }
     else if (type === 'relay_changes') { const c: Changes = { k: 'changes', seq, ...data }; changes.set(seq, c); items.push(c); }
     else if (type === 'relay_changes_done') { const c = changes.get(data.seq); if (c) c.done = data; }
+    else if (type === 'relay_checks') { const c: Checks = { k: 'checks', seq, ...data }; checks.set(seq, c); items.push(c); }
+    else if (type === 'relay_checks_sent') { const c = checks.get(data.seq); if (c) c.sent = true; }
     else if (type === 'relay_tool_changes') { const t = tools.get(data.id); if (t) t.changes = data; }
     else if (type === 'relay_file') items.push({ k: 'file', path: data.path, name: data.name, size: data.size ?? 0 });
     else if (type === 'relay_approval') { const a: Approval = { k: 'approval', ...data }; approvals.set(data.id, a); items.push(a); }
@@ -484,6 +488,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'thinking') return <motion.div {...enter}><Thinking text={it.text} /></motion.div>;
   if (it.k === 'approval') return <motion.div {...enter}><ApprovalCard a={it} pending={ac.isPending(it.id)} base={ac.base} sid={ac.sid} home={ac.home} who={ac.who} /></motion.div>;
   if (it.k === 'changes') return <motion.div {...enter}><ChangesCard c={it} base={ac.base} sid={ac.sid} cwd={ac.cwd} title={ac.title} /></motion.div>;
+  if (it.k === 'checks') return <motion.div {...enter}><ChecksCard c={it} base={ac.base} sid={ac.sid} /></motion.div>;
   if (it.k === 'context') return <motion.div {...enter}><ContextReportCard report={it.report} /></motion.div>;
   if (it.k === 'next') return <motion.div {...enter}><NextCard n={it} base={ac.base} sid={ac.sid} /></motion.div>;
   if (it.k === 'note' && it.mono)
@@ -846,7 +851,7 @@ function SettingsSheet({ base, open, onOpenChange, session, onTool }: { base: st
                 {session.agent !== 'codex' && <PickerRow label="Auto-compact at" value={windowLabel(session.compact_window)} onClick={() => setView('window')} />}
               </div>
               <div className="overflow-hidden rounded-2xl border border-line bg-surface">
-                <PickerRow label="Changes" value="" hint="Review, diff and commit uncommitted work" onClick={() => onTool('changes')} />
+                <PickerRow label="Changes" value="" hint="Review, commit, push, open a pull request" onClick={() => onTool('changes')} />
                 <PickerRow label="Second opinion" value="" hint="Another agent reviews the latest turn" onClick={() => { second.mutate(undefined); onOpenChange(false); }} />
                 <PickerRow label="Preview" value="" hint="Open dev servers running on this computer" onClick={() => onTool('preview')} />
               </div>

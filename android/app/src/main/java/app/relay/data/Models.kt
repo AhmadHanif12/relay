@@ -220,6 +220,8 @@ sealed interface ChatItem {
     ) : ChatItem
     /** Files one turn changed (relay_changes at [seq]); [done] from relay_changes_done. */
     data class Changes(val seq: Long, val c: TurnChanges, val done: ChangesDone? = null) : ChatItem
+    /** relay_checks: CI on a branch pushed from here failed, or passed ([ok]); [sent]: Fix it was used (relay_checks_sent). */
+    data class Checks(val seq: Long, val branch: String, val sha: String, val pr: Int?, val url: String, val ok: Boolean, val failed: List<String>, val sent: Boolean = false) : ChatItem
     /** The desktop app's next-step box (wrap_up); [open] = no prompt since, so its buttons still answer. */
     data class Next(val recap: String, val ask: String, val actions: List<String>, val open: Boolean) : ChatItem
 }
@@ -254,6 +256,29 @@ data class Worktree(val path: String, val branch: String? = null, val current: B
 @Serializable
 data class GitStatus(val root: String? = null, val branch: String? = null, val head: String? = null,
     val worktrees: List<Worktree> = emptyList(), val files: List<ChangedFile> = emptyList(), val truncated: Boolean = false)
+/** GET /api/git/push: what a push would do; shown to confirm, and sent back. */
+@Serializable
+data class PushInfo(val remote: String, val url: String, val branch: String, val head: String, val ahead: Int = 0, val behind: Int = 0,
+    val isNew: Boolean = false, val isDefault: Boolean = false)
+@Serializable
+data class PrChecks(val total: Int = 0, val pending: Int = 0, val failed: List<String> = emptyList())
+@Serializable
+data class PullRequest(val number: Int, val title: String = "", val url: String = "", val draft: Boolean = false, val base: String = "", val checks: PrChecks = PrChecks())
+/** GET /api/git/pr: the branch's open pull request, else what a new one starts from. [isBase]: the branch others merge into. */
+@Serializable
+data class PrInfo(val pr: PullRequest? = null, val repo: String = "", val bases: List<String> = emptyList(), val title: String = "", val body: String = "", val isBase: Boolean = false)
+@Serializable
+data class PrMade(val pr: PullRequest, val existing: Boolean = false)
+/** GET /api/git/branch: all changes since [base], uncommitted ones too; [from]/[to] are trees for the diffs. */
+@Serializable
+data class BranchChanges(val base: String, val commits: Int = 0, val from: String, val to: String, val files: List<ChangedFile> = emptyList(), val truncated: Boolean = false)
+fun commitsLabel(n: Int) = "$n commit${if (n == 1) "" else "s"}"
+fun checksLine(c: PrChecks) = when {
+    c.total == 0 -> "No checks yet"
+    c.failed.isNotEmpty() -> "${c.failed.size} of ${c.total} checks failed" + if (c.pending > 0) ", ${c.pending} running" else ""
+    c.pending > 0 -> "${c.total - c.pending} of ${c.total} checks done"
+    else -> "All ${c.total} checks passed"
+}
 @Serializable internal data class Reverted(val reverted: List<String> = emptyList())
 @Serializable internal data class Committed(val commit: String)
 @Serializable internal data class PreviewUrl(val url: String)

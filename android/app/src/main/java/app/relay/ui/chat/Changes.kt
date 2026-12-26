@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.relay.data.BranchChanges
 import app.relay.data.ChangedFile
 import app.relay.data.ChatItem
 import app.relay.data.GitStatus
@@ -45,6 +46,7 @@ import app.relay.data.RelayException
 import app.relay.data.Session
 import app.relay.data.baseName
 import app.relay.data.changesLine
+import app.relay.data.commitsLabel
 import app.relay.data.diffKind
 import app.relay.data.hunks
 import app.relay.data.tilde
@@ -66,7 +68,7 @@ import kotlinx.coroutines.launch
 /** One file's diff to show: a turn's ([from], [to]) trees, or working tree vs HEAD when null. */
 data class DiffTarget(val dir: String, val path: String, val from: String? = null, val to: String? = null)
 
-private suspend fun <T> tryOr(onErr: (Exception) -> Unit, block: suspend () -> T): T? =
+internal suspend fun <T> tryOr(onErr: (Exception) -> Unit, block: suspend () -> T): T? =
     try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) { onErr(e); null }
 
 // ---------------------------------------------------------------- chat card
@@ -227,7 +229,7 @@ fun DiffSheet(api: RelayApi, t: DiffTarget, home: String?, onDismiss: () -> Unit
 
 // ---------------------------------------------------------------- changes sheet (session menu)
 
-/** Uncommitted changes of the repo the session works in, or a worktree / folder the user picks (remembered per session). */
+/** Uncommitted changes (or all on the branch, with push and pull request) of the repo the session works in, or a worktree / folder the user picks (remembered per session). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChangesSheet(api: RelayApi, s: Session, home: String?, onDismiss: () -> Unit, onDiff: (DiffTarget) -> Unit, onDone: (String) -> Unit) {
@@ -242,6 +244,11 @@ fun ChangesSheet(api: RelayApi, s: Session, home: String?, onDismiss: () -> Unit
     var busy by remember { mutableStateOf(false) }
     var commitErr by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    var all by remember { mutableStateOf(false) } // the whole branch against its base
+    var prBase by remember(dir) { mutableStateOf<String?>(null) }
+    var branch by remember(dir) { mutableStateOf<BranchChanges?>(null) }
+    var branchErr by remember(dir) { mutableStateOf<String?>(null) }
+    LaunchedEffect(dir, reload, all, prBase) { if (all) { branchErr = null; branch = tryOr({ branchErr = it.message ?: "Couldn't compare the branch" }) { api.branchChanges(dir, prBase) } } }
     LaunchedEffect(dir, reload) { err = null; g = tryOr({ err = it.message ?: "Couldn't read the repository" }) { api.git(dir) } }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Relay.Ivory, scrimColor = Relay.Scrim, dragHandle = { BottomSheetDefaults.DragHandle(color = Relay.Line) }) {
@@ -260,8 +267,24 @@ fun ChangesSheet(api: RelayApi, s: Session, home: String?, onDismiss: () -> Unit
                 }
                 Chip("Browse…", false) { browsing = true }
             }
+            if (err == null && st?.root != null) {
+                ShipSection(api, s.id, st.root, reload, onPr = { prBase = it }, onDone = onDone)
+                Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("Uncommitted", !all) { all = false }
+                    Chip("All on this branch", all) { all = true }
+                }
+            }
+            val b = branch
             Column(Modifier.padding(horizontal = 20.dp).fillMaxWidth().card()) {
                 when {
+                    all && st?.root != null && branchErr != null -> Text(branchErr!!, Modifier.padding(14.dp), style = Type.small.copy(color = Relay.Bad))
+                    all && st?.root != null && b != null -> {
+                        Text("Since ${b.base}: ${commitsLabel(b.commits)}, and what isn't committed yet", Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp), style = Type.small)
+                        if (b.files.isNotEmpty()) Text(changesText(changesLine(b.files, b.truncated)), Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink)
+                        FileRows(b.files) { f -> onDiff(DiffTarget(st.root, f.path, b.from, b.to)) }
+                    }
+                    all && err == null && st?.root != null -> Column(Modifier.padding(14.dp)) { Skeleton(Modifier.fillMaxWidth(0.7f).height(14.dp)) }
                     err != null -> Text(err!!, Modifier.padding(14.dp), style = Type.small.copy(color = Relay.Bad))
                     st == null -> Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) { repeat(3) { Skeleton(Modifier.fillMaxWidth(0.7f).height(14.dp)) } }
                     st.root == null -> Text("${tilde(dir, home)} isn't in a git repository. Browse to one above.", Modifier.padding(14.dp), style = Type.small)
@@ -273,7 +296,7 @@ fun ChangesSheet(api: RelayApi, s: Session, home: String?, onDismiss: () -> Unit
                     }
                 }
             }
-            if (st?.root != null && st.files.isNotEmpty()) Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (!all && st?.root != null && st.files.isNotEmpty()) Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Field(message, "Commit message") { message = it }
                 PrimaryButton(if (busy) "Committing…" else "Commit all", enabled = !busy && message.isNotBlank()) {
                     busy = true; commitErr = null
@@ -290,7 +313,7 @@ fun ChangesSheet(api: RelayApi, s: Session, home: String?, onDismiss: () -> Unit
 }
 
 @Composable
-private fun Chip(text: String, on: Boolean, onClick: () -> Unit) {
+internal fun Chip(text: String, on: Boolean, onClick: () -> Unit) {
     val bg by animateColorAsState(if (on) Relay.Ink else Relay.Surface, Motion.soft(), label = "chip")
     Text(text, Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
         .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
