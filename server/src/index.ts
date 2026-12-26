@@ -767,6 +767,7 @@ app.get('/ws/sessions/:id', { websocket: true }, (socket, req) => {
   const backlog = !after && qs.limit ? events.page(id, Number.MAX_SAFE_INTEGER, pageSize(qs.limit)) : { events: events.shownAfter(id, after), before: 0 };
   for (const e of backlog.events) socket.send(JSON.stringify(e));
   socket.send(JSON.stringify({ type: 'relay_caught_up', before: backlog.before }));
+  for (const data of codex.liveOutputs(id)) socket.send(JSON.stringify({ type: 'partial', data }));
   const ping = setInterval(() => socket.ping(), 25_000);
   sockets++;
   socket.on('close', () => { sockets--; unsub(); clearInterval(ping); });

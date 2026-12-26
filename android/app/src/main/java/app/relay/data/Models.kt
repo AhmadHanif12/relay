@@ -346,6 +346,7 @@ internal fun uploadPath(id: String, mediaType: String?) = "/api/uploads/$id.${EX
 data class ChatState(
     val items: List<ChatItem> = emptyList(),
     val streaming: String = "",              // live text of the assistant message in flight (not persisted)
+    val output: Map<String, String> = emptyMap(), // tool call id -> the end of what a running command has printed (not persisted)
     val pending: List<Pending> = emptyList(), // optimistic user bubbles until the server echoes relay_prompt
     val running: Boolean = false,
     val compacting: Boolean = false,         // running turn is a compaction (/compact or auto)

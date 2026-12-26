@@ -131,7 +131,8 @@ type Thread = { sessionId: string; threadId: string; agent?: string; turnId?: st
   mode?: string;                              // the mode the running (or last) turn began with; unknown for one begun elsewhere
   next?: { mode?: string; stops: number };    // a turn asked for that Codex hasn't begun
   began?: () => void; done?: string; compact?: boolean; retrying?: boolean; // done: the last turn that ended
-  effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean };
+  effort?: string | null; plan?: string; noReviewer?: boolean; toldNoNetwork?: boolean;
+  output?: Map<string, { raw: string; timer?: NodeJS.Timeout }> }; // what commands still running have printed (the end of it)
 const threads = new Map<string, Thread>();          // threadId -> loaded thread
 const kids = new Map<string, Thread>();             // threadId -> a sub-agent's thread; its `agent` is the tool_use that started it
 const loading = new Map<string, Promise<Thread>>();  // sessionId -> thread being started/resumed
@@ -706,6 +707,21 @@ function kidNotify(t: Thread, method: string, p: any) {
   }
 }
 
+/** What a running command shows: the end of its output, as a terminal would (a progress bar's last state, no colour codes). */
+export const outputTail = (raw: string) => stripVTControlCharacters(raw).replace(/\r+\n/g, '\n').replace(/[^\n]*\r(?=[^\r\n])/g, '').slice(-4000);
+const liveOutput = (id: string, raw: string) => ({ type: 'tool_output', id, text: outputTail(raw) });
+/** Sent whole and never stored, a few times a second at most: the apps replace what they show, so a phone that was away misses nothing.
+ *  Codex leaves out what a command printed before it was announced (its first moment); the result has it. */
+function outputDelta(t: Thread, id: string, delta: string) {
+  if ((t.items.get(id)?.status ?? 'inProgress') !== 'inProgress') return; // over: its result has it all
+  const out = (t.output ??= new Map()).get(id) ?? { raw: '' };
+  t.output.set(id, out);
+  out.raw = (out.raw + delta).slice(-16_000);
+  out.timer ??= setTimeout(() => { out.timer = undefined; partial(t.sessionId, liveOutput(id, out.raw)); }, 300).unref();
+}
+/** For a phone that opens the chat while commands run. */
+export const liveOutputs = (sessionId: string) => [...(threadOf(sessionId)?.output ?? [])].map(([id, o]) => liveOutput(id, o.raw));
+
 function started(t: Thread, item: any) {
   spawned(t, item);
   t.items.set(item.id, item);
@@ -744,6 +760,7 @@ function completed(t: Thread, item: any) {
       if (item.text?.trim()) { t.lastText = t.plan = item.text.trim(); assistant(t, [{ type: 'text', text: item.text }]); }
       return;
     case 'commandExecution':
+      clearTimeout(t.output?.get(item.id)?.timer); t.output?.delete(item.id);
       use(t, item);
       if (item.exitCode && !t.toldNoNetwork && sessions.get(t.sessionId)?.permission_mode === 'default' && NO_NETWORK.test(item.aggregatedOutput ?? '')) {
         t.toldNoNetwork = true;
@@ -886,6 +903,7 @@ export function onNotify(method: string, p: any) {
     case 'item/started': return started(t, { ...p.item, turnId: p.turnId });
     case 'item/plan/delta':
     case 'item/agentMessage/delta': return partial(t.sessionId, { type: 'content_block_delta', delta: { type: 'text_delta', text: p.delta } });
+    case 'item/commandExecution/outputDelta': return outputDelta(t, p.itemId, p.delta);
     case 'item/completed': t.retrying = false; return completed(t, { ...p.item, turnId: p.turnId });
     case 'item/autoApprovalReview/completed':
       if (!t.noReviewer && ['denied', 'timedOut'].includes(p.review?.status) && !p.review.riskLevel) void reviewFailed(t, p.turnId, p.review.rationale ?? '');
