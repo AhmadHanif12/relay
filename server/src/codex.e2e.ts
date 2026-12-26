@@ -175,7 +175,8 @@ test('Codex: work that outlives its turn is listed, survives a Relay restart, an
   assert.equal((await ended(long.toolUseId)).length, 1);
   assert.equal((await row()).bg, 0);
 
-  await ask('Spawn one sub-agent with this task: "Run the shell command: sleep 500 ; wait for it to finish, then reply done." Do NOT wait for it: right after spawning it, end your turn by replying ok.');
+  // Named: asked for just a sub-agent, it now and then starts a Relay session (start_session) instead.
+  await ask('With your own spawn_agent tool, not start_session, spawn one sub-agent with this task: "Run the shell command: sleep 500 ; wait for it to finish, then reply done." Do NOT wait for it: right after spawning it, end your turn by replying ok.');
   const agent = await until('the sub-agent is listed', async () => (await tasks()).find((t) => t.type === 'local_agent' && t.status === 'running'));
   await until('its command runs', async () => (await api('GET', `/api/sessions/${id}/tasks/${agent.id}/output`)).json?.entries?.length);
   assert.equal(await stop(agent), 200);
