@@ -49,10 +49,15 @@ test('a failed command becomes a Bash tool_use and an error tool_result', () => 
 
 test('a finished turn reports its own tokens and duration, then goes idle', () => {
   const { id, threadId } = session();
-  const usage = (i: number, c: number, o: number) => onNotify('thread/tokenUsage/updated', { threadId, tokenUsage: { total: { inputTokens: i, cachedInputTokens: c, outputTokens: o } } });
-  usage(100, 40, 10);
+  // Thread totals, and the last request's own: [input, cached, output].
+  const usage = (total: number[], last: number[]) => {
+    const u = ([inputTokens, cachedInputTokens, outputTokens]: number[]) => ({ inputTokens, cachedInputTokens, outputTokens });
+    onNotify('thread/tokenUsage/updated', { threadId, tokenUsage: { total: u(total), last: u(last) } });
+  };
+  usage([900, 400, 90], [500, 200, 50]);
   onNotify('turn/started', { threadId, turn: { id: 'u1' } });
-  usage(300, 140, 30);
+  usage([200, 90, 20], [100, 50, 10]); // below the last total: the thread was rewound
+  usage([300, 140, 30], [100, 50, 10]);
   onNotify('item/completed', { threadId, item: { id: 'm1', type: 'agentMessage', text: 'done' } });
   onNotify('turn/completed', { threadId, turn: { status: 'completed', durationMs: 1234 } });
   const r = last(id, 'result');
