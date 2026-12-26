@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +11,7 @@ const codex = await import('./codex.ts');
 const { answerApproval } = await import('./runner.ts');
 const { sessions, events } = await import('./db.ts');
 
-const { patchInput, onNotify, onRequest, track } = codex;
+const { patchInput, unwrapShell, onNotify, onRequest, track } = codex;
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** A Codex session whose thread is loaded, without a Codex server. */
@@ -236,4 +236,40 @@ test('an MCP tool that failed shows as failed, and its images as images', () => 
   assert.equal(r.is_error, false);
   assert.deepEqual(r.content[0], { type: 'text', text: 'a dot' });
   assert.match(r.content[1].file, /^[0-9a-f-]{36}\.png$/);
+});
+
+test('the shell wrapper goes only when what is left is exactly the script', () => {
+  const is = (cmd: string, want: string) => assert.equal(unwrapShell(cmd), want);
+  is(`/bin/bash -lc 'touch a && sleep 3'`, 'touch a && sleep 3');
+  is(`/bin/zsh -lc ls`, 'ls');
+  is(`/bin/bash -lc "echo \\"it's "'$HOME" .'`, `echo "it's $HOME" .`); // as Codex 0.179 quoted it
+  is(`/bin/bash -lc "printf '\\\\n' && sed -n '1,4p' a"`, `printf '\\n' && sed -n '1,4p' a`);
+  is(`/bin/bash -lc "/bin/bash -lc 'x'"`, `/bin/bash -lc 'x'`);
+  for (const as of [`/bin/bash -lc 'a' b`, `/bin/bash -lc 'a'; rm -rf x`, `/bin/bash -lc "echo $HOME"`, '/bin/bash -lc "`x`"', `/bin/bash -lc 'a`, `/bin/bash -lc ''`, `/bin/bash -c 'a'`,
+    `/tmp/bin/bash -lc 'a'`, `X=1 /bin/bash -lc 'a'`, `npm test`, `/bin/bash -lc 'a' && b`]) is(as, as);
+  const { id, threadId } = session();
+  onRequest(fakeRpc().rpc, 1, 'item/commandExecution/requestApproval', { threadId, command: `/bin/bash -lc 'rm -rf build'` });
+  assert.equal(last(id, 'relay_approval').input.command, 'rm -rf build');
+});
+
+test('a web search gets its row with its query and results; viewed and generated images show as pictures', () => {
+  const { id, threadId } = session();
+  const both = (start: object, end: object) => {
+    onNotify('item/started', { threadId, item: start });
+    onNotify('item/completed', { threadId, item: { ...start, ...end } });
+    return { use: last(id, 'assistant').message.content[0], res: (events.shownAfter(id, 0).at(-1)!.data as any).message.content[0] };
+  };
+  const s = both({ id: 'w1', type: 'webSearch', query: '' }, { query: 'sqlite version', action: { type: 'search' }, results: [{ title: 'SQLite', url: 'https://sqlite.org', snippet: '3.54' }] });
+  assert.deepEqual([s.use.input, s.res.content], [{ query: 'sqlite version' }, 'SQLite\nhttps://sqlite.org\n3.54']);
+  assert.equal(both({ id: 'w2', type: 'webSearch', query: '' }, { action: { type: 'other' }, results: [{ url: 'https://sqlite.org/x' }] }).use.input.query, 'https://sqlite.org/x');
+  const file = join(process.env.RELAY_DATA!, 'dot.png');
+  writeFileSync(file, Buffer.from(PNG, 'base64'));
+  const v = both({ id: 'i1', type: 'imageView', path: file }, {});
+  assert.deepEqual([v.use.name, v.use.input.file_path], ['Read', file]);
+  assert.match(v.res.content[0].file, /\.png$/);
+  assert.equal(both({ id: 'i2', type: 'imageView', path: '/etc/passwd' }, {}).res.content, '/etc/passwd', 'not an image: named, not read');
+  const g = both({ id: 'g1', type: 'imageGeneration', status: 'in_progress', result: '' }, { status: 'completed', result: PNG, revisedPrompt: 'a dot', savedPath: '/x/g1.png' });
+  assert.match(g.res.content[0].file, /\.png$/);
+  assert.equal(g.res.content[1].text, 'a dot\n\nSaved as /x/g1.png');
+  assert.equal(both({ id: 'g2', type: 'imageGeneration', status: 'in_progress', result: '' }, { status: 'failed', failure: { type: 'usageLimitExceeded' } }).res.is_error, true);
 });

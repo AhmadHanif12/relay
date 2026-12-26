@@ -7,11 +7,12 @@
 //   codex --remote unix:///tmp/relay-codex.sock
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { Command } from './commands.js';
 import { sessions, dir as dataDir, uploadPath, IMAGE_TYPES, type Session } from './db.js';
+import { mimeOf } from './fsguard.js';
 import { emit, partial, setStatus, turnEnded, ask, cancelAsk, sendPrompt, relayTool, codexTools, RELAY_INSTRUCTIONS, type Image, type Answer } from './runner.js';
 
 const BIN = process.env.CODEX_BIN ?? 'codex';
@@ -270,6 +271,28 @@ function mcpContent(content: any[]): string | object[] {
   return blocks.some((b) => b.type === 'image') ? blocks : content.map(text).join('\n');
 }
 
+/** An image file as a result block, or null (gone, too big, not an image the apps show). */
+function imageFile(path: string) {
+  try {
+    const st = statSync(path);
+    return st.isFile() && st.size < 20e6 && IMAGE_TYPES[mimeOf(path)] ? image(mimeOf(path), readFileSync(path).toString('base64')) : null;
+  } catch { return null; }
+}
+
+/** Codex runs a script as `/bin/bash -lc '<script>'` and shows it shell-quoted: the script alone, when that wrapper is all
+ *  there is and its quoting undoes exactly. Anything else comes back as it was: an approval card must not hide a word. */
+export function unwrapShell(command: string): string {
+  const m = /^(?:\/usr)?\/bin\/(?:ba|z)?sh -lc (.+)$/s.exec(command);
+  let script = '';
+  for (let rest = m?.[1] ?? ''; rest;) {
+    const p = /^'([^']*)'|^"((?:[^"\\$`]|\\[\\"$`])*)"|^([\w@%+=:,./-]+)/.exec(rest);
+    if (!p) return command;
+    script += p[1] ?? p[2]?.replace(/\\(.)/g, '$1') ?? p[3];
+    rest = rest.slice(p[0].length);
+  }
+  return script.trim() ? script : command;
+}
+
 type Change = { path: string; diff: string; kind?: { type: string; move_path?: string | null } };
 const movedTo = (c: Change) => (c.kind?.move_path && c.kind.move_path !== c.path ? c.kind.move_path : undefined);
 
@@ -306,10 +329,12 @@ function use(t: Thread, item: any) {
   if (t.used.has(item.id)) return;
   const block = (id: string, name: string, input: unknown) => ({ type: 'tool_use', id, name, input });
   let blocks: unknown[] = [];
-  if (item.type === 'commandExecution') blocks = [block(item.id, 'Bash', { command: item.command })];
+  if (item.type === 'commandExecution') blocks = [block(item.id, 'Bash', { command: unwrapShell(item.command ?? '') })];
   else if (item.type === 'fileChange') blocks = (item.changes ?? []).map((c: Change, i: number) => { const u = changeCall(c); return block(`${item.id}:${i}`, u.name, u.input); });
   else if (item.type === 'mcpToolCall') blocks = [block(item.id, `mcp__${item.server}__${item.tool}`, item.arguments ?? {})];
-  else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query })];
+  else if (item.type === 'webSearch') blocks = [block(item.id, 'WebSearch', { query: item.query || item.action?.query || item.action?.queries?.join(', ') || item.action?.url || item.results?.[0]?.url || '' })];
+  else if (item.type === 'imageView') blocks = [block(item.id, 'Read', { file_path: item.path })];
+  else if (item.type === 'imageGeneration') blocks = [block(item.id, 'GenerateImage', {})];
   else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') blocks = [block(item.id, 'Agent', { description: String(item.prompt ?? '').split('\n')[0].slice(0, 200), prompt: item.prompt ?? '' })];
   else if (item.type === 'subAgentActivity' && item.kind === 'started') blocks = [block(item.id, 'Agent', { description: item.agentPath ?? '' })];
   else if (item.type === 'dynamicToolCall') blocks = [block(item.id, `mcp__relay__${item.tool}`, item.arguments ?? {})];
@@ -333,7 +358,7 @@ function kidNotify(t: Thread, method: string, p: any) {
   if (method === 'item/started' || method === 'item/completed') {
     t.items.set(item.id, item);
     spawned(t, item);
-    if (method === 'item/completed' || item.type !== 'fileChange') use(t, item); // an edit once it's made: it may wait long for an approval
+    if (method === 'item/completed' || (item.type !== 'fileChange' && item.type !== 'webSearch')) use(t, item); // an edit once it's made: it may wait long for an approval
     if (method === 'item/completed' && item.type === 'agentMessage' && item.text?.trim()) t.lastText = item.text;
     if (method === 'item/completed' && item.type === 'commandExecution') toolResult(t, item.id, '', false);
   } else if (method === 'turn/completed') {
@@ -348,7 +373,7 @@ function started(t: Thread, item: any) {
   t.items.set(item.id, item);
   if (item.type === 'agentMessage') partial(t.sessionId, { type: 'message_start' });
   else if (item.type === 'contextCompaction') emit(t.sessionId, 'relay_compact', { state: 'running' });
-  else use(t, item);
+  else if (item.type !== 'webSearch') use(t, item); // a search's query comes only with its results: its row too
 }
 
 function completed(t: Thread, item: any) {
@@ -380,7 +405,19 @@ function completed(t: Thread, item: any) {
       return toolResult(t, item.id, item.error?.message ?? mcpContent(item.result?.content ?? []), !!item.error || item.status === 'failed'); // failed by the tool itself: no error, its words are the content
     case 'webSearch':
       use(t, item);
-      return toolResult(t, item.id, '', false);
+      return toolResult(t, item.id, (item.results ?? []).map((r: any) => [r?.title, r?.url, r?.snippet].filter(Boolean).join('\n')).join('\n\n'), false);
+    case 'imageView': {
+      use(t, item);
+      const img = imageFile(item.path);
+      return toolResult(t, item.id, img ? [img] : item.path, false);
+    }
+    case 'imageGeneration': {
+      use(t, item);
+      // Codex keeps the file in its own folder, which Relay doesn't share files from: the picture itself goes in the chat.
+      const img = item.result ? image('image/png', item.result) : item.savedPath ? imageFile(item.savedPath) : null;
+      const text = [item.failure?.type === 'usageLimitExceeded' ? 'The image limit of your plan is reached' : item.failure?.type, item.revisedPrompt, item.savedPath && `Saved as ${item.savedPath}`].filter(Boolean).join('\n\n');
+      return toolResult(t, item.id, [...(img ? [img] : []), { type: 'text', text }], item.status !== 'completed' || !!item.failure);
+    }
     case 'dynamicToolCall':
       use(t, item);
       return toolResult(t, item.id, (item.contentItems ?? []).map((c: any) => c?.text ?? '').join('\n'), item.success === false);
@@ -456,7 +493,7 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
     }, [t.agent && 'Asked by a sub-agent', reason].filter(Boolean).join(' · ') || undefined));
   switch (method) {
     case 'item/commandExecution/requestApproval':
-      return go('Bash', { command: p.command ?? '', ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
+      return go('Bash', { command: unwrapShell(p.command ?? ''), ...(p.reason ? { description: p.reason } : {}) }, true, (a) => ({ decision: decision(a) }));
     case 'item/fileChange/requestApproval': {
       const card = patchCard(t.items.get(p.itemId)?.changes ?? []);
       const why = [card.reason, p.reason, p.grantRoot && `It also asks to write anywhere under ${p.grantRoot} for the rest of the session.`].filter(Boolean).join(' · ');
