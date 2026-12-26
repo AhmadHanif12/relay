@@ -600,9 +600,10 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   // Archive the whole subtree with it.
   const ids = [id];
   for (let i = 0; i < ids.length; i++) ids.push(...sessions.children(ids[i]).map((c) => c.id));
+  // Archived first: a sub-session being stopped reports to its parent, which must not start on it.
+  if (!ids.map((x) => sessions.archive(x))[0]) return reply.code(404).send({ error: 'not found' });
   await Promise.all(ids.map((x) => interrupt(x)));
-  ids.slice(1).forEach((x) => sessions.archive(x));
-  return sessions.archive(id) ? { ok: true } : reply.code(404).send({ error: 'not found' });
+  return { ok: true };
 });
 
 // Delete for good: the session, its sub-sessions, their history and the images only they used.

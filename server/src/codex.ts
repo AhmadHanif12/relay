@@ -400,9 +400,10 @@ async function leftOver(sessionId: string, log: { type: string; data: any }[], o
   const after = (l: typeof log, last: (e: (typeof log)[number]) => unknown) => l.slice(l.findLastIndex((e) => last(e)) + 1);
   const since = after(log, (e) => e.type === 'relay_stop'); // Stop is for everything sent before it
   const tries = after(since, (e) => e.type === 'result' || (e.type === 'relay_prompt' && e.data.from === 'user')).filter((e) => e.type === 'relay_error' && e.data.restart && e.data.cid).length;
-  // Up to a turn's end, a rewind, or a failure the chat told (a restart nothing went on after, too): over and done with.
-  const open = after(since, (e) => e.type === 'result' || e.type === 'relay_rewind' || (e.type === 'relay_error' && (e.data.turn_id || !!e.data.cid !== !!e.data.restart)));
-  const sent = open.filter((e) => e.type === 'relay_prompt' && e.data.own && (e.data.text.trim() !== '/compact' || e.data.images)).map((e) => e.data);
+  // Up to a turn's end, a rewind, or a restart nothing went on after: over and done with. A message that failed, and said so: only that one.
+  const open = after(since, (e) => e.type === 'result' || e.type === 'relay_rewind' || (e.type === 'relay_error' && (e.data.turn_id || (e.data.restart && !e.data.cid))));
+  const failed = open.filter((e) => e.type === 'relay_error' && !e.data.restart && e.data.cid).map((e) => e.data.cid);
+  const sent = open.filter((e) => e.type === 'relay_prompt' && e.data.own && (e.data.text.trim() !== '/compact' || e.data.images)).map((e) => e.data).filter((p) => !failed.includes(p.cid));
   const s = sessions.get(sessionId);
   if (!s?.sdk_session_id) return { ok, cut: false, unsent: sent, tries };
   let turns: any[]; // the last one, and those that earlier restarts cut and went on from
@@ -850,7 +851,7 @@ export function dropCards(sessionId: string) {
 export function restoreCards() {
   const open = db.prepare(`SELECT e.session_id AS sid, e.json FROM sessions s JOIN events e ON e.session_id = s.id AND e.type = 'relay_approval'
     WHERE s.agent = 'codex' AND s.archived = 0 AND json_extract(e.json, '$.input.async') = 1 AND NOT EXISTS (SELECT 1 FROM events x WHERE x.session_id = s.id AND x.seq > e.seq
-      AND (x.type IN ('relay_prompt', 'relay_rewind') OR (x.type = 'relay_approval_result' AND json_extract(x.json, '$.id') = json_extract(e.json, '$.id'))))`).all() as { sid: string; json: string }[];
+      AND (x.type = 'relay_rewind' OR (x.type = 'relay_prompt' AND COALESCE(json_extract(x.json, '$.from'), '') <> 'child') OR (x.type = 'relay_approval_result' AND json_extract(x.json, '$.id') = json_extract(e.json, '$.id'))))`).all() as { sid: string; json: string }[];
   for (const r of open) { const d = JSON.parse(r.json); card(r.sid, d.tool, d.input, d.id); }
 }
 

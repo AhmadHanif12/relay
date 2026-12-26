@@ -119,8 +119,17 @@ export type Rewinders = {
   emit: (sessionId: string, type: string, data: unknown) => void;
 };
 
+/** Sessions being rewound now: what's sent to one meanwhile waits for this (runner.ts sendPrompt), or the rewind would take it back too. */
+export const rewinding = new Map<string, Promise<unknown>>();
+
 /** Rewinds the session to just before the prompt at `seq`; `code`: the files too. Returns the prompt's text. */
 export async function rewind(sessionId: string, seq: number, code: boolean, r: Rewinders) {
+  if (rewinding.has(sessionId)) fail(409, 'Already rewinding');
+  const done = rewindNow(sessionId, seq, code, r).finally(() => rewinding.delete(sessionId));
+  rewinding.set(sessionId, done.catch(() => {}));
+  return done;
+}
+async function rewindNow(sessionId: string, seq: number, code: boolean, r: Rewinders) {
   const s = sessions.get(sessionId) ?? fail(404, 'not found');
   if (!s.sdk_session_id) fail(400, 'Nothing to rewind');
   if (r.running(sessionId)) fail(409, `${s.agent === 'codex' ? 'Codex' : 'Claude'} is working: stop it first`);
