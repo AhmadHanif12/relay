@@ -11,6 +11,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -133,12 +134,14 @@ private fun MonoBlock(text: String) = Lines(remember(text) { codeLines(text, 0) 
 /** Lazy: a 1 MB file is as cheap as a short one. */
 @Composable
 private fun Lines(lines: List<Pair<Int, String>>) {
-    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper), contentPadding = PaddingValues(vertical = 8.dp)) {
+    val at = rememberLazyListState()
+    LazyColumn(state = at, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper), contentPadding = PaddingValues(vertical = 8.dp)) {
         items(lines) { (k, l) ->
             Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
                 style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; else -> Relay.Body }))
         }
     }
+    if (at.canScrollForward) Text("There's more: scroll to see all of it", style = Type.small.copy(color = Relay.Amber, fontWeight = FontWeight.Medium))
 }
 
 @Composable
@@ -237,9 +240,9 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
             if (q.header.isNotEmpty()) SectionLabel(q.header)
             Text(q.question, style = Type.rowTitle.copy(fontWeight = FontWeight.SemiBold))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                q.options.forEach { (label, _) ->
+                q.options.forEach { (label, desc) ->
                     val on = label in sel[i].orEmpty()
-                    Choice(label, on) {
+                    Choice(label, on, desc) {
                         haptic(HapticFeedbackType.TextHandleMove)
                         val cur = sel[i].orEmpty()
                         if (q.multi) sel[i] = if (on) cur - label else cur + label
@@ -252,8 +255,6 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
                     if (open && !q.multi) sel[i] = emptySet()
                 }
             }
-            val desc = q.options.filter { it.first in sel[i].orEmpty() && it.second.isNotEmpty() }.joinToString("\n") { it.second }
-            if (desc.isNotEmpty()) Text(desc, style = Type.small)
             if (otherOpen[i] == true) Field(other[i].orEmpty(), "Your answer", autofocus = true) { other[i] = it }
         }
     }
@@ -267,11 +268,14 @@ private fun QuestionBody(a: ChatItem.Approval, who: String, onAnswer: suspend (J
 }
 
 @Composable
-private fun Choice(text: String, on: Boolean, onClick: () -> Unit) {
+private fun Choice(text: String, on: Boolean, desc: String = "", onClick: () -> Unit) {
     val bg by animateColorAsState(if (on) Relay.Ink else Relay.Surface, Motion.soft(), label = "choice")
-    Text(text, Modifier.clip(CircleShape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, CircleShape)
-        .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
-        style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body), maxLines = 1)
+    val shape = RoundedCornerShape(18.dp)
+    Column(Modifier.clip(shape).background(bg).border(1.dp, if (on) Relay.Ink else Relay.Line, shape)
+        .pressable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp)) {
+        Text(text, style = Type.small.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (on) Relay.Ivory else Relay.Body))
+        if (desc.isNotEmpty()) Text(desc, style = Type.small.copy(color = if (on) Relay.Ivory.copy(alpha = 0.8f) else Relay.Muted))
+    }
 }
 
 // ---------------------------------------------------------------- ExitPlanMode

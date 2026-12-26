@@ -80,7 +80,25 @@ class ChangesTest {
         assertEquals("$base/", previewUrl(base, "/"))
     }
 
-    @Test fun diffKinds() {
-        assertEquals(listOf(2, 2, 2, 1, -1, 0, 2), listOf("diff --git a/x b/x", "--- a/x", "+++ b/x", "+new", "-old", " same", "@@ -1 +1 @@").map(::diffKind))
+    @Test fun diffLines() {
+        val d = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,3 +1,2 @@\n same\n--- drop table\n-old\n+++ y\n"
+        assertEquals(listOf("@@ -1,3 +1,2 @@", " same", "--- drop table", "-old", "+++ y"), hunks(d))
+        assertEquals(listOf(2, 0, -1, -1, 1), hunks(d).map(::diffKind)) // "--- drop table" is a removed "-- drop table"
+        assertEquals(listOf("Binary files a/p and b/p differ"), hunks("diff --git a/p b/p\nindex 1..2\nBinary files a/p and b/p differ\n"))
+        assertEquals(emptyList<String>(), hunks("diff --git a/p b/p\nold mode 100644\nnew mode 100755\n"))
+    }
+
+    @Test fun approvalLinesAreAllThere() {
+        val long = "x".repeat(5000)
+        assertEquals(long, codeLines(long, 0).joinToString("") { it.second })
+        assertEquals(100, codeLines((1..100).joinToString("\n"), 1).size)
+        assertEquals(listOf(-1 to "- a", -1 to "- "), codeLines("a\n", -1))
+    }
+
+    @Test fun archivingHidesTheWholeTree() {
+        fun s(id: String, parent: String? = null) = Session(id = id, cwd = "/", title = id, model = "m", permissionMode = "plan", status = "idle", createdAt = 0, updatedAt = 0, parentId = parent, machineId = "m")
+        val all = listOf(s("a"), s("b", "a"), s("c", "b"), s("d"))
+        assertEquals(listOf("d"), withoutTrees(all, setOf("m/a")).map { it.id })
+        assertEquals(all, withoutTrees(all, emptySet()))
     }
 }

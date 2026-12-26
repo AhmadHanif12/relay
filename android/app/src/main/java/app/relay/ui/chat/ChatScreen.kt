@@ -569,7 +569,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
         onMode = { m -> pickMode(m); if (m in s.bridge?.lacks.orEmpty()) settingsOpen = false },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
-        onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true })
+        onChanges = { settingsOpen = false; changesOpen = true }, onSecond = { settingsOpen = false; secondOpinion(null) }, onPreview = { settingsOpen = false; previewOpen = true },
+        onCompact = { settingsOpen = false; scope.launch { try { api.prompt(sessionId, "/compact") } catch (e: CancellationException) { throw e } catch (e: Exception) { flash("Couldn't compact: ${e.message}") } } })
     if (changesOpen && s != null) ChangesSheet(api, s, home, onDismiss = { changesOpen = false }, onDiff = { diff = it }, onDone = { flash(it, ok = true) })
     if (previewOpen) PreviewSheet(api, onDismiss = { previewOpen = false }, onOpen = { preview(it) })
     diff?.let { DiffSheet(api, it, home) { diff = null } }
@@ -583,7 +584,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 private fun SettingsSheet(
     api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
-    onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit,
+    onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit, onCompact: () -> Unit,
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var sub by remember { mutableStateOf<String?>(null) }
@@ -591,7 +592,6 @@ private fun SettingsSheet(
     var ctxMsg by remember { mutableStateOf<String?>(null) }
     var plan by remember { mutableStateOf<PlanUsage?>(null) }
     var planMsg by remember { mutableStateOf<String?>(null) }
-    val sheetScope = rememberCoroutineScope()
     LaunchedEffect(Unit) {
         try { plan = api.usage(s.agent) } catch (e: CancellationException) { throw e } catch (e: Exception) { planMsg = e.message ?: "Couldn't load usage" }
     }
@@ -640,9 +640,7 @@ private fun SettingsSheet(
             }
             // Summarize the conversation so far to free context. Messages sent meanwhile wait their turn.
             Column(Modifier.fillMaxWidth().card()) {
-                PickerRow("Compact conversation", "", "Summarize earlier messages to free up context") {
-                    sheetScope.launch { runCatching { api.prompt(s.id, "/compact") }; onDismiss() }
-                }
+                PickerRow("Compact conversation", "", "Summarize earlier messages to free up context", onCompact)
             }
             // Same conversation in a terminal on the computer: the CLI resumes it by its own id.
             // An older server doesn't send the command, and Codex refuses the plain one while Relay has the chat open.

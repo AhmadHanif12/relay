@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { relay, type Answer } from '@/api';
@@ -100,6 +100,10 @@ function Settled({ a }: { a: Approval }) {
 function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid: string; home?: string; who: string }) {
   const [busy, setBusy] = useState(false);
   const [why, setWhy] = useState<string | null>(null); // non-null: the deny/feedback field is open
+  // Phones hide scrollbars: say so when part of it is out of sight.
+  const body = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+  useLayoutEffect(() => { const el = body.current; setMore(!!el && [el, ...el.querySelectorAll('pre')].some((x) => x.scrollHeight > x.clientHeight + 4)); }, [a.input]);
   const send = async (b: Answer) => {
     buzz(12); setBusy(true);
     try { await relay(base).approve(sid, a.id, b); }
@@ -133,7 +137,8 @@ function LiveBody({ a, base, sid, home, who }: { a: Approval; base: string; sid:
       {a.tool === 'AskUserQuestion' ? <Questions a={a} busy={busy} send={send} />
         : plan ? <div className="no-scrollbar max-h-[50dvh] overflow-y-auto rounded-[12px] bg-surface px-3.5 py-3"><Markdown text={a.input?.plan ?? ''} /></div>
           // Many edits scroll in here, so the buttons stay a short way down.
-          : <div className="flex max-h-[50dvh] flex-col gap-2.5 overflow-y-auto [&>*]:shrink-0"><ToolInput tool={a.tool} input={a.input} home={home} /></div>}
+          : <div ref={body} className="flex max-h-[50dvh] flex-col gap-2.5 overflow-y-auto [&>*]:shrink-0"><ToolInput tool={a.tool} input={a.input} home={home} /></div>}
+      {more && <p className="-mt-1 text-[12.5px] font-medium text-amber">There's more: scroll to see all of it</p>}
 
       {a.reason && <p className="text-[12.5px] break-words text-muted">{a.reason}</p>}
       {a.blockedPath && <p className="text-[12.5px] break-all text-muted">Outside the project folder: {tilde(a.blockedPath, home)}</p>}
@@ -174,7 +179,7 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
     });
     if (!q.multiSelect) setOther((o) => ({ ...o, [q.question]: undefined }));
   };
-  const chip = (on: boolean) => cn('min-h-10 rounded-full border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
+  const chip = (on: boolean) => cn('min-h-10 rounded-[20px] border px-3.5 py-1.5 text-left text-[13.5px] font-medium transition-colors',
     on ? 'border-rust bg-rust-tint text-rust-ink' : 'border-line bg-surface text-body');
 
   return (
@@ -184,9 +189,10 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
           <p className="text-[14.5px] font-semibold text-ink">{q.question}{q.multiSelect && <span className="font-normal text-muted"> · pick any</span>}</p>
           <div className="flex flex-wrap gap-2">
             {q.options.map((o) => (
-              <motion.button key={o.label} whileTap={{ scale: 0.95 }} title={o.description} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
+              <motion.button key={o.label} whileTap={{ scale: 0.95 }} aria-pressed={picked[q.question]?.includes(o.label) ?? false}
                 onClick={() => toggle(q, o.label)} className={chip(picked[q.question]?.includes(o.label) ?? false)}>
                 {o.label}
+                {o.description && <span className="block text-[12.5px] font-normal text-muted">{o.description}</span>}
               </motion.button>
             ))}
             <motion.button whileTap={{ scale: 0.95 }} aria-pressed={other[q.question] !== undefined} className={chip(other[q.question] !== undefined)}
@@ -196,9 +202,6 @@ function Questions({ a, busy, send }: { a: Approval; busy: boolean; send: (b: An
                 if (open && !q.multiSelect) setPicked((p) => ({ ...p, [q.question]: [] }));
               }}>Other…</motion.button>
           </div>
-          {q.options.some((o) => o.description && picked[q.question]?.includes(o.label)) && (
-            <p className="text-[12.5px] text-muted">{q.options.filter((o) => picked[q.question]?.includes(o.label)).map((o) => o.description).filter(Boolean).join(' · ')}</p>
-          )}
           {other[q.question] !== undefined && (
             <input autoFocus value={other[q.question]} onChange={(e) => setOther((o) => ({ ...o, [q.question]: e.target.value }))} aria-label={`Other answer to ${q.question}`}
               placeholder="Your answer" className="h-11 rounded-xl border border-field bg-surface px-3 text-[14px] outline-none focus:shadow-[0_0_0_2px_var(--color-clay)]" />

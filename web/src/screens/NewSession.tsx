@@ -17,7 +17,17 @@ export const EFFORT_DESC: Record<string, string> = {
 export const effortOptions = (efforts: string[]) =>
   [{ key: '', label: 'Model default', desc: 'Let the model pick' }, ...efforts.map((e) => ({ key: e, label: effortLabel(e), desc: EFFORT_DESC[e] }))];
 
+// The last session's agent, model, effort and mode, to start the next one with. Never Bypass: that's picked each time.
+type Last = { agent?: Agent; model?: string | null; effort?: string | null; mode?: string };
+const lastPicks = (): Last => {
+  try {
+    const l = JSON.parse(localStorage.getItem('relay.new') ?? '{}') ?? {};
+    return { agent: AGENTS.find((a) => a.key === l.agent)?.key, model: l.model, effort: l.effort, mode: modesOf().find((m) => m.key === l.mode && m.key !== 'bypassPermissions')?.key };
+  } catch { return {}; }
+};
+
 export default function NewSession() {
+  const [last] = useState(lastPicks);
   const machines = useMachines((s) => s.machines);
   // #/new?m=<machine>&cwd=<folder> preselects both (from a folder's + on Home).
   const [pre] = useState(() => new URLSearchParams(location.hash.split('?')[1] ?? ''));
@@ -32,19 +42,20 @@ export default function NewSession() {
   const recent = recentQ.data ?? [];
   const [cwd, setCwd] = useState<string | null>(pre.get('cwd'));
   const [sheet, setSheet] = useState<'machine' | 'folder' | 'agent' | 'model' | 'mode' | 'effort' | 'window' | 'skills' | null>(null);
-  const [agent, setAgent] = useState<Agent>('claude');
+  const [agent, setAgent] = useState<Agent>(last.agent ?? 'claude');
   const claude = agent === 'claude';
   const { models, error: modelsError } = useModelList(base, agent);
-  const [picked, setModel] = useState<string | null>(null); // null = the agent's default
-  const model = picked ?? defaultModel(agent, models);
-  const [mode, setMode] = useState('acceptEdits');
+  const [picked, setModel] = useState<string | null>(last.model ?? null); // null = the agent's default
+  const model = models.some((m) => m.value === picked) ? picked! : defaultModel(agent, models); // a remembered one may be gone
+  const [mode, setMode] = useState(last.mode ?? 'acceptEdits');
   const modeInfo = modesOf(agent).find((m) => m.key === mode)!;
-  const [effort, setEffort] = useState<string | null>(null);
+  const [wanted, setEffort] = useState<string | null>(last.effort ?? null);
   const [win, setWin] = useState<string | null>(null);
   const [prompt, setPrompt] = useState('');
   const first = useRef<HTMLTextAreaElement>(null);
   const att = useAttachments();
   const efforts = models.find((m) => m.value === model)?.efforts ?? [];
+  const effort = wanted && efforts.includes(wanted) ? wanted : null;
   const folder = cwd ?? recent[0] ?? home ?? null;
   const folders = [...new Set([...(cwd ? [cwd] : []), ...recent, ...(home ? [home] : [])])];
   const close = (o: boolean) => { if (!o) setSheet(null); };
@@ -62,7 +73,10 @@ export default function NewSession() {
 
   const start = useMutation({
     mutationFn: async () => api.create({ cwd: folder!, agent, model, permission_mode: mode, prompt: at.encode(prompt.trim()), images: await att.encode(att.items), files: await att.upload(base, att.items), effort, compact_window: claude ? win : null }),
-    onSuccess: (s) => { att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`; },
+    onSuccess: (s) => {
+      try { localStorage.setItem('relay.new', JSON.stringify({ agent, model: picked, effort, mode: mode === 'bypassPermissions' ? last.mode : mode })); } catch { /* private mode */ }
+      att.clear(); qc.invalidateQueries({ queryKey: [base, 'sessions'] }); location.hash = `#/m/${machine.id}/s/${s.id}`;
+    },
   });
 
   return (

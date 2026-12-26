@@ -1,5 +1,15 @@
 package app.relay.ui.newsession
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import app.relay.ui.chat.VoiceBars
+import app.relay.ui.chat.rememberDictation
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -168,18 +178,18 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
         loading = false
     }
 
-    var agent by rememberSaveable { mutableStateOf("claude") }
+    // Starts from the last session's agent, model, effort and mode. Never Bypass: that's picked each time.
+    val ctx = LocalContext.current
+    val last = remember { ctx.getSharedPreferences("relay.new", Context.MODE_PRIVATE) }
+    var agent by rememberSaveable { mutableStateOf(last.getString("agent", null)?.takeIf { a -> AGENTS.any { it.key == a } } ?: "claude") }
     val claude = agent == "claude"
-    var model by rememberSaveable { mutableStateOf("opus") }
-    var mode by rememberSaveable { mutableStateOf("acceptEdits") }     // never default to bypass
-    var effort by rememberSaveable { mutableStateOf<String?>(null) }   // null = model default
+    var wantModel by rememberSaveable { mutableStateOf(last.getString("model", null)) }   // null = the agent's default
+    var mode by rememberSaveable { mutableStateOf(last.getString("mode", null)?.takeIf { m -> m != "bypassPermissions" && modesOf(agent).any { it.key == m } } ?: "acceptEdits") }
+    var wantEffort by rememberSaveable { mutableStateOf(last.getString("effort", null)) } // null = model default
     var window by rememberSaveable { mutableStateOf<String?>(null) }   // null = CLI default (auto)
     val (models, modelsError) = rememberModelsState(api, agent)
-    // Switching agent (or Codex's list arriving): fall back to that agent's default model.
-    LaunchedEffect(models) {
-        if (models.isNotEmpty() && models.none { it.value == model })
-            model = if (claude) "opus" else models.firstOrNull { it.isDefault }?.value ?: models.first().value
-    }
+    // Not in the list (nothing picked, a remembered one that's gone, the list still loading): the agent's default.
+    val model = wantModel?.takeIf { w -> models.any { it.value == w } } ?: if (claude) "opus" else (models.firstOrNull { it.isDefault } ?: models.firstOrNull())?.value.orEmpty()
     val pf = rememberTextFieldState()
     val prompt = pf.text.toString()
     val mentions = remember { SnapshotStateMap<String, String>() } // shown "@Title" -> session id
@@ -191,11 +201,22 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
     val folder = picked ?: recent.firstOrNull() ?: home
     val folders = (listOfNotNull(browsed) + recent + listOfNotNull(home)).distinct()
     val att = app.relay.ui.chat.rememberAttachments()
+    // Voice input, as in the chat: words stream into the box.
+    val dict = rememberDictation({ pf.setAll(it) }, { error = it })
+    val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) dict.start(prompt) else error = "Relay needs microphone access for voice input"
+    }
+    fun listen() {
+        haptic(HapticFeedbackType.LongPress); error = null
+        if (dict.listening) dict.stop()
+        else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) dict.start(prompt)
+        else askMic.launch(Manifest.permission.RECORD_AUDIO)
+    }
+    BackHandler(dict.listening) { dict.stop() }
     LaunchedEffect(att.error) { att.error?.let { error = it; att.error = null } }
     val canStart = folder != null && models.any { it.value == model } && (prompt.isNotBlank() || att.items.isNotEmpty() || att.files.isNotEmpty()) && !att.busy && !busy
     val modelInfo = models.find { it.value == model }
-    // Drop an effort the newly picked model doesn't support.
-    LaunchedEffect(modelInfo) { if (effort != null && modelInfo != null && effort !in modelInfo.efforts) effort = null }
+    val effort = wantEffort?.takeIf { it in modelInfo?.efforts.orEmpty() }
 
     var skills by remember { mutableStateOf<List<Command>?>(null) }
     var allSkills by remember { mutableStateOf(false) }
@@ -280,7 +301,7 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                 val border by animateColorAsState(if (focused) Relay.Clay else Relay.Line, Motion.snappy(), label = "border")
                 val shape = RoundedCornerShape(16.dp)
                 BasicTextField(
-                    state = pf,
+                    state = pf, readOnly = dict.listening,
                     inputTransformation = remember { mentionInput({ mentions.keys }) { error = null } },
                     textStyle = Type.body.copy(fontSize = 15.sp, lineHeight = 21.75.sp),
                     cursorBrush = SolidColor(Relay.Clay), lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 4),
@@ -294,11 +315,10 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
                         }
                     },
                 )
-                Row(Modifier.padding(top = 8.dp).clip(CircleShape).pressable { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
-                    .padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Glyph(G.CLIP, Relay.Rust, 18.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Add files", style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
+                Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FieldAction(G.CLIP, "Add files") { haptic(HapticFeedbackType.TextHandleMove); att.pick() }
+                    FieldAction(if (dict.listening) G.X else G.MIC, if (dict.listening) "Stop dictating" else "Dictate", ::listen)
+                    if (dict.listening) VoiceBars(dict.level, Relay.Rust, Modifier.size(width = 72.dp, height = 24.dp))
                 }
                 }
             }
@@ -330,11 +350,15 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
             }
             StartButton(machine.name, enabled = canStart, busy = busy) {
                 val cwd = folder ?: return@StartButton
+                dict.stop()
                 haptic(HapticFeedbackType.LongPress)
                 busy = true; error = null
                 scope.launch {
                     try {
-                        onStarted(machine.id, api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList())).id)
+                        val id = api.create(cwd, model, mode, encodeMentions(prompt.trim(), mentions), effort, window.takeIf { claude }, att.items.map { it.out }, agent, att.upload(api, att.files.toList())).id
+                        last.edit().putString("agent", agent).putString("model", wantModel).putString("effort", effort)
+                            .apply { if (mode != "bypassPermissions") putString("mode", mode) }.apply()
+                        onStarted(machine.id, id)
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         error = e.message ?: "Couldn't start the session."
                         busy = false
@@ -346,13 +370,22 @@ fun NewSessionScreen(preMachine: String?, preFolder: String?, onClose: () -> Uni
 
     when (sheet) {
         SheetKind.Machine -> OptionSheet("Machine", machines.map { Option(it.id, it.name, it.url.substringAfter("://")) }, machine.id, onDismiss = { sheet = null }) { machineId = it }
-        SheetKind.Agent -> OptionSheet("Agent", AGENTS, agent, onDismiss = { sheet = null }) { if (it != agent) { agent = it; effort = null } }
-        SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { model = it }
-        SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { effort = it.ifEmpty { null } }
+        SheetKind.Agent -> OptionSheet("Agent", AGENTS, agent, onDismiss = { sheet = null }) { if (it != agent) { agent = it; wantModel = null; wantEffort = null } }
+        SheetKind.Model -> OptionSheet("Model", modelOptions(models), model, onDismiss = { sheet = null }) { wantModel = it }
+        SheetKind.Effort -> OptionSheet("Effort", effortOptions(modelInfo), effort.orEmpty(), onDismiss = { sheet = null }) { wantEffort = it.ifEmpty { null } }
         SheetKind.Window -> OptionSheet("Auto-compact at", WINDOWS, window ?: "auto", onDismiss = { sheet = null }) { window = it }
         SheetKind.Mode -> OptionSheet("Permissions", modesOf(agent), mode, onDismiss = { sheet = null }) { mode = it }
         SheetKind.Folder -> FolderSheet(api, start = folder, home = home, onDismiss = { sheet = null }) { browsed = it; picked = it }
         null -> {}
+    }
+}
+
+@Composable
+private fun FieldAction(glyph: String, label: String, onClick: () -> Unit) {
+    Row(Modifier.clip(CircleShape).pressable(onClick = onClick).padding(horizontal = 6.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Glyph(glyph, Relay.Rust, 18.dp)
+        Spacer(Modifier.width(8.dp))
+        Text(label, style = Type.small.copy(fontWeight = FontWeight.Medium, color = Relay.Rust))
     }
 }
 
