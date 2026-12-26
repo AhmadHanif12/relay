@@ -380,7 +380,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
 
       <AnimatePresence>
         {!pinned && firstPending < 0 && !finding && (
-          <motion.button key="jump" {...press} style={{ bottom: 96 + (plan ? 88 : 0) + (loops.length && Math.min(loops.length * 51, 152) + 6) }} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
+          <motion.button key="jump" {...press} style={{ bottom: 96 + (plan ? 88 : 0) + (loops.length && Math.min(loops.length * 51, 178) + 6) }} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
             className={cn('absolute left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]')}>
             <span className="rotate-180"><Icon.Up /></span>Jump to latest
@@ -1095,7 +1095,7 @@ function LoopBar({ loops, base, sid }: { loops: Loop[]; base: string; sid: strin
     try { await relay(base).loop(sid, l.id, what); } catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
   };
   return (
-    <ul className="mx-4 mb-1 flex max-h-[152px] flex-col divide-y divide-line overflow-y-auto rounded-2xl border border-line bg-surface px-3.5">
+    <ul className="mx-4 mb-1 flex max-h-[178px] flex-col divide-y divide-line overflow-y-auto rounded-2xl border border-line bg-surface px-3.5">
       {loops.map((l) => (
         <li key={l.id} className="flex min-h-[50px] shrink-0 items-center gap-1 text-[13px]">
           <div className="min-w-0 flex-1 py-1.5 leading-[1.4]">

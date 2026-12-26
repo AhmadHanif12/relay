@@ -306,15 +306,17 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     }
     val links = remember(uriHandler) { object : UriHandler { override fun openUri(uri: String) { localLink(uri)?.let { (p, r) -> preview(p, r) } ?: uriHandler.openUri(uri) } } }
 
-    /** Optimistic PATCH: show [optimistic] now, settle on the server's row, roll back + toast on error. */
+    var settingErr by remember { mutableStateOf<String?>(null) }
+    /** Optimistic PATCH: show [optimistic] now, settle on the server's row, roll back + toast on error (which the settings sheet would cover: said in it). */
     fun change(optimistic: (Session) -> Session, body: JsonObjectBuilder.() -> Unit) {
         val before = session ?: return
         session = optimistic(before)
+        settingErr = null
         haptic(HapticFeedbackType.TextHandleMove)
         scope.launch {
             try { session = api.patch(sessionId, buildJsonObject(body)) }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { session = before; flash(e.message ?: "Couldn't change settings") }
+            catch (e: Exception) { session = before; (e.message ?: "Couldn't change settings").let { if (settingsOpen) settingErr = it else flash(it) } }
         }
     }
     /** A permission mode the computer's Claude Code can't take from the phone (Plan in the desktop app): say so instead. */
@@ -578,7 +580,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (renaming && s != null) RenameSheet(s.label, onDismiss = { renaming = false }) { t ->
         change({ it.copy(title = t) }) { put("title", t) }
     }
-    if (settingsOpen && s != null) SettingsSheet(api, s, models, onDismiss = { settingsOpen = false }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
+    if (settingsOpen && s != null) SettingsSheet(api, s, models, settingErr, onDismiss = { settingsOpen = false; settingErr = null }, onRename = { settingsOpen = false; renaming = true }, onModel = ::pickModel, onEffort = { e -> change({ it.copy(effort = e) }) { put("effort", e) } },
         onSpeed = { v -> change({ it.copy(speed = v) }) { put("speed", v) } },
         onMode = { m -> pickMode(m); if (m in s.bridge?.lacks.orEmpty()) settingsOpen = false },
         onWindow = { w -> change({ it.copy(compactWindow = w) }) { put("compact_window", w) } },
@@ -595,7 +597,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
-    api: RelayApi, s: Session, models: List<ModelInfo>, onDismiss: () -> Unit, onRename: () -> Unit,
+    api: RelayApi, s: Session, models: List<ModelInfo>, error: String?, onDismiss: () -> Unit, onRename: () -> Unit,
     onModel: (String) -> Unit, onEffort: (String?) -> Unit, onSpeed: (String?) -> Unit, onMode: (String) -> Unit, onWindow: (String) -> Unit,
     onChanges: () -> Unit, onSecond: () -> Unit, onPreview: () -> Unit, onCompact: () -> Unit,
 ) {
@@ -619,6 +621,7 @@ private fun SettingsSheet(
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Session settings", style = Type.sheetTitle, color = Relay.Ink, modifier = Modifier.padding(bottom = 4.dp))
+            error?.let { Text("That didn't change: $it", style = Type.small.copy(color = Relay.Bad)) }
             Column(Modifier.fillMaxWidth().card()) { PickerRow("Name", s.label.take(28) + if (s.label.length > 28) "…" else "", null, onRename) }
             Column(Modifier.fillMaxWidth().card()) {
                 PickerRow("Model", info?.displayName ?: modelLabel(s.model), null) { sub = "model" }
@@ -848,7 +851,7 @@ private fun LoopBar(loops: List<Loop>, onAct: suspend (Loop, String) -> Unit) {
     var busy by remember { mutableStateOf(false) }
     val now by produceState(System.currentTimeMillis()) { while (true) { delay(30_000); value = System.currentTimeMillis() } }
     fun act(l: Loop, what: String) { if (!busy) { busy = true; scope.launch { try { onAct(l, what) } finally { busy = false } } } }
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().heightIn(max = 182.dp).verticalScroll(rememberScrollState())
         .padding(start = 14.dp, end = 6.dp)) {
         loops.forEach { l ->
             Row(Modifier.fillMaxWidth().heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically) {
