@@ -18,7 +18,11 @@ export type Session = {
   plan?: { content: string; status: string; id?: string }[] | null; // GET /sessions/:id: the task list to pin, if any
   bg?: number; // list rows: background tasks (workflows, agents, commands) still running after the reply
   wf?: number; // of those, workflows
+  loops?: Loop[]; // what goes on by itself; missing = older server
 };
+/** Work that goes on by itself: a self-paced loop, a scheduled job, or Codex's goal. at: its next run, once known; held: paused by Relay for a moment. */
+export type Loop = { id: string; kind: 'wakeup' | 'cron' | 'goal'; text: string; every?: string; at?: number; held?: boolean;
+  state: 'waiting' | 'working' | 'paused' | 'blocked' | 'limited' | 'stopping' };
 /** A Claude Code or Codex session started outside Relay (terminal, desktop app). agent: missing = Claude, or an older server. */
 export type Outside = { id: string; agent?: Agent; title: string; cwd: string; source: string; updated_at: number; snippet?: string | null; open_in?: string | null };
 export type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string };
@@ -120,6 +124,8 @@ export const relay = (base: string) => {
     remove: (id: string) => r(`/api/sessions/${id}`, undefined, 'DELETE'),
     tasks: (id: string) => r<Task[]>(`/api/sessions/${id}/tasks`),
     /** Older history: drawable events before seq; `before` is the next cursor, 0 = start reached. */
+    /** Ends one of the session's loops, scheduled jobs or its goal; only a goal can be paused. */
+    loop: (id: string, loop: string, what: 'stop' | 'pause' | 'resume') => r(`/api/sessions/${id}/loops/${loop}/${what}`, {}),
     events: (id: string, before: number, limit = 150) => r<{ events: any[]; before: number }>(`/api/sessions/${id}/events?before=${before}&limit=${limit}`),
     taskOutput: (id: string, tid: string) => r<TaskOutput>(`/api/sessions/${id}/tasks/${tid}/output`),
     stopTask: (id: string, tid: string) => r(`/api/sessions/${id}/tasks/${tid}/stop`, {}),

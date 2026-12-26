@@ -13,16 +13,17 @@ import { WebSocketServer, type WebSocket } from 'ws';
 process.env.RELAY_DATA = mkdtempSync(join(tmpdir(), 'relay-turns-'));
 process.env.CODEX_BIN = 'false';
 const codex = await import('./codex.ts');
-const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, noteForAgent, RANK, bgTasks, stopTask, stopLostTasks } = await import('./runner.ts');
+const { applySettings, answerApproval, resumeCutOff, sendPrompt, interrupt, btw, emit, noteForAgent, subscribeNotices, RANK, bgTasks, stopTask, stopLostTasks } = await import('./runner.ts');
 const { sessions, events, db } = await import('./db.ts');
 const limit = await import('./limit.ts');
+const loops = await import('./loops.ts');
 const { promptsOf } = await import('./rewind.ts');
 const { tasksOf } = await import('./tasks.ts');
 const { busySessions } = await import('./drain.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
 
 type Turn = { id: string; shown?: string; status: string; items: any[]; completedAt?: number };
-type FakeThread = { id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string; command?: string }[]; settings?: any; asking?: string };
+type FakeThread = { goal?: { objective: string; status: string }; id: string; sessionId: string; parentThreadId: string | null; turns: Turn[]; terminals: { itemId: string; processId: string; command?: string }[]; settings?: any; asking?: string };
 /** Behaves as Codex 0.179 did when tried: a turn can't be stopped before it began, an interrupt leaves commands and sub-agents running. */
 class Fake {
   threads = new Map<string, FakeThread>();
@@ -53,6 +54,14 @@ class Fake {
     const turn = this.running(t)!;
     turn.status = status; turn.completedAt = Math.floor(Date.now() / 1000);
     this.say('turn/completed', { threadId: t.id, turn: { ...turn, id: turn.shown ?? turn.id } });
+    this.goalTurn(t);
+  }
+  goalSays(t: FakeThread) { this.say('thread/goal/updated', { threadId: t.id, turnId: null, goal: t.goal }); }
+  goalTurn(t: FakeThread) {
+    if (t.goal?.status !== 'active' || this.running(t)) return;
+    const turn: Turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    t.turns.push(turn);
+    this.say('turn/started', { threadId: t.id, turn: { id: turn.id } });
   }
   ask(t: FakeThread, itemId: string) { this.sock!.send(JSON.stringify({ id: `ask-${itemId}`, method: 'item/commandExecution/requestApproval', params: { threadId: t.id, itemId, command: 'x' } })); t.asking = `ask-${itemId}`; }
   command(t: FakeThread, id: string) {
@@ -105,6 +114,15 @@ class Fake {
         this.say('item/completed', { threadId: t!.id, turnId: '', item: { id: x.itemId, type: 'commandExecution', command: 'sleep 99', status: 'failed', exitCode: -1 } });
         return { terminated: true };
       }
+      // A goal's turns follow each other by themselves, with no message in them; paused, the running one is the last.
+      case 'thread/goal/set': {
+        const had = t!.goal;
+        t!.goal = { objective: p.objective ?? had?.objective, status: p.status };
+        this.goalSays(t!);
+        this.goalTurn(t!);
+        return { goal: t!.goal };
+      }
+      case 'thread/goal/clear': t!.goal = undefined; this.say('thread/goal/cleared', { threadId: t!.id }); return { cleared: true };
       case 'thread/sample': {
         if (t!.turns.at(-1)?.id !== p.expectedTurnId) throw new Error('sample source turn must be the latest finished turn');
         const text = this.samples.shift(); if (text === undefined) throw new Error('usage limit'); return { text };
@@ -290,7 +308,7 @@ it('/review is Codex\'s own: its result is the answer, and Stop ends it with its
 
   await codex.send(id, '/review  is it\nfast?', []);
   assert.deepEqual(reviews(thread)[1], { type: 'custom', instructions: 'is it\nfast?' });
-  assert.deepEqual((await codex.commands(tmpdir())).map((c) => [c.name, c.builtin]), [['compact', true], ['review', true]]);
+  assert.deepEqual((await codex.commands(tmpdir())).map((c) => [c.name, c.builtin]), [['compact', true], ['review', true], ['goal', true]]);
   fake.command(thread, 'r1');
   await until('its command', () => data(id, 'assistant').some((d) => d.message.content[0].id === 'r1'));
   await codex.interrupt(id);
@@ -775,6 +793,136 @@ it('a rename reaches Codex, now or when it next loads the thread', async () => {
   await sent;
   assert.equal(sessions.get(id)!.title, 'phone');
   assert.equal(named().length, 2, 'following a name sends none back');
+});
+
+const goalOf = (id: string) => loops.shown(id)[0];
+it('/goal: turn after turn with one word to the phone at the end; pause, resume and clear', async () => {
+  const { id, thread } = session(), told: any[] = [], off = subscribeNotices((n) => n.sessionId === id && told.push(n));
+  sendPrompt(id, '/goal make the tests pass');
+  await until('its first turn', () => fake.running(thread));
+  await until('shown', () => goalOf(id)?.state === 'working');
+  assert.equal(starts(thread).length, 0, 'not a message to the model');
+  assert.equal(goalOf(id).text, 'make the tests pass');
+  for (let i = 1; i < 4; i++) { fake.end(thread); await until('the next', () => data(id, 'result').length === i && codex.isWorking(id)); }
+  assert.equal(told.length, 0);
+  assert.match(said(id), /Goes on with the goal: make the tests pass/);
+  assert.equal(await loops.act(id, 'goal', 'pause'), null);
+  fake.end(thread);
+  await until('paused', () => sessions.get(id)!.status === 'idle');
+  assert.equal(goalOf(id).state, 'paused');
+  sendPrompt(id, '/goal resume');
+  await until('on again', () => goalOf(id).state === 'working' && codex.isWorking(id));
+  told.length = 0;
+  thread.goal!.status = 'complete'; fake.goalSays(thread); fake.end(thread);
+  await until('done', () => sessions.get(id)!.status === 'idle' && told.length);
+  assert.deepEqual([loops.shown(id), told.length], [[], 1]);
+  sendPrompt(id, '/goal pause');
+  await until('said so', () => /There is no goal to pause/.test(said(id)) && sessions.get(id)!.status === 'idle');
+  sendPrompt(id, '/goal another');
+  await until('set', () => codex.isWorking(id) && goalOf(id));
+  assert.equal(await loops.act(id, 'goal', 'stop'), null);
+  await until('stopped', () => sessions.get(id)!.status === 'idle');
+  assert.deepEqual([loops.shown(id), thread.goal, fake.running(thread)], [[], undefined, undefined]);
+  assert.deepEqual(promptsOf(id), [], 'nothing of it in the history to rewind to');
+  off();
+});
+
+it('Stop pauses the goal before the turn, so the next one never starts', async () => {
+  const { id, thread } = session();
+  await codex.send(id, '/goal x', []);
+  await interrupt(id);
+  await sleep(50);
+  assert.deepEqual([goalOf(id).state, fake.running(thread), sessions.get(id)!.status], ['paused', undefined, 'idle']);
+  assert.match(said(id), /Stopped, and the goal is paused/);
+});
+
+it('a goal with a command left from an earlier turn: Stop pauses the goal and leaves the command, which has its own Stop', async () => {
+  const { id, thread } = session();
+  await codex.send(id, '/goal x', []);
+  fake.command(thread, `bg-${id}`);
+  await until('its command', () => data(id, 'assistant').length);
+  fake.end(thread);
+  await until('the next turn', () => data(id, 'result').length === 1 && codex.isWorking(id));
+  assert.equal(bgTasks(id), 1);
+  await interrupt(id);
+  await until('idle', () => sessions.get(id)!.status === 'idle');
+  assert.deepEqual([goalOf(id).state, bgTasks(id), thread.terminals.length], ['paused', 1, 1]);
+  await stopTask(id, `bg-${id}`);
+  assert.deepEqual([goalOf(id).state, bgTasks(id), thread.terminals.length], ['paused', 0, 0]);
+});
+
+it('/compact and /review get their turn between those of a goal, which then goes on', async () => {
+  const { id, thread } = session();
+  await codex.send(id, '/goal x', []);
+  await codex.send(id, '/compact', []);
+  await codex.send(id, '/review', []);
+  assert.deepEqual([goalOf(id).state, goalOf(id).held], ['paused', true]);
+  const goalTurns = thread.turns.length;
+  fake.end(thread);
+  await until('compacting', () => fake.calls.some((c) => c.method === 'thread/compact/start' && c.params.threadId === thread.id) && fake.running(thread) && codex.isWorking(id));
+  fake.end(thread);
+  await until('reviewing', () => reviews(thread).length === 1 && codex.isWorking(id));
+  assert.equal(thread.turns.length, goalTurns + 2);
+  fake.end(thread);
+  await until('the goal again', () => goalOf(id).state === 'working' && codex.isWorking(id) && thread.turns.length === goalTurns + 3);
+  assert.equal(goalOf(id).held, undefined);
+  // One that fails to start doesn't leave it paused.
+  await codex.send(id, '/compact', []);
+  const real = fake.handle.bind(fake);
+  fake.handle = (m, p) => { if (m === 'thread/compact/start') throw new Error('no'); return real(m, p); };
+  fake.end(thread);
+  await until('the goal goes on', () => goalOf(id).state === 'working' && codex.isWorking(id));
+  fake.handle = real;
+  await interrupt(id);
+});
+
+it('an update waits for the running turn, not the goal; the new version sets it going again', async () => {
+  const { id, thread } = session();
+  await codex.send(id, '/goal x', []);
+  loops.holdGoals();
+  await until('held', () => goalOf(id).state === 'paused');
+  fake.end(thread);
+  await until('idle', () => sessions.get(id)!.status === 'idle');
+  await sleep(30);
+  assert.equal(fake.running(thread), undefined);
+  loops.start([], 1e9);
+  await until('on again', () => goalOf(id).state === 'working' && codex.isWorking(id));
+  await interrupt(id);
+});
+
+it('a restart in the middle of a goal: the chat says it goes on, and a live turn never shows as idle', async () => {
+  const { id, thread } = cutOff([]);
+  loops.goal(id, { objective: 'x', status: 'active' });
+  thread.goal = { objective: 'x', status: 'active' };
+  thread.turns.push({ id: `cut-${id}`, status: 'interrupted', items: [] });
+  const real = fake.handle.bind(fake);
+  fake.handle = (m, p) => { // its next turn starts once the restart's look at the last one is over
+    const r = real(m, p);
+    if (m === 'thread/turns/list' && p.threadId === thread.id) setTimeout(() => fake.goalTurn(thread), 1);
+    return r;
+  };
+  await resumeCutOff([id]);
+  await until('running', () => codex.isWorking(id));
+  fake.handle = real;
+  await sleep(20);
+  assert.equal(sessions.get(id)!.status, 'running');
+  assert.match(said(id), /Codex goes on with the goal/);
+  assert.doesNotMatch(said(id), /Send a message to carry on/);
+  await interrupt(id);
+});
+
+it('a goal that stops at a limit between turns is told, and goes on when Relay carries on after it', async () => {
+  const { id, thread } = session(), told: any[] = [], off = subscribeNotices((n) => n.sessionId === id && told.push(n));
+  sessions.update(id, { status: 'idle' });
+  await codex.loadThread(sessions.get(id)!);
+  loops.goal(id, { objective: 'x', status: 'active' });
+  loops.goal(id, { objective: 'x', status: 'usageLimited' });
+  assert.deepEqual([goalOf(id).state, told.length], ['limited', 1]);
+  thread.goal = { objective: 'x', status: 'usageLimited' };
+  loops.limitOver(id);
+  await until('on again', () => goalOf(id).state === 'working' && codex.isWorking(id));
+  await interrupt(id);
+  off();
 });
 
 it('stopped along with Codex: turns are cut short, and stay marked running for the next Relay to tell', async () => {

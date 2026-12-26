@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AnimatePresence, motion } from 'motion/react';
-import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, speedLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
+import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, speedLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Loop, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
 import { Markdown } from '@/components/markdown';
@@ -193,6 +193,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
   const [rewindList, setRewindList] = useState(false); // /rewind: pick the prompt from a list, no scrolling back
   const lastStatus = mine ? [...events].reverse().find((e) => e.type === 'relay_status')?.data.status : undefined;
   const running = (lastStatus ?? session?.status) === 'running';
+  const loops = useMemo(() => (mine ? (events.findLast((e) => e.type === 'relay_loops')?.data.loops as Loop[] | undefined) ?? session?.loops ?? [] : []), [events, mine, session?.loops]);
   const plan = useMemo(() => (mine ? livePlan(events, session?.plan) : null), [events, mine, session?.plan]);
   const compacting = running && mine && [...events].reverse().find((e) => e.type === 'relay_compact')?.data.state === 'running';
   // Suggested next prompt: the latest one, until the user sends something.
@@ -366,9 +367,9 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
 
       <AnimatePresence>
         {!pinned && firstPending < 0 && !finding && (
-          <motion.button key="jump" {...press} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
+          <motion.button key="jump" {...press} style={{ bottom: 96 + (plan ? 88 : 0) + (loops.length && Math.min(loops.length * 51, 152) + 6) }} onClick={() => { pinnedRef.current = true; setPinned(true); toBottom(true); }}
             initial={{ opacity: 0, y: 16, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 16, scale: 0.9 }}
-            className={cn('absolute left-1/2 z-10 -ml-[70px]', plan ? 'bottom-[184px]' : 'bottom-24', ' flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]')}>
+            className={cn('absolute left-1/2 z-10 -ml-[70px] flex h-10 w-[140px] items-center justify-center gap-1.5 rounded-full bg-ink text-[13px] font-medium text-ivory shadow-[0_6px_20px_rgb(var(--shadow-color)/.2)]')}>
             <span className="rotate-180"><Icon.Up /></span>Jump to latest
           </motion.button>
         )}
@@ -387,6 +388,7 @@ function ChatView({ m, id }: { m: Machine; id: string }) {
       <AnimatePresence>
         {agents.length > 0 && <AgentsPill key="agents" agents={agents} onClick={() => { setTaskId(agents.length === 1 ? agents[0].id : null); setTasksOpen(true); }} />}
       </AnimatePresence>
+      {loops.length > 0 && <LoopBar loops={loops} base={base} sid={id} />}
       {plan && <PlanBar steps={plan} />}
       {session?.open_in && <p className="mx-4 mb-1 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-amber">
         This chat is also open in the {session.open_in} on your computer. It won't see messages sent from here, so close it there first{session.open_in === 'desktop app' ? ' (quit the app, then reopen it to continue there).' : '.'}</p>}
@@ -1059,6 +1061,39 @@ function PlanBar({ steps }: { steps: Step[] }) {
         </ol>
       )}
     </div>
+  );
+}
+
+const LOOP = { wakeup: 'Loop', cron: 'Scheduled', goal: 'Goal' };
+/** What it's doing, or when it runs next. */
+function loopNow(l: Loop, now = Date.now()) {
+  if (l.state === 'working') return 'Working now';
+  if (l.state === 'stopping') return 'Stopping…';
+  if (l.state === 'paused') return l.held ? 'Paused for a moment' : 'Paused';
+  if (l.state === 'blocked') return "Can't get further by itself";
+  if (l.state === 'limited') return l.at ? `Waits for the usage limit, until ${clock(l.at)}` : 'Stopped at a limit';
+  return [l.every, l.at && l.at > now && `next run ${clock(l.at)}`].filter(Boolean).join(' · ') || 'Runs again soon';
+}
+/** What goes on by itself, pinned above the composer: each with its own Stop, a goal with Pause too. */
+function LoopBar({ loops, base, sid }: { loops: Loop[]; base: string; sid: string }) {
+  const [busy, setBusy] = useState(false);
+  const act = async (l: Loop, what: 'stop' | 'pause' | 'resume') => {
+    buzz(10); setBusy(true);
+    try { await relay(base).loop(sid, l.id, what); } catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
+  };
+  return (
+    <ul className="mx-4 mb-1 flex max-h-[152px] flex-col divide-y divide-line overflow-y-auto rounded-2xl border border-line bg-surface px-3.5">
+      {loops.map((l) => (
+        <li key={l.id} className="flex min-h-[50px] shrink-0 items-center gap-1 text-[13px]">
+          <div className="min-w-0 flex-1 py-1.5 leading-[1.4]">
+            <p className="truncate text-body"><span className="mr-2 font-semibold text-ink">{LOOP[l.kind]}</span>{l.text}</p>
+            <p className={cn('truncate text-[12px]', l.state === 'working' || l.state === 'blocked' || l.state === 'limited' ? 'text-amber' : 'text-muted')}>{loopNow(l)}</p>
+          </div>
+          {l.kind === 'goal' && <button disabled={busy} onClick={() => act(l, l.state === 'working' ? 'pause' : 'resume')} className="h-11 shrink-0 px-2.5 font-medium text-ink disabled:opacity-40">{l.state === 'working' ? 'Pause' : 'Resume'}</button>}
+          <button disabled={busy || l.state === 'stopping'} aria-label={`Stop ${LOOP[l.kind].toLowerCase()}: ${l.text}`} onClick={() => act(l, 'stop')} className="-mr-2 h-11 shrink-0 px-2.5 font-medium text-bad disabled:opacity-40">Stop</button>
+        </li>
+      ))}
+    </ul>
   );
 }
 

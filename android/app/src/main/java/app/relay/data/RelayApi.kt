@@ -155,6 +155,8 @@ class RelayApi private constructor(val base: String) {
     /** Carry on by itself once the plan limit (the relay_limit event at [seq]) resets, or not after all. */
     suspend fun continueAtReset(id: String, seq: Long) { call("/api/sessions/$id/limit/$seq", empty) }
     suspend fun cancelContinue(id: String) { call("/api/sessions/$id/limit", null, "DELETE") }
+    /** [what]: stop | pause | resume, for one of what goes on by itself; only a goal can be paused. */
+    suspend fun loop(id: String, loop: String, what: String) { call("/api/sessions/$id/loops/$loop/$what", empty) }
     /** Puts the session's resume command on the computer's clipboard too. */
     suspend fun copyResume(id: String) { call("/api/sessions/$id/copy-resume", empty) }
     suspend fun archive(id: String) { call("/api/sessions/$id/archive", empty) }

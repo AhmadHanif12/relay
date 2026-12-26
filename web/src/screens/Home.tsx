@@ -3,7 +3,7 @@ import { useQueries, useQueryClient, type UseQueryResult } from '@tanstack/react
 import { AnimatePresence, motion, useAnimate } from 'motion/react';
 import { toast } from 'sonner';
 import { create } from 'zustand';
-import { relay, useHome, useModels, modelLabel, type Outside, type Session, bridgeWhere } from '@/api';
+import { relay, useHome, useModels, modelLabel, type Loop, type Outside, type Session, bridgeWhere } from '@/api';
 import { useMachines, useInfo, machineName, type Machine } from '@/machines';
 import { ago, baseName, cn, tilde } from '@/lib/utils';
 import { PullToRefresh, Sheet, Skeleton, press, spring, soft, buzz } from '@/motion';
@@ -323,6 +323,9 @@ const RowSkeleton = () => (
 
 const ACTIONS_W = 304;
 
+/** It goes on by itself (or its goal waits for the user), though nothing runs right now. */
+const loopMark = (l: Loop) => (l.kind !== 'goal' ? (l.kind === 'wakeup' ? 'Loop, runs again by itself' : 'Runs on a schedule') : l.state === 'working' ? 'Working on a goal…' : l.state === 'paused' ? 'Goal paused' : 'Goal stopped');
+
 function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder }, child }: { s: Session; c: Ctx; child?: boolean }) {
   const models = useModels(m.url);
   const run = s.status === 'running' || (s.bg ?? 0) > 0;
@@ -369,6 +372,7 @@ function Row({ s, c: { m, home, onStop, onArchive, onDelete, onRename, folder },
             : s.wf ? <span className="text-[12.5px] text-amber">{s.wf === 1 ? 'Workflow running…' : `${s.wf} workflows running…`}</span>
             : s.status === 'running' ? <span className="text-[12.5px] text-amber">Working…</span>
             : run && <span className="text-[12.5px] text-amber">{s.bg === 1 ? 'Background task running…' : `${s.bg} background tasks running…`}</span>}
+          {!run && !!s.loops?.length && <span className="text-[12.5px] text-muted">{loopMark(s.loops[0])}</span>}
           {s.status === 'error' && <span className="text-[12.5px] text-bad">Stopped with an error</span>}
           {s.bridge && <span className="text-[12px] text-muted">{s.bridge.offline ? 'Waiting for' : 'Live in'} {bridgeWhere(s.bridge)}{s.bridge.oldMod && <span className="text-amber"> · old mod</span>}</span>}
         </div>

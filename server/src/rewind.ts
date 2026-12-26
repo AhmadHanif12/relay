@@ -17,7 +17,7 @@ const fail = (statusCode: number, msg: string): never => { throw Object.assign(n
 const q = {
   prompts: db.prepare(`SELECT seq, json FROM events WHERE session_id = ? AND type = 'relay_prompt' AND seq >= ? ORDER BY seq`),
   pending: db.prepare(`SELECT r.json FROM events r WHERE r.session_id = ? AND r.type = 'relay_rewind'
-    AND NOT EXISTS (SELECT 1 FROM events p WHERE p.session_id = r.session_id AND p.type = 'relay_prompt' AND p.seq > r.seq) ORDER BY r.seq DESC LIMIT 1`),
+    AND NOT EXISTS (SELECT 1 FROM events p WHERE p.session_id = r.session_id AND p.type IN ('relay_prompt', 'assistant') AND p.seq > r.seq) ORDER BY r.seq DESC LIMIT 1`),
 };
 
 /** A rewind of Relay's own session not yet run: where its next CLI resumes (resumeSessionAt). */
@@ -173,7 +173,7 @@ const visiblePrompts = db.prepare(`SELECT seq, json FROM events WHERE session_id
 const LOCAL_COMMAND = /^\/(rename|compact|rewind|clear|model|effort|permissions|context|cost|usage|status|config|help|resume|exit|btw)\b/;
 export function promptsOf(sessionId: string): { seq: number; text: string; first: boolean }[] {
   const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
-  const review = sessions.get(sessionId)?.agent === 'codex' ? /^\/review(\s|$)/ : /^$/; // Codex's own review: no message in its history to go back to
+  const review = sessions.get(sessionId)?.agent === 'codex' ? /^\/(review|goal)(\s|$)/ : /^$/; // Codex's own review and goals: no message in its history to go back to
   return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? ''), first: i === 0 }))
     .filter((p) => !LOCAL_COMMAND.test(p.text.trim()) && !review.test(p.text.trim())).map((p) => ({ ...p, text: p.text.slice(0, 300) })).reverse();
 }

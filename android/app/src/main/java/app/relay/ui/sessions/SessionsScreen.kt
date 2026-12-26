@@ -709,6 +709,7 @@ private fun SessionRow(
                 else if (s.wf > 0) Text(if (s.wf == 1) "Workflow running…" else "${s.wf} workflows running…", style = Type.small.copy(color = Relay.Amber))
                 else if (s.running) Text("Working…", style = Type.small.copy(color = Relay.Amber))
                 else if (s.bg > 0) Text(if (s.bg == 1) "Background task running…" else "${s.bg} background tasks running…", style = Type.small.copy(color = Relay.Amber))
+                else s.loops.firstOrNull()?.let { Text(it.mark, style = Type.small) }
                 if (s.status == "error") Text("Stopped with an error", style = Type.small.copy(color = Relay.Bad))
                 s.bridge?.let { Text((if (it.offline) "Waiting for " else "Live in ") + it.where + (if (it.oldMod) " · old mod" else ""), style = Type.small.copy(fontSize = 12.sp, color = Relay.Muted)) }
             }

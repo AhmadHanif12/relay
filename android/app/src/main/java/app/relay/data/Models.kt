@@ -34,6 +34,7 @@ data class Session(
     val wf: Int = 0,                         // of those, workflows
     val bridge: Bridge? = null,              // open on the computer with Relay's mod connected: prompts sent here run there
     val plan: List<Step>? = null,            // GET /api/sessions/:id: the task list to pin, if any (older than the loaded page)
+    val loops: List<Loop> = emptyList(),     // what goes on by itself; empty from an older server
     @SerialName("open_in") val openIn: String? = null, // "desktop app" | "terminal": also open there, that copy won't see these messages // the CLI's own session/thread id, for resuming in a terminal
     @kotlinx.serialization.Transient val machineId: String = "", // set client-side; identity is (machineId, id)
 ) {
@@ -45,6 +46,22 @@ data class Session(
     val waitingCount get() = (waiting as? JsonPrimitive)?.intOrNull ?: waitingIds?.size ?: 0
     /** Title with @mention tokens shown as plain @Title. */
     val label get() = plainMentions(title)
+}
+
+/** Work that goes on by itself: a self-paced loop (kind "wakeup"), a scheduled job ("cron") or Codex's goal ("goal").
+ *  [state]: waiting | working | paused | blocked | limited | stopping. [at]: its next run, once known; [every]: "Every 5 minutes";
+ *  [held]: paused by Relay for a moment, or its wakeup is Relay's to send. */
+@Serializable
+data class Loop(val id: String, val kind: String, val text: String = "", val every: String? = null, val at: Long? = null, val state: String = "waiting", val held: Boolean = false) {
+    val name get() = when (kind) { "goal" -> "Goal"; "wakeup" -> "Loop"; else -> "Scheduled" }
+    /** For the session list, while nothing runs. */
+    val mark get() = when {
+        kind == "wakeup" -> "Loop, runs again by itself"
+        kind != "goal" -> "Runs on a schedule"
+        state == "working" -> "Working on a goal…"
+        state == "paused" -> "Goal paused"
+        else -> "Goal stopped"
+    }
 }
 
 /** GET /api/apk: newest Android build on a machine; [url] is a signed /api/file link. */
@@ -372,6 +389,7 @@ data class ChatState(
     val hasOlder: Boolean = false,           // history before items[0] not loaded yet (see ChatStore.loadOlder)
     val suggestion: String? = null,          // predicted next prompt after the last turn; cleared by the next prompt
     val head: Int = 0,                       // items prepended by loadOlder; index - head is a stable row key
+    val loops: List<Loop>? = null,           // newest relay_loops loaded; null = none loaded
     val plan: List<Step>? = null,            // newest relay_plan loaded (empty = finished and moved on); null = none loaded
 )
 

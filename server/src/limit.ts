@@ -3,6 +3,7 @@
 // scheduled | cancelled | sent. The event log is the store: what's scheduled is read back from it after a restart.
 import { db, sessions } from './db.js';
 import { bridgeOf } from './bridge.js';
+import { limitOver } from './loops.js';
 import { rewinding } from './rewind.js';
 import { emit, notice, sendPrompt, syncOutside, waitingOn } from './runner.js';
 import { heldOnComputer } from './terminal.js';
@@ -84,6 +85,7 @@ export async function tick(now = Date.now()) {
     emit(id, 'relay_limit_set', { seq: d.seq, state: 'sent' }); // first: a crash in between must not send it twice
     try {
       sendPrompt(id, CONTINUE);
+      limitOver(id);
       sentHere.set(id, { again: !!d.again });
       tell(id, 'The usage limit has reset: carrying on');
     } catch (e) {

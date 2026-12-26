@@ -96,6 +96,8 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
 
     suspend fun interrupt(): Unit = api.interrupt(sessionId)
     suspend fun takeOver() { api.takeOver(sessionId); _state.update { it.copy(settingsBump = it.settingsBump + 1) } } // the banner goes at once
+    /** [what]: stop | pause | resume (a goal only). */
+    suspend fun loop(loopId: String, what: String): Unit = api.loop(sessionId, loopId, what)
     suspend fun cancelQueued(seq: Long): Unit = api.cancelQueued(sessionId, seq)
 
     /** Refetch which approvals the server still holds (after a reconnect, a new approval, or a 410). */
@@ -269,7 +271,7 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
         val running = status?.let { it == "running" } ?: fallbackRunning ?: false
         val items = toItems(events)
         val compacting = running && events.lastOrNull { it.type == "relay_compact" }?.data.obj.str("state") == "running"
-        _state.update { it.copy(items = items, plan = livePlan(events), running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
+        _state.update { it.copy(items = items, plan = livePlan(events), loops = liveLoops(events), running = running, compacting = compacting, head = if (prepended) it.head + items.size - it.items.size else it.head) }
     }
 
     private companion object {
@@ -446,6 +448,11 @@ internal fun livePlan(events: List<Event>): List<Step>? {
     }
     return null
 }
+
+/** The newest list of what goes on by itself (relay_loops: always the whole list); null if none loaded. */
+internal fun liveLoops(events: List<Event>): List<Loop>? =
+    (events.lastOrNull { it.type == "relay_loops" }?.data.obj?.get("loops") as? JsonArray)
+        ?.mapNotNull { runCatching { RelayApi.json.decodeFromJsonElement(Loop.serializer(), it) }.getOrNull() }
 
 /** Events -> chat rows. Port of web/src/screens/Chat.tsx `toItems`. */
 internal fun toItems(events: List<Event>): List<ChatItem> {

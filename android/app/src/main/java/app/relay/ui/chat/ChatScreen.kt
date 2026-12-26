@@ -85,6 +85,7 @@ import app.relay.data.PromptRef
 import app.relay.data.DETACHED
 import app.relay.data.ContextUsage
 import app.relay.data.PlanUsage
+import app.relay.data.Loop
 import app.relay.data.Step
 import app.relay.data.UsageWindow
 import app.relay.data.agentName
@@ -487,6 +488,9 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             exit = shrinkVertically(Motion.snappy()) + fadeOut(Motion.snappy())) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { AgentsPill(agents) { openTask(agents.singleOrNull()?.id) } }
         }
+        (state.loops ?: session?.loops)?.takeIf { it.isNotEmpty() }?.let { l ->
+            LoopBar(l) { loop, what -> runCatching { store.loop(loop.id, what) }.onFailure { e -> flash(e.message ?: "Couldn't change it") } }
+        }
         (state.plan ?: session?.plan)?.takeIf { it.isNotEmpty() }?.let { PlanBar(it) }
         // A Stop on the computer holds the phone's prompts until someone types there; nobody there: take it over.
         // Also an older mod there: taken over while idle, it loads the new one when opened there again.
@@ -835,6 +839,50 @@ private fun ItemView(api: RelayApi, it: ChatItem, fresh: Boolean, onOpen: (Strin
         is ChatItem.Next -> NextCard(it, modifier.entrance(fresh), onReply)
         is ChatItem.Limit -> LimitCard(it, modifier.entrance(fresh), onLimit)
     }
+}
+
+/** What goes on by itself, pinned above the composer: each with its own Stop, a goal with Pause too. */
+@Composable
+private fun LoopBar(loops: List<Loop>, onAct: suspend (Loop, String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    val now by produceState(System.currentTimeMillis()) { while (true) { delay(30_000); value = System.currentTimeMillis() } }
+    fun act(l: Loop, what: String) { if (!busy) { busy = true; scope.launch { try { onAct(l, what) } finally { busy = false } } } }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().card().heightIn(max = 160.dp).verticalScroll(rememberScrollState())
+        .padding(start = 14.dp, end = 6.dp)) {
+        loops.forEach { l ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(l.name, fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Relay.Ink)
+                        Spacer(Modifier.width(8.dp))
+                        Text(l.text, fontFamily = Inter, fontSize = 13.sp, color = Relay.Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text(loopNow(l, now), style = Type.small.copy(fontSize = 12.sp, color = if (l.state in setOf("working", "blocked", "limited")) Relay.Amber else Relay.Muted),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (l.kind == "goal") LoopAction(if (l.state == "working") "Pause" else "Resume", Relay.Ink, !busy) { act(l, if (l.state == "working") "pause" else "resume") }
+                LoopAction("Stop", Relay.Bad, !busy && l.state != "stopping") { act(l, "stop") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoopAction(text: String, color: Color, enabled: Boolean, onClick: () -> Unit) {
+    Box(Modifier.heightIn(min = 44.dp).clip(CircleShape).pressable(enabled = enabled, onClick = onClick).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+        Text(text, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = if (enabled) color else Relay.Muted)
+    }
+}
+
+/** What it's doing, or when it runs next. */
+private fun loopNow(l: Loop, now: Long): String = when (l.state) {
+    "working" -> "Working now"
+    "stopping" -> "Stopping…"
+    "paused" -> if (l.held) "Paused for a moment" else "Paused"
+    "blocked" -> "Can't get further by itself"
+    "limited" -> l.at?.let { "Waits for the usage limit, until ${clock(it)}" } ?: "Stopped at a limit"
+    else -> listOfNotNull(l.every, l.at?.takeIf { it > now }?.let { "next run ${clock(it)}" }).joinToString(" · ").ifEmpty { "Runs again soon" }
 }
 
 /** The task list, pinned above the composer and live: one line (progress + the step under way), tap for every step. */

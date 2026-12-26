@@ -2,6 +2,7 @@ package app.relay.data
 
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ReducerTest {
@@ -313,5 +314,15 @@ class ReducerTest {
         assertEquals(listOf(ChatItem.User("a", seq = 1), ChatItem.Note("Rewound on your computer · 2 files restored")), toItems(listOf(
             ev(1, "relay_prompt", """{"text":"a"}"""),
             ev(3, "relay_rewind", """{"from":2,"text":"b","on":"computer","files":["x","y"]}"""))))
+    }
+
+    @Test fun `the newest list of loops counts, unknown fields and all`() {
+        val events = listOf(
+            ev(1, "relay_loops", """{"loops":[{"id":"wakeup","kind":"wakeup","text":"watch CI","at":5,"state":"waiting","prompt":"/loop watch CI"}]}"""),
+            ev(2, "relay_loops", """{"loops":[{"id":"goal","kind":"goal","text":"ship","state":"paused","held":true}]}"""),
+        )
+        assertEquals(listOf(Loop("goal", "goal", "ship", state = "paused", held = true)), liveLoops(events))
+        assertEquals("Goal paused", liveLoops(events)!!.first().mark)
+        assertNull(liveLoops(emptyList()))
     }
 }

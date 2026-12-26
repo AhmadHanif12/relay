@@ -18,6 +18,7 @@ import * as codex from './codex.js';
 import { elicitCard, type Elicit, type Reply } from './elicit.js';
 import * as bridge from './bridge.js';
 import * as limit from './limit.js';
+import * as loops from './loops.js';
 
 // Symlink, not its target: Claude Code auto-updates swap the target.
 export const CLAUDE = process.env.CLAUDE_BIN ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -47,6 +48,7 @@ export function emit(sessionId: string, type: string, data: unknown) {
   listeners.get(sessionId)?.forEach((fn) => fn(e));
   if (plan) emit(sessionId, 'relay_plan', { steps: plan.steps, n: plan.n });
   if (type === 'relay_limit') limit.hit(sessionId, e.seq, (data as { resetsAt: number }).resetsAt);
+  loops.after(sessionId, type, data, e.seq);
   return e;
 }
 
@@ -105,12 +107,17 @@ type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Ti
   told?: string; retrying?: boolean }; // what a hook said this turn; the chat already knows the API isn't answering
 const runners = new Map<string, Runner>();
 
+const idleOnes = () => [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length && !bgTasks(id));
+/** Whether one more CLI can start: 'free' = a slot is, 'evict' = an idle one would close for it. */
+export const roomFor = () => (runners.size < MAX_LIVE ? 'free' : idleOnes().length ? 'evict' : null);
 /** Frees a slot for one more live CLI: closes the longest-idle one, or refuses when all are busy. */
 function makeRoom() {
   if (runners.size < MAX_LIVE) return;
-  const idle = [...runners.keys()].filter((id) => sessions.get(id)?.status !== 'running' && !waitingOn(id).length && !bgTasks(id));
+  const idle = idleOnes();
   if (!idle.length) throw Object.assign(new Error(`${MAX_LIVE} sessions are already working. Wait for one to finish, or stop one.`), { statusCode: 429 });
-  idle.sort((a, b) => (sessions.get(a)?.updated_at ?? 0) - (sessions.get(b)?.updated_at ?? 0));
+  // One with something scheduled last, and then the one whose next run is furthest off: Relay starts it again for that (loops.ts).
+  const next = new Map(idle.map((id) => [id, loops.nextRun(id)]));
+  idle.sort((a, b) => (next.get(a) === next.get(b) ? 0 : next.get(b)! - next.get(a)!) || (sessions.get(a)?.updated_at ?? 0) - (sessions.get(b)?.updated_at ?? 0));
   stop(idle[0]);
 }
 
@@ -168,6 +175,8 @@ function start(sessionId: string): Runner {
       // Rewound from the phone and not run since: the conversation goes on from the kept point (rewind.ts).
       ...(s.sdk_session_id ? { resume: s.sdk_session_id, ...(at && { resumeSessionAt: at }) } : {}),
       enableFileCheckpointing: true, // backups of edited files, so a rewind can put them back
+      // What's scheduled in it, as each turn ends (loops.ts). session_crons: newer than the SDK's types.
+      hooks: { Stop: [{ hooks: [async (i) => { loops.seen(sessionId, (i as { session_crons?: unknown }).session_crons); return {}; }] }] },
     },
   });
   const r: Runner = { q, input };
@@ -180,6 +189,12 @@ async function pump(sessionId: string, r: Runner) {
   let inflight = ''; // streamed text of the assistant message not yet persisted
   try {
     for await (const m of r.q as AsyncIterable<SDKMessage>) {
+      // Only to know a turn a schedule started: never stored.
+      if ((m as { type: string }).type === 'command_lifecycle') {
+        const c = m as unknown as { state: string; wakeup_source?: string };
+        if (c.state === 'started' && c.wakeup_source && loops.fired(sessionId, c.wakeup_source)) void r.q.interrupt().catch(() => {});
+        continue;
+      }
       // A queued message runs as its own turn right after the previous result (e.g. one sent while compacting):
       // the session is busy again, so say so instead of looking idle until it finishes.
       const busy = m.type === 'stream_event' || m.type === 'assistant' || (m.type === 'system' && m.subtype === 'status' && m.status);
@@ -219,10 +234,11 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
+        const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
+        if (resetsAt) loops.limited(sessionId, resetsAt);
         turnEnded(sessionId, r.lastText ?? r.told, m.subtype !== 'success' || !!m.is_error);
         r.lastText = r.told = undefined; // the next turn's own, or none: never this one's again
         r.retrying = false;
-        const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
         if (resetsAt) emit(sessionId, 'relay_limit', { resetsAt });
         r.limited = false;
         closeWhenIdle(sessionId, r);
@@ -232,7 +248,8 @@ async function pump(sessionId: string, r: Runner) {
     emit(sessionId, 'relay_error', { message: String((err as Error)?.message ?? err) });
     setStatus(sessionId, 'error');
   } finally {
-    if (runners.get(sessionId) === r) runners.delete(sessionId);
+    clearTimeout(r.idleTimer);
+    if (runners.get(sessionId) === r) { runners.delete(sessionId); loops.closed(sessionId); }
     if (sessions.get(sessionId)?.status === 'running') setStatus(sessionId, 'idle');
   }
 }
@@ -332,8 +349,10 @@ function callDone(sessionId: string, c: Calls, id: string) {
 
 /** A turn finished (either agent): idle, tell the parent session, notify the phone. */
 export function turnEnded(sessionId: string, lastText: string | undefined, failed: boolean) {
+  const quiet = loops.quiet(sessionId, failed);
   turnChanges(sessionId);
   setStatus(sessionId, 'idle');
+  if (quiet) return;
   reportToParent(sessionId, lastText, failed);
   notice({ kind: 'done', sessionId, title: sessions.get(sessionId)?.title ?? 'Session', preview: (lastText ?? '').slice(0, 300), error: failed });
 }
@@ -387,6 +406,7 @@ export function syncOutside(sessionId: string): Promise<void> {
       const alias = ['opus', 'sonnet', 'haiku', 'fable'].find((a) => m.includes(a));
       if (alias && !String(sessions.get(sessionId)?.model ?? '').startsWith(alias)) sessions.update(sessionId, { model: alias });
       if (e.type === 'relay_title') takeTitle(sessionId, String(e.data.title));
+      else if (e.type === 'relay_wake') loops.fired(sessionId, e.data.source, e.data.prompt);
       else if (!isEcho(sessionId, e)) emit(sessionId, e.type, withImages(e));
     }
   })().catch(() => {}).finally(() => syncing.delete(sessionId));
@@ -458,23 +478,28 @@ export const bgWorkflows = (sessionId: string) =>
 
 /**
  * Closes the CLI after IDLE_CLOSE_MS without a turn, but never while a background task still runs in it: closing
- * would kill the task, and its result (which starts the next turn on its own) would never come. Checks again later.
+ * would kill the task, and its result (which starts the next turn on its own) would never come. Nor with something
+ * scheduled in it. Checks again later.
  */
 function closeWhenIdle(sessionId: string, r: Runner) {
   clearTimeout(r.idleTimer);
   r.idleTimer = setTimeout(() => {
     if (runners.get(sessionId) !== r) return;
-    if (bgTasks(sessionId)) closeWhenIdle(sessionId, r);
+    if (bgTasks(sessionId) || loops.nextRun(sessionId) < Infinity) closeWhenIdle(sessionId, r);
     else stop(sessionId);
   }, IDLE_CLOSE_MS);
 }
 
 function stop(sessionId: string) {
   const r = runners.get(sessionId);
+  if (!r) return;
   runners.delete(sessionId);
-  clearTimeout(r?.idleTimer);
-  r?.q.close();
+  clearTimeout(r.idleTimer);
+  r.q.close();
+  loops.closed(sessionId);
 }
+/** Starts the session's CLI with nothing to say, for the jobs it brings back (loops.ts). */
+export const wake = (sessionId: string) => closeWhenIdle(sessionId, runners.get(sessionId) ?? start(sessionId));
 
 // Pasted/picked images: saved under <data>/uploads so the event log stays small; events carry ids.
 export type Image = { id: string; media_type: string };
@@ -570,9 +595,13 @@ function codexGoesOn(id: string, { ok, cut, unsent, tries, error }: codex.LeftOv
     return [...(cut ? [{ text: RESUME, images: [], cid, typed: false }] : []),
       ...unsent.map((p) => ({ text: withFiles(p.from === 'user' ? withMentions(p.text, id) : p.text, p.files ?? []), images: p.images ?? [], cid: p.cid, typed: p.from === 'user' }))];
   }
+  if (!n && !error && loops.goalOn(id)) { // its own turn: Codex starts the next one by itself
+    emit(id, 'relay_error', { restart: true, message: 'Relay restarted while Codex was working on its goal, which stopped that turn. Codex goes on with the goal.' });
+    return [];
+  }
   emit(id, 'relay_error', { restart: true, message: ok ? `Relay restarted before Codex got ${them}. Send ${n === 1 ? 'it' : 'them'} again.`
     : `Relay restarted while Codex was working, which stopped it${tries ? ' again after it had carried on by itself, so it waits for you now' : ''}. ${error ? `${error} ` : ''}Send a message to carry on${n ? ` (${them} last did not run)` : ''}.` });
-  if (!ok) setStatus(id, 'idle');
+  if (!ok && !codex.isWorking(id)) setStatus(id, 'idle');
   return [];
 }
 
@@ -590,7 +619,7 @@ export async function resumeCutOff(ids: string[], send = sendPrompt) {
       continue;
     }
     const file = s.sdk_session_id ? await transcriptFile(s.sdk_session_id) : null;
-    const queued = file ? unsent(await readFile(file, 'utf8').catch(() => '')) : [];
+    const queued = file ? unsent(await readFile(file, 'utf8').catch(() => '')).filter((x) => !loops.isPrompt(id, x)) : [];
     emit(id, 'relay_error', { restart: true, message: `Relay restarted while Claude was working, which stopped it mid-turn. It carries on from there${queued.length ? `, then answers the ${queued.length === 1 ? 'message' : `${queued.length} messages`} you sent meanwhile` : ''}.` });
     try { send(id, [RESUME, ...queued].join('\n\n'), 'child', [], true); }
     catch (e) {
@@ -668,6 +697,7 @@ export async function removeTree(rootId: string): Promise<{ sessions: number; im
 
 export async function interrupt(sessionId: string) {
   limit.cancel(sessionId);
+  loops.stopped(sessionId);
   if (sessions.get(sessionId)?.agent === 'codex') return codex.interrupt(sessionId);
   await runners.get(sessionId)?.q.interrupt();
 }
@@ -1038,8 +1068,7 @@ export async function contextUsage(sessionId: string) {
     // Not while Claude Code on the computer holds it: a second CLI there writes into its transcript and ends its turn.
     const sdk = sessions.get(sessionId)?.sdk_session_id;
     if (!sdk || heldOnComputer(sdk)) return null;
-    r = start(sessionId);
-    r.idleTimer = setTimeout(() => stop(sessionId), IDLE_CLOSE_MS);
+    closeWhenIdle(sessionId, r = start(sessionId));
   }
   const q = r.q;
   const u = await q.getContextUsage({ detail: 'summary' });
@@ -1070,6 +1099,7 @@ export function handOver(sessionId: string) {
   if (!r) return false;
   runners.delete(sessionId);
   clearTimeout(r.idleTimer);
+  loops.closed(sessionId);
   if (sessions.get(sessionId)?.status !== 'running') { r.q.close(); return true; }
   // ponytail: an interrupt that never answers (a stuck CLI) is cut short after 3 s; the close kills it either way.
   void Promise.race([r.q.interrupt(), new Promise((ok) => setTimeout(ok, 3000))]).catch(() => {}).finally(() => r.q.close());

@@ -29,6 +29,7 @@ import { outsideSessions, openElsewhere, titleTranscript, heldOnComputer, heldWh
 import { commandsFor, modelList, planUsage } from './commands.js';
 import * as codex from './codex.js';
 import * as limit from './limit.js';
+import * as loops from './loops.js';
 import type { Agent } from './db.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -260,6 +261,13 @@ app.post('/api/bridge/taken', async (req, reply) => {
   bridge.taken(b.session!, b.id);
   return { ok: true };
 });
+app.post('/api/bridge/loop-ended', async (req, reply) => {
+  const b = (req.body ?? {}) as { session?: string; loop?: unknown; ok?: unknown; why?: unknown };
+  const s = sdkId(b.session) ? sessions.bySdk(b.session!) : undefined;
+  if (!s || typeof b.loop !== 'string') return reply.code(400).send({ error: 'session, loop' });
+  loops.endedThere(s.id, b.loop, b.ok === true, String(b.why ?? '').slice(0, 300));
+  return { ok: true };
+});
 app.post('/api/bridge/rewound', async (req) => {
   const b = (req.body ?? {}) as { id?: unknown; ok?: unknown; why?: unknown };
   bridge.rewound(String(b.id), { ok: b.ok === true, why: b.why ? String(b.why).slice(0, 300) : undefined });
@@ -468,7 +476,7 @@ app.get('/api/sessions', async () => {
       if ((t.status === 'running' || t.status === 'pending') && !out.some((f) => f.id === t.id || (t.toolUseId && f.toolUseId === t.toolUseId))) out.push(t as never);
     const bg = out ? out.length : bgTasks(s.id);
     const wf = out ? out.filter((t) => t.type === 'local_workflow').length : bgWorkflows(s.id);
-    return { ...s, parent_id: s.parent_id ?? up.get(s.id) ?? null, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id) };
+    return { ...s, parent_id: s.parent_id ?? up.get(s.id) ?? null, live, waiting: waitingOn(s.id).length, bg, wf, bridge: bridge.bridgeInfo(s.sdk_session_id), loops: loops.shown(s.id) };
   }));
 });
 
@@ -482,7 +490,7 @@ app.get('/api/sessions/:id', async (req, reply) => {
   const b = bridge.bridgeInfo(s.sdk_session_id);
   const open_in = !b && s.sdk_session_id ? (await openElsewhere()).get(s.sdk_session_id) ?? null : null;
   // resume: what continues it in a terminal here; null = can't.
-  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id), resume: resumeCommand(s, codex.SOCKET) };
+  return { ...s, live: isLive(s.id), waiting: waitingOn(s.id), open_in, bridge: b, plan: shownPlan(s.id), loops: loops.shown(s.id), resume: resumeCommand(s, codex.SOCKET) };
 });
 
 // "Continue on your computer": the resume command onto this computer's clipboard. Built here from the session, so the
@@ -579,9 +587,17 @@ app.delete('/api/sessions/:id/limit', async (req, reply) =>
   limit.cancel((req.params as { id: string }).id) ? { ok: true } : reply.code(409).send({ error: "It isn't scheduled anymore" }));
 app.post('/api/sessions/:id/interrupt', async (req) => {
   const { id } = req.params as { id: string };
-  if (!isLive(id) && bridge.interruptBridge(id)) { limit.cancel(id); return { ok: true }; }
+  if (!isLive(id) && bridge.interruptBridge(id)) { limit.cancel(id); loops.stopped(id); return { ok: true }; }
   await interrupt(id);
   return { ok: true };
+});
+// What goes on by itself (loops.ts): one of the session's loops, scheduled jobs or its goal. Only a goal pauses.
+app.post('/api/sessions/:id/loops/:loop/:what', async (req, reply) => {
+  const { id, loop, what } = req.params as { id: string; loop: string; what: string };
+  if (!['stop', 'pause', 'resume'].includes(what)) return reply.code(400).send({ error: 'stop, pause or resume' });
+  if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  const why = await loops.act(id, loop, what).catch((e: Error) => e.message);
+  return why ? reply.code(409).send({ error: why }) : { ok: true };
 });
 
 app.get('/api/sessions/:id/prompts', async (req, reply) => {
@@ -816,6 +832,7 @@ if (kept) { bridge.restoreWaiting(kept.waiting ?? []); restoreKept(kept.runner ?
 stopLostTasks();
 codex.restoreCards();
 limit.restore();
+loops.restore(cutOff);
 dropLost(new Set((kept?.waiting ?? []).flatMap((w) => [...(w.queue ?? []), ...(w.later ?? []), ...(w.held?.prompts ?? [])].flatMap((c) => (c.seq ? [c.seq] : [])))));
 const keep = keepSaving(KEPT);
 process.on('exit', keep);
@@ -840,7 +857,7 @@ if (SOCKET) {
 bridge.advertise(SOCKET ? { socket: SOCKET } : { port: (app.server.address() as AddressInfo).port });
 // Turns a restart cut off: told in their chats, and carried on (runner.ts). Before anything waits, so no new message is taken for one from before.
 // What waits for a plan limit's reset starts after that: a chat being picked up still looks idle.
-void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); void codex.regainAll(); });
+void resumeCutOff(cutOff).catch((err) => app.log.warn({ err }, 'resume after restart')).finally(() => { limit.start(); loops.start(cutOff); void codex.regainAll(); });
 ship.followAgain();
 watchForUpdate((m) => app.log.info(m));
 update.startUpdater((m) => app.log.warn(m));

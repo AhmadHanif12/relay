@@ -29,12 +29,12 @@ const turnSet = ($: EngineInterface, turnId: string | null) => update($, turn, s
 type Conf = { socket?: string; port?: number; token: string }
 type Cmd = { id: string; kind: 'prompt'; text: string } | { id: string; kind: 'interrupt' } | { id: string; kind: 'rename'; title: string }
   | { id: string; kind: 'rewind'; uuid: string; raw: string; dup: number } | { id: string; kind: 'mode'; mode: string }
-  | { id: string; kind: 'reload' }
+  | { id: string; kind: 'reload' } | { id: string; kind: 'endloop'; loop: string }
 type Answer = { decision: 'allow' | 'deny'; always?: boolean; message?: string; answers?: Record<string, string>; mode?: string }
 
 const SELF = 'relay-bridge'
 // Bumped with each local release: a session running an older load of this file is told to reload it.
-const BUILD = 7
+const BUILD = 8
 const MODE = { plugin: 'engine', key: 'mode' } as const
 // Looser to the right, as Relay ranks them.
 const RANK: Record<string, number> = { plan: 0, default: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 }
@@ -151,7 +151,7 @@ async function report($: EngineInterface, where: string, side = false) {
     away: await read($, away),
     ...(tell && { mode }),
     fromPhone: phones(), // a Relay restarted mid-turn learns who started it from here
-    v: 7, // runs "rename", "rewind", "mode", "reload" and slash commands; sends the desktop app's archive list; says how each prompt went
+    v: 8, // runs "rename", "rewind", "mode", "reload", "endloop" and slash commands; sends the desktop app's archive list; says how each prompt went
     build: BUILD,
     ...(side ? { now: true } : { delivering: [...my.delivering] }), // the loop's polls only: one at a time, in order
   })
@@ -266,6 +266,18 @@ async function run($: EngineInterface, cmd: Cmd) {
     my.stops++ // a phone prompt not in yet won't be
     const { turnId } = await turnNow($)
     if (turnId !== null) { my.stopping = true; await $.turn.abort({ turnId }) }
+    return
+  }
+  if (cmd.kind === 'endloop') {
+    // A loop or scheduled job stopped on the phone: Claude Code's own tools take it off, no turn needed. Which one: 'wakeup'
+    // is the self-paced loop, the rest are job ids.
+    let why = ''
+    const tool = cmd.loop === 'wakeup' ? { tool: 'ScheduleWakeup', stop: true, delaySeconds: 60, reason: 'Stopped from the phone', prompt: '', noop: true } : { tool: 'CronDelete', id: cmd.loop }
+    try {
+      const r = (await $.tool.call(tool as never)) as { deny?: string; isError?: boolean; text?: string } | undefined
+      if (r?.deny || r?.isError) why = r.deny || r.text || 'it was refused'
+    } catch (e) { why = String((e as Error)?.message ?? e) }
+    await call($, '/api/bridge/loop-ended', { session: await $.session.id(), loop: cmd.loop, ok: !why, why })
     return
   }
   spoke(true)

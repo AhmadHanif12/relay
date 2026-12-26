@@ -204,6 +204,8 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     try { o = JSON.parse(line); } catch { continue; }
     if (o.isSidechain || (notRelay && o.entrypoint?.startsWith('sdk'))) continue;
     const from = o.origin ?? o.attachment?.origin, typedThere = !!from?.kind && !(from.kind === 'plugin' && from.name === 'relay-bridge');
+    // A turn a schedule started there: the caller says so, and what it was told isn't something the user sent.
+    if (o.wakeupSource && o.type === 'user') { const c = o.message?.content; ev.push({ type: 'relay_wake', data: { source: o.wakeupSource, prompt: typeof c === 'string' ? c : promptText(c) ?? '' } }); continue; }
     // Renamed on the computer (/rename, the desktop app's rename): the caller retitles the session.
     if (o.type === 'custom-title') { if (o.customTitle) ev.push({ type: 'relay_title', data: { title: o.customTitle } }); continue; }
     if (o.type === 'system') {
@@ -245,7 +247,8 @@ export function transcriptEvents(raw: string, id: string, notRelay = false): Tra
     if (t !== null) ev.push({ type: 'relay_prompt', data: { text: t, from: 'user' }, ...(typedThere && { typedThere }),
       ...(imgs.length && { images: imgs.map((b: any) => ({ media_type: b.source.media_type, data: b.source.data })) }) });
     else if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) {
-      ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id } });
+      const plan = o.toolUseResult?.scheduledFor || o.toolUseResult?.humanSchedule || o.toolUseResult?.endedLoopWakeup; // for loops.ts
+      ev.push({ type: 'user', data: { type: 'user', message: o.message, parent_tool_use_id: null, session_id: id, ...(plan && { tool_use_result: o.toolUseResult }) } });
       // An agent, a command sent to the background or a Monitor: running (in the tasks sheet, Home, its card) until its task-notification.
       const r = o.toolUseResult, use = c.find((b: any) => b?.type === 'tool_result')?.tool_use_id;
       const bg = r?.status === 'async_launched' && r.agentId ? { task_id: r.agentId, description: r.description ?? calls.get(use)?.description ?? 'Agent', task_type: 'local_agent', subagent_type: calls.get(use)?.subagent_type, output_file: r.outputFile }
