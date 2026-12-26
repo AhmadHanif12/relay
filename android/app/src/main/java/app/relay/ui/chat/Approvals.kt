@@ -135,13 +135,17 @@ private fun MonoBlock(text: String) = Lines(remember(text) { codeLines(text, 0) 
 @Composable
 private fun Lines(lines: List<Pair<Int, String>>) {
     val at = rememberLazyListState()
-    LazyColumn(state = at, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp)).background(Relay.Paper), contentPadding = PaddingValues(vertical = 8.dp)) {
-        items(lines) { (k, l) ->
-            Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
-                style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; 2 -> Relay.Ink; else -> Relay.Body }, fontWeight = if (k == 2) FontWeight.SemiBold else null))
+    // The hint lies over the box: a card that changes height mid-scroll can crash the chat's list ("Placement happened before lookahead").
+    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Relay.Paper)) {
+        LazyColumn(state = at, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+            items(lines) { (k, l) ->
+                Text(l, Modifier.fillMaxWidth().background(when (k) { 1 -> Relay.OkTint; -1 -> Relay.BadTint; else -> Color.Transparent }).padding(horizontal = 10.dp),
+                    style = Type.code.copy(fontSize = 12.sp, color = when (k) { 1 -> Relay.Ok; -1 -> Relay.Bad; 2 -> Relay.Ink; else -> Relay.Body }, fontWeight = if (k == 2) FontWeight.SemiBold else null))
+            }
         }
+        if (at.canScrollForward) Text("There's more: scroll to see all of it", Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Relay.Paper).padding(horizontal = 10.dp, vertical = 4.dp),
+            style = Type.small.copy(color = Relay.Amber, fontWeight = FontWeight.Medium))
     }
-    if (at.canScrollForward) Text("There's more: scroll to see all of it", style = Type.small.copy(color = Relay.Amber, fontWeight = FontWeight.Medium))
 }
 
 @Composable
