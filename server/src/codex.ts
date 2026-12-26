@@ -586,7 +586,7 @@ const toolResult = (t: Thread, id: string, content: string | object[], isError: 
   emit(t.sessionId, 'user', { type: 'user', session_id: t.threadId, parent_tool_use_id: parent, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
 
 /** A quiet grey line in the chat (relay_error is the red one), in a shape the apps already draw: a command's output. */
-const note = (sessionId: string, text: string) =>
+export const note = (sessionId: string, text: string) =>
   emit(sessionId, 'user', { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: `<local-command-stdout>${text}</local-command-stdout>` } });
 const told = new Set<string>(); // warnings already shown: Codex repeats them with every thread it loads
 const general = new Set<string>(); // those about no thread in particular: shown once, in the next chat that runs something

@@ -217,3 +217,29 @@ test('thinking comes with its text, by the setting that changes nothing else', {
     assert.ok(!args.some((a) => /^--(max-)?thinking/.test(a)));
   }
 });
+
+test('a prompt a hook blocked says why, in the chat and the notification; the next turn never repeats an old reply', { skip }, async () => {
+  const id = create();
+  limited(null);
+  const info = (level: string, content: string) => ({ type: 'system', subtype: 'informational', level, content });
+  sendPrompt(id, 'hello');
+  await turns(id, 1);
+  notices.length = 0;
+  await play(id, [info('info', 'Stop hook ran'), info('warning', 'UserPromptSubmit operation blocked by hook:\nNo secrets\n\nOriginal prompt: my key is 123'), done], 2);
+  assert.deepEqual(told(id), ['UserPromptSubmit operation blocked by hook:\nNo secrets']);
+  assert.deepEqual(notices.map((n) => [n.kind, n.preview]), [['done', 'UserPromptSubmit operation blocked by hook:\nNo secrets']]);
+  await play(id, [done], 3);
+  assert.equal(notices.at(-1).preview, '', 'nothing said: the apps say Finished');
+  sendPrompt(id, 'hello');
+  await turns(id, 4);
+  await play(id, [info('notice', 'Stop says: hi'), { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] } }, done], 5);
+  assert.equal(notices.at(-1).preview, 'Reply', 'a reply comes before a note');
+});
+
+test('retries are told once, until something gets through', { skip }, async () => {
+  const id = create();
+  const retry = (attempt: number) => ({ type: 'system', subtype: 'api_retry', attempt, max_retries: 10, retry_delay_ms: 1, error_status: 529, error: 'overloaded' });
+  const said = { type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } };
+  await play(id, [retry(1), retry(2), said, retry(1), retry(2), said, done], 1);
+  assert.deepEqual(told(id), Array(2).fill('Claude is having trouble reaching its model and keeps trying: overloaded (529)'));
+});

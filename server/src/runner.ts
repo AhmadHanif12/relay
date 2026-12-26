@@ -100,7 +100,8 @@ function inbox() {
 }
 
 type Runner = { q: Query; input: ReturnType<typeof inbox>; idleTimer?: NodeJS.Timeout; lastText?: string;
-  limit?: unknown; limited?: boolean }; // the last rate_limit_event (sent only when it changes); its last reply was "you've hit your limit"
+  limit?: unknown; limited?: boolean; // the last rate_limit_event (sent only when it changes); its last reply was "you've hit your limit"
+  told?: string; retrying?: boolean }; // what a hook said this turn; the chat already knows the API isn't answering
 const runners = new Map<string, Runner>();
 
 /** Frees a slot for one more live CLI: closes the longest-idle one, or refuses when all are busy. */
@@ -193,6 +194,17 @@ async function pump(sessionId: string, r: Runner) {
         const text = m.message.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
         if (text) r.lastText = text;
         if (!m.parent_tool_use_id) r.limited = m.error === 'rate_limit';
+        r.retrying = false;
+      }
+      // What Claude Code says beside the conversation (a hook blocked the prompt, or has a message): a quiet note.
+      if (m.type === 'system' && m.subtype === 'informational' && (m.level === 'notice' || m.level === 'warning')) {
+        const text = m.content.split('\n\nOriginal prompt: ')[0].trim(); // a blocked prompt is quoted back whole: it's right above
+        if (text) codex.note(sessionId, (r.told = text));
+      }
+      // Said at every attempt: once is enough, until something gets through again.
+      if (m.type === 'system' && m.subtype === 'api_retry' && !r.retrying) {
+        r.retrying = true;
+        codex.note(sessionId, `Claude is having trouble reaching its model and keeps trying: ${String(m.error ?? 'no answer').replace(/_/g, ' ')}${m.error_status ? ` (${m.error_status})` : ''}`);
       }
       if (m.type === 'rate_limit_event') r.limit = m.rate_limit_info;
       // An interrupt ends the turn without an assistant message; keep what the phone already saw.
@@ -200,7 +212,9 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
-        turnEnded(sessionId, r.lastText, m.subtype !== 'success' || !!m.is_error);
+        turnEnded(sessionId, r.lastText ?? r.told, m.subtype !== 'success' || !!m.is_error);
+        r.lastText = r.told = undefined; // the next turn's own, or none: never this one's again
+        r.retrying = false;
         const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
         if (resetsAt) emit(sessionId, 'relay_limit', { resetsAt });
         r.limited = false;
