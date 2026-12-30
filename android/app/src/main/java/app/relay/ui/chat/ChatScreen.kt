@@ -1477,31 +1477,32 @@ private fun ModeStrip(mode: String, model: String?, onMode: (String) -> Unit, on
     LaunchedEffect(mode) { if (!bypass) lastSafe = mode }
     val haptic = rememberHaptics()
     Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(
-            Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModes).padding(horizontal = 6.dp, vertical = 6.dp)
-                .semantics { contentDescription = "Permission mode" },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(modeLabel(mode), style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted, fontWeight = FontWeight.Medium))
-            Spacer(Modifier.width(4.dp))
-            Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, if (bypass) Relay.Bad else Relay.Muted)
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) { // what the switch leaves: a long model name gives way
+            Row(
+                Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModes).padding(horizontal = 6.dp, vertical = 6.dp)
+                    .semantics { contentDescription = "Permission mode" },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(modeLabel(mode), style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted, fontWeight = FontWeight.Medium), maxLines = 1)
+                Spacer(Modifier.width(4.dp))
+                Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, if (bypass) Relay.Bad else Relay.Muted)
+            }
+            if (model != null) Row(
+                Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModels).padding(horizontal = 6.dp, vertical = 6.dp)
+                    .semantics { contentDescription = "Model" },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(model, Modifier.weight(1f, fill = false), style = Type.small.copy(color = Relay.Muted, fontWeight = FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(4.dp))
+                Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, Relay.Muted)
+            }
         }
-        if (model != null) Row(
-            Modifier.clip(RoundedCornerShape(10.dp)).pressable(onClick = onModels).padding(horizontal = 6.dp, vertical = 6.dp)
-                .semantics { contentDescription = "Model" },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(model, style = Type.small.copy(color = Relay.Muted, fontWeight = FontWeight.Medium), maxLines = 1)
-            Spacer(Modifier.width(4.dp))
-            Glyph(listOf(floatArrayOf(7f, 10f, 12f, 15f, 17f, 10f)), 14.dp, Relay.Muted)
-        }
-        Spacer(Modifier.weight(1f))
         val toggle = { on: Boolean -> haptic(HapticFeedbackType.LongPress); onMode(if (on) "bypassPermissions" else lastSafe) }
         Row(
             Modifier.clip(RoundedCornerShape(10.dp)).toggleable(bypass, role = Role.Switch, onValueChange = toggle).padding(start = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Bypass permissions", style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted))
+            Text("Bypass", Modifier.semantics { contentDescription = "Bypass permissions" }, maxLines = 1, style = Type.small.copy(color = if (bypass) Relay.Bad else Relay.Muted))
             Spacer(Modifier.width(8.dp))
             Switch(
                 checked = bypass,
