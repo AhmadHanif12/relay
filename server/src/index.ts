@@ -7,6 +7,8 @@ import { hostname } from 'node:os';
 import { connect, type AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { sessions, events, slim, search, cutOff, prune, dir as dataDir } from './db.js';
@@ -81,8 +83,16 @@ async function waitOwner(): Promise<string> {
 }
 const OWNER = await waitOwner();
 
+const gzipped = promisify(gzip);
 export const app = Fastify({ logger: { level: 'info' }, trustProxy: '127.0.0.1', bodyLimit: 150 * 1024 * 1024 } /* 20 images at 5 MB as base64, plus text */);
-await app.register(websocket);
+// Compressed: a chat's first page is mostly tool output, seconds on a phone's connection as it is. Small messages
+// (under 1 KB: streamed words) go as they are.
+await app.register(websocket, { options: { perMessageDeflate: true } });
+app.addHook('onSend', async (req, reply, body) => {
+  if (typeof body !== 'string' || body.length < 1024 || reply.getHeader('content-encoding') || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) return body;
+  reply.header('content-encoding', 'gzip').header('vary', 'accept-encoding').removeHeader('content-length');
+  return gzipped(body);
+});
 
 // This machine's tailnet name ("box.tailXXXX.ts.net") and the tailnet suffix shared by the owner's machines.
 const tailnetName: string | null = (() => { try { return JSON.parse(execFileSync('tailscale', ['status', '--json'], { encoding: 'utf8' })).Self?.DNSName?.replace(/\.$/, '').toLowerCase() || null; } catch { return null; } })();
