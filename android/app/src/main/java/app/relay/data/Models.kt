@@ -522,7 +522,9 @@ fun taskMeta(t: BgTask) = listOfNotNull(
 ).joinToString(" · ")
 
 /** The progress line under a Task/Agent or background Bash tool card. */
-fun taskLine(t: BgTask): String = if (!t.isAgent) "Background · " + when (t.status) {
+// A command not in the background holds the turn: what's sent meanwhile is read only once it ends.
+fun taskLine(t: BgTask): String = if (!t.isAgent && !t.backgrounded && t.running) "Claude is waiting for this to finish"
+else if (!t.isAgent) (if (t.backgrounded) "Background · " else "Command · ") + when (t.status) {
     "running", "pending" -> "running"; "completed" -> "done"; "killed" -> "stopped"; else -> t.status
 } else when (t.status) {
     "running", "pending" -> listOfNotNull("Running", t.toolUses?.let { if (it == 1) "1 tool use" else "$it tool uses" }, t.lastTool).joinToString(" · ")

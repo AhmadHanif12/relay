@@ -288,7 +288,7 @@ class ReducerTest {
 
     @Test fun mapsTaskProgressToToolCards() {
         val agent = BgTask("a1", toolUseId = "tA", type = "local_agent", subagentType = "general-purpose", status = "running", toolUses = 8, lastTool = "Read")
-        val shell = BgTask("b1", toolUseId = "tB", type = "local_bash", status = "running")
+        val shell = BgTask("b1", toolUseId = "tB", type = "local_bash", backgrounded = true, status = "running")
         val tasks = listOf(agent, shell)
         val card = ChatItem.Tool("tA", "Agent", "Look", "{}", null)
         assertEquals(agent, taskFor(card, tasks))
@@ -301,6 +301,8 @@ class ReducerTest {
         assertEquals("Background · running", taskLine(shell))
         assertEquals("Background · done", taskLine(shell.copy(status = "completed")))
         assertEquals("Background · stopped", taskLine(shell.copy(status = "killed")))
+        assertEquals("Claude is waiting for this to finish", taskLine(shell.copy(backgrounded = false)))
+        assertEquals("Command · done", taskLine(shell.copy(backgrounded = false, status = "completed")))
         assertEquals("8 tool uses · 45.8K tokens · 2m 5s", taskMeta(agent.copy(tokens = 45_838, durationMs = 125_000)))
         assertEquals(listOf("b1", "a1"), sortTasks(listOf(agent.copy(status = "completed"), shell)).map { it.id })
     }

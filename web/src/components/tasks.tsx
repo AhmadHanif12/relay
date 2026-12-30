@@ -250,7 +250,9 @@ function Entry({ e, first }: { e: E; first: boolean }) {
 
 /** Progress line under an Agent/Task or background Bash tool card. */
 export function taskLine(t: Task, shell: boolean) {
-  if (shell) return `Background · ${live(t) ? 'running' : t.status === 'killed' ? 'stopped' : t.status === 'completed' ? 'done' : t.status}`;
+  // Not in the background: it holds the turn, and what's sent meanwhile is read only once it ends.
+  if (shell && !t.backgrounded && live(t)) return 'Claude is waiting for this to finish';
+  if (shell) return `${t.backgrounded ? 'Background' : 'Command'} · ${live(t) ? 'running' : t.status === 'killed' ? 'stopped' : t.status === 'completed' ? 'done' : t.status}`;
   if (live(t)) return ['Running', t.toolUses !== undefined && `${t.toolUses} tool use${t.toolUses === 1 ? '' : 's'}`, t.lastTool && toolLabel(t.lastTool)].filter(Boolean).join(' · ');
   if (t.status === 'completed') return `Done${t.durationMs ? ` · ${secs(t.durationMs)}` : ''}`;
   return t.status === 'killed' ? 'Stopped' : 'Failed';
