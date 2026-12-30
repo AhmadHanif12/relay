@@ -1275,7 +1275,7 @@ function finish(t: Thread, turn: any) {
     result: t.lastText ?? '', ...(usage ? { usage } : {}), ...(turn.durationMs != null ? { duration_ms: turn.durationMs } : {}) });
   const planned = turn.status === 'completed' && ![...cards.values()].includes(t.sessionId) ? t.plan : undefined; // a question still open: no plan yet
   // Begun and still open in a terminal: whoever typed it sees it end there (bridge.ts turn, for Claude Code). Approvals still tell the phone.
-  turnEnded(t.sessionId, t.lastText, failed, !!t.foreign && inTerminal.has(t.threadId));
+  turnEnded(t.sessionId, t.lastText, failed, !!t.foreign && openOn.has(t.threadId));
   if (failed && turn.error?.codexErrorInfo === 'usageLimitExceeded')
     void limitReset().then((resetsAt) => { if (resetsAt && sessions.get(t.sessionId)?.status !== 'running') emit(t.sessionId, 'relay_limit', { resetsAt }); }).catch(() => {});
   t.lastText = t.plan = undefined; t.usageAtStart = undefined;
@@ -1441,7 +1441,7 @@ export function onRequest(rpc: Rpc, id: unknown, method: string, p: any) {
         (r) => { asks.delete(id); rpc.reply(id, { action: r.action, content: r.content ?? null, _meta: null }); }, (card) => asks.set(id, card));
     }
     default:
-      if (inTerminal.has(p.threadId)) return; // the terminal answers it
+      if (openOn.has(p.threadId)) return; // the terminal or desktop app answers it
       emit(t.sessionId, 'relay_error', { message: `Codex asked for something Relay can't handle yet (${method}); it was refused.` });
       return rpc.reply(id, undefined, { code: -32601, message: `Relay does not handle ${method}` });
   }
@@ -1578,32 +1578,35 @@ async function take(threadId: string, copy: boolean): Promise<Session | null> {
   }
 }
 
-// ---------------------------------------------------------------- sessions open in a terminal
+// ---------------------------------------------------------------- sessions open in a terminal or the desktop app
 // Codex's shared server doesn't say who has a thread open, and Relay following one keeps it loaded. So Relay looks which
 // Codex terminals run, and goes by which thread was used from outside Relay as one started, or since.
-const inTerminal = new Set<string>();             // threads open in a terminal
+const openOn = new Map<string, 'terminal' | 'desktop'>(); // threads open on the computer, and in what
 const touched = new Map<string, number>();        // threadId -> when it was last used from outside Relay, among those loaded
 const deleted = new Set<string>();                // deleted in Relay: not brought in again while Codex lets go of them
 const touch = (threadId: string) => { touched.set(threadId, Date.now()); lookSoon(); };
 
 /** For the apps, in the shape of bridge.ts bridgeInfo: they draw both agents' the same. */
 export const terminalInfo = (s: Session) => {
-  if (s.agent !== 'codex' || !s.sdk_session_id || !inTerminal.has(s.sdk_session_id)) return null;
-  const t = threads.get(s.sdk_session_id), running = !!t?.turnId;
-  return { surface: 'terminal' as const, running, ...(running && { by: t!.foreign ? 'computer' as const : 'phone' as const }), away: false };
+  const surface = s.agent === 'codex' && s.sdk_session_id ? openOn.get(s.sdk_session_id) : undefined;
+  if (!surface) return null;
+  const t = threads.get(s.sdk_session_id!), running = !!t?.turnId;
+  return { surface, running, ...(running && { by: t!.foreign ? 'computer' as const : 'phone' as const }), away: false };
 };
 /** Relay's own socket, which a terminal has to be pointed at to join a session; null = plain `codex` does. */
 export const ownSocket = () => (conn ? (shared ? null : SOCKET) : likelyShared ? null : SOCKET);
 let likelyShared = false;
 
-type Tui = { pid: string; cwd: string; args: string[]; since: number };
-/** The Codex terminals on this computer that use the shared server. */
+type Tui = { pid: string; cwd: string; args: string[]; since: number; desktop?: boolean };
+/** The Codex terminals on this computer that use the shared server, and the desktop app's connections to it from another
+ *  computer (`codex app-server proxy`, over SSH). */
 async function tuis(): Promise<Tui[]> {
   const { stdout } = await exec('ps', ['-axo', 'pid=,lstart=,tty=,args='], { env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 20e6 });
   const linux = process.platform === 'linux', out: Tui[] = [];
   for (const line of stdout.split('\n')) {
     const m = /^\s*(\d+)\s+(\w+ \w+ +\d+ [\d:]+ \d+)\s+(\S+)\s+(\S*\bcodex(?:\s.*)?)$/.exec(line);
-    if (!m || /^\?+$/.test(m[3]) || !/(^|\/)codex$/.test(m[4].split(/\s/)[0])) continue;
+    const desktop = !!m && /\sapp-server\s+proxy(\s|$)/.test(m[4]);
+    if (!m || (!desktop && /^[?]+$/.test(m[3])) || !/(^|\/)codex$/.test(m[4].split(/\s/)[0])) continue;
     const pid = m[1];
     try {
       let args = m[4].split(/\s+/).slice(1), cwd: string;
@@ -1612,7 +1615,12 @@ async function tuis(): Promise<Tui[]> {
         const home = /(?:^|\0)CODEX_HOME=([^\0]+)/.exec(readFileSync(`/proc/${pid}/environ`, 'utf8'))?.[1] ?? join(homedir(), '.codex');
         if (realpathSync(home) !== realpathSync(CODEX_HOME)) continue;
         cwd = readlinkSync(`/proc/${pid}/cwd`);
-      } else cwd = /^n(.+)$/m.exec((await exec('lsof', ['-a', '-p', pid, '-d', 'cwd', '-Fn'])).stdout)?.[1] ?? '';
+      } else cwd = desktop ? '' : /^n(.+)$/m.exec((await exec('lsof', ['-a', '-p', pid, '-d', 'cwd', '-Fn'])).stdout)?.[1] ?? '';
+      if (desktop) {
+        const sock = /--sock[= ](\S+)/.exec(args.join(' '))?.[1];
+        if (!sock || sock === SHARED) out.push({ pid, cwd, args, since: Date.parse(m[2]) - 2000, desktop });
+        continue;
+      }
       if (args.some((a) => /^(-c|--config|--config=.*|-c.+=.*|--no-daemon|--remote|--remote=.*|app-server|exec|e|mcp-server)$/.test(a))) continue;
       const at = args.findIndex((a) => a === '-C' || a === '--cd');
       if (at >= 0 && args[at + 1]) cwd = resolve(cwd, args[at + 1]);
@@ -1623,9 +1631,10 @@ async function tuis(): Promise<Tui[]> {
 }
 const has = new Map<string, string>();  // terminal -> the thread it has open, as far as Relay can tell
 const seen = new Map<string, number>(); // threadId -> its last use when Relay last looked
-/** Which of the loaded threads those have open. at: when it was last used from outside Relay. */
+/** Which of the loaded threads those have open. at: when it was last used from outside Relay. desktop: the desktop app is
+ *  connected too, and what a terminal isn't known to have may be its: then a terminal keeps what it has. */
 // ponytail: of two terminals in one folder, the one that moves on to another session is a guess, until the other is typed in.
-export function opened(terminals: Tui[], loaded: { id: string; cwd: string; at: number }[]): Set<string> {
+export function opened(terminals: Tui[], loaded: { id: string; cwd: string; at: number }[], desktop = false): Set<string> {
   const at = new Map(loaded.map((t) => [t.id, t.at])), last = (p: Tui) => at.get(has.get(p.pid)!) ?? 0;
   for (const [pid, id] of has) if (!at.has(id) || !terminals.some((p) => p.pid === pid)) { has.delete(pid); seen.set(id, at.get(id) ?? 0); } // its last use was that terminal's
   const free = (t: { id: string }) => ![...has.values()].includes(t.id);
@@ -1634,11 +1643,11 @@ export function opened(terminals: Tui[], loaded: { id: string; cwd: string; at: 
   for (const p of none) { const id = byId(p); if (id && at.has(id)) has.set(p.pid, id); }
   for (const p of none) if (!byId(p)) {
     const mine = recent.filter((t) => t.at >= p.since && free(t)); // else nothing yet, or a session from another folder
-    const t = mine.find((x) => x.cwd === p.cwd) ?? mine[0];
+    const t = mine.find((x) => x.cwd === p.cwd) ?? (desktop ? undefined : mine[0]);
     if (t) has.set(p.pid, t.id);
   }
   // Used since the last look, by none of those: a terminal went on to it (/new, /resume).
-  for (const t of recent) if (t.at > (seen.get(t.id) ?? 0) && free(t)) {
+  if (!desktop) for (const t of recent) if (t.at > (seen.get(t.id) ?? 0) && free(t)) {
     const p = terminals.filter((x) => has.has(x.pid) && x.since <= t.at && last(x) < t.at).sort((a, b) => +(b.cwd === t.cwd) - +(a.cwd === t.cwd) || last(a) - last(b))[0];
     if (p) has.set(p.pid, t.id);
   }
@@ -1647,14 +1656,23 @@ export function opened(terminals: Tui[], loaded: { id: string; cwd: string; at: 
   return new Set(has.values());
 }
 
+const typed = new Map<string, number>(); // threadId -> its last use while a terminal had it open
+/** Which of the loaded threads the desktop app has open: used since it connected, and not by a terminal. */
+// ponytail: Codex doesn't say who uses a thread, so one a terminal goes on to (/new) meanwhile is labelled the desktop app's.
+export function onDesktop(since: number, terminal: Set<string>, loaded: { id: string; at: number }[]): string[] {
+  for (const id of typed.keys()) if (!loaded.some((t) => t.id === id)) typed.delete(id);
+  for (const t of loaded) if (terminal.has(t.id)) typed.set(t.id, t.at);
+  return loaded.filter((t) => t.at >= since && t.at > (typed.get(t.id) ?? 0)).map((t) => t.id);
+}
+
 let looking: Promise<void> | undefined, soon: NodeJS.Timeout | undefined;
 const lookSoon = () => { if (shared && conn) soon ??= setTimeout(() => { soon = undefined; void lookAround(); }, 300).unref(); };
 const lookAround = () => (looking ??= lookNow().catch((e) => { if (!quitting) console.error('codex terminals:', (e as Error).message); }).finally(() => { looking = undefined; }));
-/** Brings in what terminals have open, and follows every loaded thread Relay has a chat for. */
+/** Brings in what terminals and the desktop app have open, and follows every loaded thread Relay has a chat for. */
 async function lookNow() {
   if (quitting) return;
   if (!conn || !shared) {
-    if (!(await there(SHARED))) { inTerminal.clear(); return; } // else one that a terminal started
+    if (!(await there(SHARED))) { openOn.clear(); return; } // else one that a terminal started
     if (await whyNotShared()) return;
     if (conn) { // Relay runs its own: over to the shared one once nothing goes on in it
       if (!child || loading.size || working.size || [...threads.values(), ...kids.values()].some((t) => t.turnId || t.next)) return;
@@ -1670,13 +1688,16 @@ async function lookNow() {
   const read = (await Promise.all(ids.filter((id) => !kids.has(id) && !deleted.has(id)).map((threadId) => rpc.call('thread/read', { threadId }).then((r) => r.thread, () => null)))).filter((t) => t && !t.ephemeral && !t.parentThreadId && !t.source?.subAgent);
   // Not heard of yet (Relay just started): as of its last use. One Relay made counts only once it's used from outside.
   for (const t of read) if (!touched.has(t.id)) touched.set(t.id, ours(t) ? t.updatedAt * 1000 : 0);
-  const open = opened(terminals, read.map((t) => ({ id: t.id, cwd: t.cwd, at: touched.get(t.id)! })));
-  inTerminal.clear();
-  for (const id of open) inTerminal.add(id);
+  const used = read.map((t) => ({ id: t.id, cwd: t.cwd, at: touched.get(t.id)! })), apps = terminals.filter((p) => p.desktop);
+  const open = opened(terminals.filter((p) => !p.desktop), used, apps.length > 0);
+  const desktop = onDesktop(Math.min(...apps.map((p) => p.since)), open, used); // none: Infinity
+  openOn.clear();
+  for (const id of desktop) openOn.set(id, 'desktop');
+  for (const id of open) openOn.set(id, 'terminal');
   for (const t of read) {
     const s = sessions.bySdk(t.id);
     // One nobody has said anything in yet isn't a session, and Codex has nothing of it to load.
-    if (!s) { if (open.has(t.id) && ours(t) && (t.preview || t.status?.type === 'active')) await bringIn(t.id).catch(() => {}); }
+    if (!s) { if (openOn.has(t.id) && ours(t) && (t.preview || t.status?.type === 'active')) await bringIn(t.id).catch(() => {}); }
     else if (!s.archived && !threads.has(t.id) && !loading.has(s.id)) await pickUp(s.id);
   }
 }
@@ -1701,7 +1722,7 @@ function threadNews(method: string, p: any, t: Thread | undefined) {
   if (s && method === 'thread/archived') sessions.mirror(s.id, true);
   if (s && method === 'thread/unarchived') sessions.mirror(s.id, false);
   if (p.thread?.threadSource === 'relay') touched.set(id, 0); // Relay's own new one
-  if (!t && !gone && touched.get(id) !== 0 && method !== 'thread/archived' && ![...importing.keys()].some((k) => k.startsWith(id))) touch(id); else lookSoon();
+  if (!t && !gone && touched.get(id) !== 0 && !(s && loading.has(s.id)) && method !== 'thread/archived' && ![...importing.keys()].some((k) => k.startsWith(id))) touch(id); else lookSoon();
 }
 
 /** What was said before Relay had the thread, as its events. A turn still running: only its prompts, the rest is pickUp's. */

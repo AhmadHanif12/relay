@@ -10,6 +10,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Duplex } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
@@ -407,6 +408,37 @@ screen_reader_detection_done = true
     await until('answered', () => answers(copy.json.id, 'in the copy'));
     assert.equal((await get(copy.json.id)).bridge, null);
     close('apart');
+  });
+
+  await t.test('started in the desktop app, which connects through `codex app-server proxy`: it shows up, live, until that closes', async (t) => {
+    const proxy = spawn(BIN, ['app-server', 'proxy'], { env, cwd: root, stdio: ['pipe', 'pipe', 'ignore'] });
+    t.after(() => proxy.kill()); // also when this fails: it would keep the test running
+    const ws = new WebSocket('ws://localhost/', { createConnection: () => Duplex.from({ readable: proxy.stdout, writable: proxy.stdin }) as any });
+    await new Promise((ok, no) => { ws.once('open', ok); ws.once('error', no); });
+    let n = 0;
+    const call = (method: string, params: object) => new Promise<any>((ok) => {
+      const id = ++n;
+      ws.on('message', (d) => { const m = JSON.parse(String(d)); if (m.id === id && !m.method) ok(m.result ?? m.error); });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await call('initialize', { clientInfo: { name: 'Codex Desktop', version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } });
+    const before = (await rows()).length;
+    const { thread: th } = await call('thread/start', { cwd: work, threadSource: 'user' });
+    await call('turn/start', { threadId: th.id, input: [{ type: 'text', text: 'hello from the desktop app', text_elements: [] }] });
+    const s = await inChat('hello from the desktop app');
+    assert.equal(s.sdk_session_id, th.id);
+    await until('its answer', () => answers(s.id, 'hello from the desktop app'));
+    await live(s.id);
+    assert.equal((await get(s.id)).bridge.surface, 'desktop');
+    await send(s.id, 'and from the phone');
+    await until('answered', () => answers(s.id, 'and from the phone'));
+    await idle(s.id);
+    assert.equal((await rows()).length, before + 1, 'nothing else came in');
+    ws.terminate(); proxy.kill();
+    await live(s.id, false);
+    await send(s.id, 'still going');
+    await until('answered', () => answers(s.id, 'still going'));
+    assert.equal((await get(s.id)).bridge, null);
   });
 
   await t.test('and so does one started with -c', async () => {

@@ -615,6 +615,16 @@ test('bringing a Codex session in: its conversation, with the settings it has; o
   assert.equal((await codex.bringIn(t.id))!.id, s!.id);
 });
 
+test('which sessions the Codex desktop app has open: those used since it connected, but not in a terminal', () => {
+  const a = randomUUID(), b = randomUUID(), c = randomUUID(), at = { [a]: 100, [b]: 300, [c]: 300 };
+  const look = (since: number, ...terminal: string[]) => codex.onDesktop(since, new Set(terminal), Object.entries(at).map(([id, n]) => ({ id, at: n })));
+  assert.deepEqual(look(Infinity), [], 'not connected');
+  assert.deepEqual(look(200, c), [b], 'a is from before, c a terminal has');
+  assert.deepEqual(look(200), [b], 'that terminal closed');
+  at[c] = 400;
+  assert.deepEqual(look(200), [b, c], 'then the desktop app went on with it');
+});
+
 test('which session a Codex terminal has open: the one it was started on, or used since, and it can move on', () => {
   const a = randomUUID(), b = randomUUID(), c = randomUUID(), at = { [a]: 100, [b]: 0, [c]: 0 };
   const look = (...tuis: [pid: string, since: number, ...args: string[]][]) =>
@@ -633,5 +643,10 @@ test('which session a Codex terminal has open: the one it was started on, or use
   assert.deepEqual(look(['1', 200]), [c], '/new');
   assert.deepEqual(look(['1', 200], ['3', 600, 'resume', c]), [c], 'two on one');
   assert.deepEqual(look(['3', 600, 'resume', c]), [c]);
+  assert.deepEqual(look(), []);
+  const beside = (id: string, n: number, cwd = '/w') => [...codex.opened([{ pid: '4', cwd, args: [], since: 700 }], [{ id: a, cwd: '/w', at: 710 }, { id, cwd: '/w', at: n }], true)];
+  assert.deepEqual(beside(b, 0, '/other'), [], 'with the desktop app connected, one in another folder may be its');
+  assert.deepEqual(beside(b, 0), [a]);
+  assert.deepEqual(beside(b, 800), [a], 'and a terminal keeps what it has');
   assert.deepEqual(look(), []);
 });
