@@ -7,7 +7,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { relay, fileUrl, useHome, useModels, useCommands, modelLabel, modeLabel, effortLabel, speedLabel, windowLabel, modesOf, agentName, WINDOWS, type Agent, type Loop, type Model, type Session, type Settings, type Task, bridgeWhere } from '@/api';
 import { Options, PickerRow, RenameForm, SlashPicker, slashQuery, insertCommand, MentionPicker, useMentions, withChips } from '@/components/pickers';
 import { ApprovalCard, ToolInput, toolLabel, summary, type Approval } from '@/components/approval';
-import { Markdown } from '@/components/markdown';
+import { Markdown, MdImages } from '@/components/markdown';
 import { ChecksCard, type Checks } from '@/components/ship';
 import { CallFiles, ChangesCard, ChangesSheet, PreviewSheet, useSecondOpinion, type CallChanges, type Changes } from '@/components/changes';
 import { ContextView, ContextReportCard, parseContextReport, type ContextReport } from '@/components/context';
@@ -503,7 +503,7 @@ function ItemView({ it, fresh, mid, approval: ac, tasks, openTask }: { it: Item;
   if (it.k === 'user')
     return <motion.div {...enter} className={cn(BUBBLE, ac.rewind && it.seq && !it.queued && !it.cancelled && 'cursor-pointer')} onClick={() => it.seq && !it.queued && !it.cancelled && !window.getSelection()?.toString() && ac.rewind?.(it.seq, it.text)}><BubbleBody text={it.text} images={it.images} files={it.files} base={ac.base} mid={mid} />{(it.queued || it.cancelled) && <div className="mt-1 text-right text-[12px] text-muted">
       {it.cancelled ? 'Cancelled' : it.sent ? 'Queued' : <>{ac.later ? 'Will send when this turn ends' : 'Queued'} · <button className="font-medium text-ink" onClick={(e) => { e.stopPropagation(); relay(ac.base).cancelQueued(ac.sid, it.seq!).catch((x) => alert(x.message)); }}>Cancel</button></>}</div>}</motion.div>;
-  if (it.k === 'text') return <Markdown text={it.text} />;
+  if (it.k === 'text') return <MdImages value={{ base: ac.base, cwd: ac.cwd }}><Markdown text={it.text} /></MdImages>;
   if (it.k === 'child') return <motion.div {...enter}><ChildCard c={it} mid={mid} /></motion.div>;
   if (it.k === 'file') return <motion.div {...enter}><FileRow url={fileUrl(ac.base, it.path)} name={it.name} size={it.size} className="rounded-[14px] border border-line bg-surface px-3 py-2.5" /></motion.div>;
   if (it.k === 'report') return <motion.div {...enter}><ReportNote title={it.title} text={it.text} /></motion.div>;

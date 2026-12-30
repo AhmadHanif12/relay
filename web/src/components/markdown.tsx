@@ -1,7 +1,9 @@
-import { Fragment, type ReactNode } from 'react';
+import { createContext, Fragment, useContext, useState, type ReactNode } from 'react';
+import { fileUrl } from '@/api';
+import { Viewer } from '@/components/images';
 import { openLocalLink } from '@/components/changes';
 
-// ponytail: block-level subset (headings, GFM tables, paragraphs) + **bold** / `code` inline.
+// ponytail: block-level subset (headings, GFM tables, images, paragraphs) + **bold** / `code` inline.
 // Lists/links/fences render as plain text (except localhost links); swap in a real parser if replies need them.
 
 export type Table = { head: string[]; rows: string[][]; align: ('left' | 'right' | 'center' | undefined)[] };
@@ -10,16 +12,60 @@ const cells = (line: string) => line.trim().replace(/^\||\|$/g, '').split('|').m
 const isSep = (line?: string) => !!line && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
 const numeric = /^[~<>≈]?\s*[\d.,]+\s*[kmb%]?$/i;
 
-type Block = { k: 'h'; level: number; text: string } | { k: 't'; table: Table } | { k: 'p'; text: string };
+type Block = { k: 'h'; level: number; text: string } | { k: 't'; table: Table } | { k: 'p'; text: string } | { k: 'i'; alt: string; path: string };
 
-export function parse(md: string): Block[] {
+/** For the images in a reply, which are files on the computer; null: shown as text. */
+export const MdImages = createContext<{ base: string; cwd?: string } | null>(null);
+
+// ![alt](path), not inside `code`; the path may hold spaces and (balanced) parentheses. The app's MdImages.kt does the same.
+const IMAGE = /(?<!`)!\[([^\]\n]*)\]\((<[^<>\n]+>|[^()<>\n]+(?:\([^()\n]*\)[^()<>\n]*)*)\)/g;
+/** Where an image is on the computer; null = on the web (not fetched by itself) or not one to draw. */
+function imagePath(src: string, cwd?: string): string | null {
+  let p = src.trim().replace(/\s+(?:"[^"]*"|'[^']*')$/, '').replace(/^<(.*)>$/, '$1');
+  if (p.startsWith('file://')) p = p.slice(7).replace(/^\/(?=[A-Za-z]:)/, '');
+  else if (p.includes('://') || p.startsWith('data:')) return null;
+  try { p = decodeURIComponent(p); } catch { /* a plain % in the name */ }
+  if (!/\.(?:png|jpe?g|gif|webp)$/i.test(p)) return null;
+  return /^(?:\/|[A-Za-z]:[\\/])/.test(p) ? p : cwd ? `${cwd}/${p}` : null;
+}
+/** A line cut around its images; null = none in it. */
+function splitImages(line: string, cwd?: string): Block[] | null {
+  const out: Block[] = [];
+  let from = 0;
+  const words = (to?: number) => { const text = line.slice(from, to); if (text.trim()) out.push({ k: 'p', text }); };
+  for (const m of line.matchAll(IMAGE)) {
+    const path = imagePath(m[2], cwd);
+    if (!path) continue;
+    words(m.index);
+    out.push({ k: 'i', alt: m[1], path });
+    from = m.index + m[0].length;
+  }
+  if (!from) return null;
+  words();
+  return out;
+}
+
+function MdImage({ url, alt, name }: { url: string; alt: string; name: string }) {
+  const [open, setOpen] = useState(false), [failed, setFailed] = useState(false);
+  if (failed) return <p className="m-0 font-sans text-[13px] text-muted">Couldn't load the image {name}</p>;
+  return (
+    <>
+      <button onClick={() => setOpen(true)} aria-label={`Open image ${alt || name}`} className="max-w-full self-start overflow-hidden rounded-xl bg-sand">
+        <img src={url} alt={alt} onError={() => setFailed(true)} className="block max-h-[420px] min-h-6 max-w-full" />
+      </button>
+      <Viewer url={open ? url : null} onClose={() => setOpen(false)} />
+    </>
+  );
+}
+
+export function parse(md: string, images?: { cwd?: string } | null): Block[] {
   const lines = md.split('\n');
   const out: Block[] = [];
   let para: string[] = [];
   const flush = () => { if (para.length) out.push({ k: 'p', text: para.join('\n') }); para = []; };
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    const h = l.match(/^(#{1,6})\s+(.*)$/);
+    const h = l.match(/^(#{1,6})\s+(.*)$/), pics = images && splitImages(l, images.cwd);
     if (h) { flush(); out.push({ k: 'h', level: h[1].length, text: h[2] }); }
     else if (l.trim().startsWith('|') && isSep(lines[i + 1])) {
       flush();
@@ -31,7 +77,8 @@ export function parse(md: string): Block[] {
       // Unaligned numeric columns read better right-aligned.
       head.forEach((_, c) => { if (!align[c] && rows.length && rows.every((r) => numeric.test(r[c] ?? ''))) align[c] = 'right'; });
       out.push({ k: 't', table: { head, rows, align } });
-    } else if (!l.trim()) flush();
+    } else if (pics) { flush(); out.push(...pics); }
+    else if (!l.trim()) flush();
     else para.push(l.replace(/ {2}$/, ''));
   }
   flush();
@@ -78,11 +125,16 @@ export function TableView({ t }: { t: Table }) {
   );
 }
 
+/** Tells a message's images from another's at the same path (a screenshot taken again). */
+const version = (s: string) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h; };
+
 export function Markdown({ text }: { text: string }) {
+  const images = useContext(MdImages);
   return (
     <div className="flex flex-col gap-2.5 font-serif text-base leading-[1.55] break-words text-ink">
-      {parse(text).map((b, i) =>
+      {parse(text, images).map((b, i) =>
         b.k === 'h' ? <div key={i} className={b.level <= 2 ? 'pt-1 text-[18px] font-semibold' : 'pt-1 text-[16px] font-semibold'}>{inline(b.text)}</div>
+          : b.k === 'i' ? <MdImage key={i} url={`${fileUrl(images!.base, b.path)}&v=${version(text)}`} alt={b.alt} name={b.path.split(/[\\/]/).pop()!} />
           : b.k === 't' ? <TableView key={i} t={b.table} />
             : <p key={i} className="m-0 whitespace-pre-wrap">{inline(b.text)}</p>)}
     </div>

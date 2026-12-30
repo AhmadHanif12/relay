@@ -377,7 +377,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
         }
     }
 
-    CompositionLocalProvider(LocalUriHandler provides links) {
+    val mdImages = remember(api, cwd) { MdImages(api, cwd) { viewing = it } }
+    CompositionLocalProvider(LocalUriHandler provides links, LocalMdImages provides mdImages) {
     Column(Modifier.fillMaxSize().background(Relay.Ivory)) {
         if (finding) Box(Modifier.fillMaxWidth().background(Relay.Ivory)
             .drawBehind { val y = size.height - 0.5.dp.toPx(); drawLine(Relay.Sand, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()) }
@@ -1096,7 +1097,7 @@ private fun StreamingText(text: String, modifier: Modifier) {
             } else if (len < tail) tail = len
         }
     }
-    Markdown(text, modifier, if (text.length > tail) Fade(tail, a.value) else null)
+    Markdown(text, modifier, if (text.length > tail) Fade(tail, a.value) else null, remember { System.nanoTime().toInt() })
 }
 
 @Composable

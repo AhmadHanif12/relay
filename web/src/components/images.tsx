@@ -164,7 +164,7 @@ const zoomAt = (z: Z, k: number, cx: number, cy: number): Z => {
 
 // ponytail: pan is unclamped (can drag the image off-screen); double-click or Esc recovers. Clamp to bounds if it annoys.
 /** Full-screen viewer: wheel/pinch zoom, drag to pan when zoomed, double-click toggles 2.5x. Tap the backdrop or Esc to close. */
-function Viewer({ url, onClose }: { url: string | null; onClose: () => void }) {
+export function Viewer({ url, onClose }: { url: string | null; onClose: () => void }) {
   const [z, setZ] = useState(ONE);
   const pts = useRef(new Map<number, { x: number; y: number }>());
   const moved = useRef(false);

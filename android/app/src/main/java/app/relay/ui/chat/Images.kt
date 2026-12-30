@@ -88,6 +88,7 @@ private const val MAX_BYTES = 5 * 1024 * 1024 // a GIF goes as-is: the API takes
 private val SENDABLE = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
 const val THUMB_PX = 360
 const val FULL_PX = 2048
+private const val MD_PX = 1080
 
 /** Decode at a power-of-two sample so the longest side is >= [maxPx] (and < 2x it). */
 fun decodeSampled(bytes: ByteArray, maxPx: Int): Bitmap? {
@@ -167,6 +168,23 @@ fun BubbleImages(api: RelayApi, images: List<String>, onOpen: (String) -> Unit, 
             RemoteImage(api, src, THUMB_PX, Modifier.size(side).clip(RoundedCornerShape(14.dp)).background(Relay.Sand)
                 .pressable { onOpen(src) }.semantics { contentDescription = "Image" })
         }
+    }
+}
+
+/** An image file on the computer, inside a reply: as wide as the message, a tap opens it. */
+@Composable
+fun MdImage(m: MdImages, path: String, alt: String, version: Int) {
+    val src = m.api.fileUrl(path).removePrefix(m.api.base) + "&v=$version"
+    var failed by remember(src) { mutableStateOf(false) }
+    val bmp by produceState(Images.peek(m.api, src, MD_PX), src) {
+        if (value == null) { value = runCatching { Images.load(m.api, src, MD_PX) }.getOrNull(); failed = value == null }
+    }
+    val b = bmp
+    when {
+        b != null -> Image(b, alt.ifEmpty { "Image" }, Modifier.heightIn(max = 420.dp).aspectRatio(b.width.toFloat() / b.height, matchHeightConstraintsFirst = b.height > b.width)
+            .clip(RoundedCornerShape(12.dp)).background(Relay.Sand).pressable { m.open(src) })
+        failed -> Text("Couldn't load the image ${path.substringAfterLast('/')}", style = Type.small.copy(color = Relay.Muted))
+        else -> Skeleton(Modifier.fillMaxWidth().height(180.dp), 12.dp)
     }
 }
 

@@ -33,7 +33,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.style.TextOverflow
+import app.relay.data.RelayApi
 import app.relay.data.isTableStart
+import app.relay.data.splitImages
 import app.relay.data.tableCells
 import app.relay.ui.codeBox
 import app.relay.ui.theme.Inter
@@ -44,16 +46,20 @@ import app.relay.ui.theme.Type
 /** Source text at offset >= [from] is drawn at [alpha] (streaming tail fade-in). */
 data class Fade(val from: Int, val alpha: Float)
 
-private enum class K { P, H, CODE, LI, TABLE }
+private enum class K { P, H, CODE, LI, TABLE, IMG }
 
-/** [at] = offset of [text] in the source; [n] = heading level or list indent. */
+/** For drawing the images in a reply, which are files on the computer; null where there's nothing to fetch them with. */
+class MdImages(val api: RelayApi, val cwd: String?, val open: (String) -> Unit)
+val LocalMdImages = androidx.compose.runtime.staticCompositionLocalOf<MdImages?> { null }
+
+/** [at] = offset of [text] in the source; [n] = heading level or list indent; [marker] = a list's, or an image's path. */
 private data class Block(val k: K, val text: String, val at: Int, val n: Int = 0, val marker: String = "")
 
 private val HEADING = Regex("^(#{1,3})\\s+(.*)$")
 private val LIST = Regex("^([-*+]|\\d{1,3}[.)])\\s+(.*)$")
 
-// ponytail: headings, fences, lists, GFM tables, bold/italic/code, links only. Quotes render as plain text.
-private fun parse(src: String): List<Block> {
+// ponytail: headings, fences, lists, GFM tables, bold/italic/code, links, images only. Quotes render as plain text.
+private fun parse(src: String, images: Boolean, cwd: String?): List<Block> {
     val out = mutableListOf<Block>()
     val lines = src.split('\n')
     var pos = 0
@@ -102,7 +108,18 @@ private fun parse(src: String): List<Block> {
             li != null -> {
                 flushPara()
                 val body = li.groupValues[2]
-                out += Block(K.LI, body, pos + ind + t.length - body.length, n = ind / 2, marker = li.groupValues[1])
+                val at = pos + ind + t.length - body.length
+                val parts = if (images) splitImages(body, cwd) else null
+                if (parts == null) out += Block(K.LI, body, at, n = ind / 2, marker = li.groupValues[1])
+                else parts.forEachIndexed { k, p ->
+                    out += if (p.path != null) Block(K.IMG, p.text, at + p.at, marker = p.path)
+                    else if (k == 0) Block(K.LI, p.text, at + p.at, n = ind / 2, marker = li.groupValues[1])
+                    else Block(K.P, p.text, at + p.at)
+                }
+            }
+            images && splitImages(line, cwd) != null -> {
+                flushPara()
+                splitImages(line, cwd)!!.forEach { p -> out += Block(if (p.path != null) K.IMG else K.P, p.text, pos + p.at, marker = p.path.orEmpty()) }
             }
             else -> {
                 if (paraStart < 0) paraStart = pos
@@ -212,10 +229,11 @@ fun AnnotatedString.marked(q: String?): AnnotatedString {
     }
 }
 
-/** Light markdown in the assistant's serif prose. */
+/** Light markdown in the assistant's serif prose. [version]: tells its images from another message's at the same path (a screenshot taken again). */
 @Composable
-fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
-    val blocks = remember(text) { parse(text) }
+fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null, version: Int = text.hashCode()) {
+    val images = LocalMdImages.current
+    val blocks = remember(text, images?.cwd) { parse(text, images != null, images?.cwd) }
     val mark = LocalFindMark.current
     Column(modifier.fillMaxWidth()) {
         blocks.forEachIndexed { i, b ->
@@ -229,6 +247,7 @@ fun Markdown(text: String, modifier: Modifier = Modifier, fade: Fade? = null) {
                     Text(if (num) b.marker else "•", Modifier.width(if (num) 26.dp else 16.dp), style = Type.prose.copy(color = Relay.Muted))
                     Text(remember(b, f, Relay.dark, mark) { inline(b.text, b.at, f).marked(mark) }, style = Type.prose)
                 }
+                K.IMG -> images?.let { MdImage(it, b.marker, b.text, version) }
                 K.TABLE -> {
                     val (header, rows) = remember(b) { b.text.lines().let { l -> tableCells(l[0]) to l.drop(2).map(::tableCells) } }
                     GfmTable(header, rows)
