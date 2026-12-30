@@ -772,7 +772,8 @@ async function regain(sessionId: string) {
       const family = await familyOf(rpc, root);
       if (family.some((x) => x.id === root)) t = await load(rpc, s);
       for (const x of t ? family : []) {
-        const commands = await terminalsOf(rpc, x.id), active = x.status?.type === 'active';
+        const commands = await terminalsOf(rpc, x.id);
+        let active = x.status?.type === 'active';
         let own: Thread = t!;
         if (x.id !== root) {
           const task = known.find((k) => k.id === x.id);
@@ -780,9 +781,14 @@ async function regain(sessionId: string) {
           own = kids.get(x.id) ?? { sessionId, threadId: x.id, agent: task.toolUseId, mine: new Set(), items: new Map(), used: new Set() };
           if (!own.turnId) { // not heard from yet
             for (const id of open().keys()) own.used.add(id);
+            if (active && runs(task)) working.add(x.id); // now, so that its end counts if it comes while Relay is asking
             kids.set(x.id, own); // before it's resumed, as in load(): its waiting approvals come along
             await rpc.call('thread/resume', { threadId: x.id, excludeTurns: true });
-            if (active) own.turnId ??= (await lastTurn(rpc, x.id))?.id;
+            if (active) {
+              const turn = await lastTurn(rpc, x.id);
+              if (turn?.status !== 'inProgress' || (runs(task) && !working.has(x.id))) active = false; // over since it was listed
+              else own.turnId ??= turn.id;
+            }
           }
           if (active) {
             alive.add(x.id).add(task.toolUseId);

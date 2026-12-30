@@ -39,8 +39,10 @@ class Fake {
       try { ws.send(JSON.stringify({ id: m.id, result: this.handle(m.method, m.params ?? {}) })); }
       catch (e) { ws.send(JSON.stringify({ id: m.id, error: { code: -32600, message: (e as Error).message, data: (e as any).data } })); }
       if (m.method === 'thread/resume') for (const r of this.replay.filter((x) => x.params.threadId === m.params.threadId)) { this.replay.splice(this.replay.indexOf(r), 1); ws.send(JSON.stringify(r)); }
+      if (m.method === 'thread/resume') this.resumed?.(this.threads.get(m.params.threadId)!);
     }); });
   }
+  resumed?: (t: FakeThread) => void; // just after a resume was answered
   listen = () => new Promise<void>((r) => this.http.listen(codex.SOCKET, r));
   close = () => new Promise<void>((r) => { this.wss.clients.forEach((c) => c.terminate()); this.wss.close(); this.http.close(() => r()); });
   say(method: string, params: any) { this.sock!.send(JSON.stringify({ method, params })); }
@@ -650,7 +652,7 @@ const exits = (t: FakeThread, id: string, exitCode: number, aggregatedOutput: st
 /** A sub-agent of the thread, at work. */
 function subAgent(t: FakeThread, row: string) {
   const kid = fake.thread(randomUUID(), t.id, t.id);
-  fake.say('item/completed', { threadId: t.id, item: { id: row, type: 'subAgentActivity', kind: 'started', agentThreadId: kid.id, agentPath: '/root/x' } });
+  for (const m of ['item/started', 'item/completed']) fake.say(m, { threadId: t.id, item: { id: row, type: 'subAgentActivity', kind: 'started', agentThreadId: kid.id, agentPath: '/root/x' } });
   kid.turns.push({ id: `turn-${row}`, status: 'inProgress', items: [] });
   fake.say('turn/started', { threadId: kid.id, turn: { id: `turn-${row}` } });
   return kid;
@@ -793,6 +795,20 @@ it('the connection breaks: background work is followed on; Codex gone: it ended'
   fake = new Fake(); fake.threads = threads;
   await fake.listen();
   await codex.loadThread(sessions.get(id)!); // connected again, for the tests below
+});
+
+for (const told of [true, false]) it(`a sub-agent that ends while Relay is reconnecting is over${told ? '' : ', also when nobody said so'}`, async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'go', []);
+  const kid = subAgent(thread, `race-${told}`);
+  fake.end(thread);
+  await until('listed', () => bgTasks(id) === 1);
+  fake.resumed = (t) => { if (t === kid && fake.running(kid)) told ? fake.end(kid) : (fake.running(kid)!.status = 'completed'); };
+  fake.sock!.terminate();
+  await until('its end', () => !bgTasks(id));
+  fake.resumed = undefined;
+  assert.equal(tasksOf(id)[0].status, 'completed');
+  assert.equal(results(id, `race-${told}`).length, 1);
 });
 
 it('a rename reaches Codex, now or when it next loads the thread', async () => {
