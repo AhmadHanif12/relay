@@ -100,7 +100,8 @@ export const relay = (base: string) => {
     models: (agent: Agent = 'claude') => r<Model[]>(`/api/models?agent=${agent}`),
     /** Plan limits (Claude, or ChatGPT for Codex); empty windows = unknown. */
     usage: (agent: Agent = 'claude') => r<{ plan: string | null; windows: { label: string; used: number; resetsAt: string | null }[] }>(`/api/usage?agent=${agent}`),
-    prompt: (id: string, text: string, images?: InImage[], files?: string[]) => r(`/api/sessions/${id}/prompt`, { text, ...(images?.length && { images }), ...(files?.length && { files }) }),
+    /** stop: what still runs may be stopped for a /clear (else that's a 409 with fix 'clear'). */
+    prompt: (id: string, text: string, images?: InImage[], files?: string[], stop?: boolean) => r(`/api/sessions/${id}/prompt`, { text, ...(stop && { stop }), ...(images?.length && { images }), ...(files?.length && { files }) }),
     /** Stores a file on the machine (any type, <= 2 GB, the File streamed as the body); its path there goes in a prompt's files. */
     upload: async (f: File) => {
       const res = await fetch(`${base}/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: f });

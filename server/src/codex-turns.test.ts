@@ -18,6 +18,7 @@ const { sessions, events, db } = await import('./db.ts');
 const limit = await import('./limit.ts');
 const loops = await import('./loops.ts');
 const { promptsOf } = await import('./rewind.ts');
+const { clear } = await import('./clear.ts');
 const { tasksOf } = await import('./tasks.ts');
 const { busySessions } = await import('./drain.ts');
 const skip = process.platform === 'win32' && 'a unix socket';
@@ -78,6 +79,7 @@ class Fake {
     switch (method) {
       case 'model/list': return { data: [{ id: 'gpt-5', displayName: 'x', description: '', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [], serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed.' }] }, { id: 'gpt-5-mini', displayName: 'y', description: '', supportedReasoningEfforts: [] }] };
       case 'account/rateLimits/read': return this.limits;
+      case 'thread/start': return { thread: { id: this.thread(randomUUID()).id } };
       case 'thread/loaded/list': return { data: [...this.threads.keys()], nextCursor: null };
       case 'thread/read': return { thread: { id: t!.id, sessionId: t!.sessionId, parentThreadId: t!.parentThreadId, status: { type: this.running(t!) ? 'active' : 'idle' } } };
       case 'thread/resume': if (p.config) t!.terminals = []; return { thread: { id: t!.id, status: { type: this.running(t!) ? 'active' : 'idle' } }, sandbox: t!.settings?.sandboxPolicy, approvalPolicy: t!.settings?.approvalPolicy, approvalsReviewer: t!.settings?.approvalsReviewer };
@@ -329,7 +331,7 @@ it('/review is Codex\'s own: its result is the answer, and Stop ends it with its
 
   await codex.send(id, '/review  is it\nfast?', []);
   assert.deepEqual(reviews(thread)[1], { type: 'custom', instructions: 'is it\nfast?' });
-  assert.deepEqual((await codex.commands(tmpdir())).map((c) => [c.name, c.builtin]), [['compact', true], ['review', true], ['goal', true]]);
+  assert.deepEqual((await codex.commands(tmpdir())).map((c) => [c.name, c.builtin]), [['compact', true], ['clear', true], ['review', true], ['goal', true]]);
   fake.command(thread, 'r1');
   await until('its command', () => data(id, 'assistant').some((d) => d.message.content[0].id === 'r1'));
   await codex.interrupt(id);
@@ -811,10 +813,45 @@ for (const told of [true, false]) it(`a sub-agent that ends while Relay is recon
   assert.equal(results(id, `race-${told}`).length, 1);
 });
 
+it('/clear: the chat goes on in a new thread; what still runs is asked about, then stopped', async () => {
+  const { id, thread } = session();
+  await codex.send(id, 'old words', []);
+  fake.command(thread, 'cl-1');
+  const kid = subAgent(thread, 'cl-kid');
+  await until('its sub-agent', () => bgTasks(id) === 1);
+  await assert.rejects(clear(id), (e: any) => e.fix === 'clear' && e.statusCode === 409 && /Codex is still working/.test(e.message));
+  assert.ok(fake.running(thread), 'nothing stopped yet');
+  const done = clear(id, true);
+  sendPrompt(id, 'new words'); // sent meanwhile: the new conversation's
+  assert.deepEqual(await done, { ok: true });
+  assert.deepEqual([fake.running(thread), fake.running(kid), thread.terminals], [undefined, undefined, []]);
+  await until('the new turn', () => fake.calls.some((c) => c.method === 'turn/start' && c.params.input[0].text === 'new words'));
+  const now = sessions.get(id)!.sdk_session_id!;
+  assert.ok(now && now !== thread.id);
+  assert.equal(fake.calls.findLast((c) => c.method === 'turn/start')!.params.threadId, now);
+  assert.ok(fake.calls.some((c) => c.method === 'thread/unsubscribe' && c.params.threadId === thread.id));
+  assert.equal(said(id).match(/Context cleared/g)?.length, 1);
+  assert.ok(fake.calls.some((c) => c.method === 'thread/name/set' && c.params.threadId === now), 'the chat keeps its name in Codex');
+  assert.deepEqual(promptsOf(id).map((p) => p.text), ['new words']);
+  assert.equal(bgTasks(id), 0);
+  await until('it runs', () => fake.running(fake.threads.get(now)!));
+  fake.end(fake.threads.get(now)!);
+  await until('idle', () => sessions.get(id)!.status === 'idle');
+  // A command left running is asked about too; idle with nothing left, it clears at once.
+  await codex.send(id, 'more', []);
+  fake.command(fake.threads.get(now)!, 'cl-2');
+  fake.end(fake.threads.get(now)!);
+  await until('left running', () => bgTasks(id) === 1);
+  await assert.rejects(clear(id), /A background task is still running/);
+  await clear(id, true);
+  await clear(id);
+  assert.equal(sessions.get(id)!.sdk_session_id, null);
+});
+
 it('a rename reaches Codex, now or when it next loads the thread', async () => {
   const { id, thread } = session();
   await codex.rename(id, 'new name');
-  const named = () => fake.calls.filter((c) => c.method === 'thread/name/set').map((c) => c.params);
+  const named = () => fake.calls.filter((c) => c.method === 'thread/name/set' && c.params.name !== 't').map((c) => c.params);
   assert.deepEqual(named(), [{ threadId: thread.id, name: 'new name' }]);
 
   // The other way round: a laptop renames it. Codex's word on an older name loses to one on its way from the phone.

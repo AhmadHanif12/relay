@@ -134,7 +134,7 @@ export const sessions = {
   setFamily: (id: string, host: string | null, parentHost: string | null) => db.prepare(`UPDATE sessions SET host_id = COALESCE(?, host_id), parent_host = COALESCE(?, parent_host) WHERE id = ?`).run(host, parentHost, id),
   /** Desktop sub-sessions -> the Relay session of the desktop session that started them. Not parent_id: that one is Relay's own (reports, cascades). */
   hostParents: () => new Map((q.hostParents.all() as { id: string; pid: string | null }[]).filter((r) => r.pid).map((r) => [r.id, r.pid!])),
-  setSynced: (id: string, size: number) => db.prepare(`UPDATE sessions SET synced_size = ? WHERE id = ?`).run(size, id),
+  setSynced: (id: string, size: number | null) => db.prepare(`UPDATE sessions SET synced_size = ? WHERE id = ?`).run(size, id),
   update(id: string, patch: Partial<Pick<Session, 'title' | 'sdk_session_id' | 'status' | 'model' | 'permission_mode' | 'effort' | 'compact_window' | 'speed'>>) {
     const keys = Object.keys(patch);
     db.prepare(`UPDATE sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = @now WHERE id = @id`)
@@ -244,6 +244,13 @@ export function unrewound<E extends { seq: number }>(sessionId: string, list: E[
   const r = q.rewinds.all(sessionId) as { seq: number; f: number }[];
   return r.length ? list.filter((e) => !r.some((x) => e.seq >= x.f && e.seq < x.seq)) : list;
 }
+
+const lastClear = db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events WHERE session_id = ? AND type = 'relay_clear'`);
+/** Those still part of the conversation: not rewound, and since the last /clear. */
+export const inContext = <E extends { seq: number }>(sessionId: string, list: E[]): E[] => {
+  const { s } = lastClear.get(sessionId) as { s: number };
+  return unrewound(sessionId, list).filter((e) => e.seq > s);
+};
 
 /** relay_prompt {queued} rows (waiting for a computer) with nothing after them that says what became of them. */
 const unsettled = db.prepare(`SELECT p.session_id, p.seq FROM events p WHERE p.type = 'relay_prompt' AND json_extract(p.json, '$.queued') = 1

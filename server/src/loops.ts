@@ -244,6 +244,12 @@ export function limited(id: string, resetsAt: number) {
 /** Relay carried on after the limit (limit.ts): so does the goal. */
 export const limitOver = (id: string) => { if (find(id, 'goal')?.state === 'limited') void codex.goal(id, 'resume').catch(() => {}); };
 
+/** /clear: what was scheduled belonged to the conversation, which goes; its process is closed next. */
+export async function forget(id: string) {
+  if (find(id, 'goal')) await codex.goal(id, 'clear').catch(() => {});
+  set(id, []);
+}
+
 /** The computer's Claude Code was closed from the phone (Take over): what ran in it goes on here. */
 export const takenOver = (id: string) => set(id, listOf(id).map((l) => (l.there ? { ...l, there: undefined, ...(l.kind === 'wakeup' && { held: true as const }) } : l)));
 

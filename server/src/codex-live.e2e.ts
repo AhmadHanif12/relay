@@ -369,6 +369,30 @@ screen_reader_detection_done = true
     await live(id);
   });
 
+  await t.test('/clear on the phone: the chat goes on in a new thread, the terminal keeps the old one', async () => {
+    await terminal('five', BIN);
+    await type('five', 'to be forgotten');
+    const s = await inChat('to be forgotten'), old = s.sdk_session_id;
+    await until('answered', () => answers(s.id, 'to be forgotten')); await idle(s.id);
+    await send(s.id, 'SLOW clearing');
+    await until('it runs', async () => (await get(s.id)).bridge?.running);
+    const no = await api('POST', `/sessions/${s.id}/prompt`, { text: '/clear' });
+    assert.deepEqual([no.status, no.json.fix], [409, 'clear'], JSON.stringify(no.json));
+    assert.equal((await api('POST', `/sessions/${s.id}/prompt`, { text: '/clear', stop: true })).status, 200);
+    await send(s.id, 'a fresh start');
+    await until('answered', () => answers(s.id, 'a fresh start')); await idle(s.id);
+    const now = await get(s.id);
+    assert.ok(now.sdk_session_id && now.sdk_session_id !== old);
+    assert.equal(now.bridge, null, 'open in no terminal');
+    // The terminal's own goes on as a chat of its own.
+    await type('five', 'still in the old one');
+    const other = await until('a chat for the terminal', async () => (await rows()).find((x) => x.sdk_session_id === old));
+    assert.notEqual(other.id, s.id);
+    await until('it has both', async () => await times(other.id, 'to be forgotten') === 1 && await times(other.id, 'still in the old one') === 1);
+    assert.equal(await times(s.id, 'still in the old one'), 0);
+    close('five');
+  });
+
   await t.test('one that runs its own Codex: open there, and only a copy goes on here', async () => {
     await terminal('apart', `${BIN} --no-daemon`);
     await type('apart', 'on my own');

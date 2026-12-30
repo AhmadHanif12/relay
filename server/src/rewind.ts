@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { db, sessions, unrewound } from './db.js';
+import { db, sessions, inContext } from './db.js';
 import { heldOnComputer, transcriptEvents, transcriptFile } from './terminal.js';
 import * as codex from './codex.js';
 
@@ -20,6 +20,8 @@ const q = {
     AND NOT EXISTS (SELECT 1 FROM events p WHERE p.session_id = r.session_id AND p.type IN ('relay_prompt', 'assistant') AND p.seq > r.seq) ORDER BY r.seq DESC LIMIT 1`),
 };
 
+const clearedSince = db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND type = 'relay_clear' AND seq > ? LIMIT 1`);
+
 /** A rewind of Relay's own session not yet run: where its next CLI resumes (resumeSessionAt). */
 export const pendingRewind = (sessionId: string): string | null => {
   const r = q.pending.get(sessionId) as { json: string } | undefined;
@@ -33,7 +35,7 @@ const promptOf = (m: { type: string; message: unknown }) =>
 const sameText = (rows: { json: string }[], text: string) => rows.filter((r) => String(JSON.parse(r.json).text ?? '').trim() === text).length;
 /** The prompt at `seq` in Relay's log, and how many later prompts say the same (to count back from the end). */
 function promptRow(sessionId: string, seq: number) {
-  const mine = unrewound(sessionId, q.prompts.all(sessionId, seq) as { seq: number; json: string }[]);
+  const mine = inContext(sessionId, q.prompts.all(sessionId, seq) as { seq: number; json: string }[]);
   if (mine[0]?.seq !== seq) fail(404, 'No such prompt');
   const { text: said, cid } = JSON.parse(mine[0].json) as { text?: string; cid?: string }; // cid: the id Codex has it under
   const text = String(said ?? '').trim();
@@ -132,11 +134,12 @@ export async function rewind(sessionId: string, seq: number, code: boolean, r: R
 async function rewindNow(sessionId: string, seq: number, code: boolean, r: Rewinders) {
   const s = sessions.get(sessionId) ?? fail(404, 'not found');
   if (!s.sdk_session_id) fail(400, 'Nothing to rewind');
+  if (clearedSince.get(sessionId, seq)) fail(409, "That's from before a /clear: the agent no longer has it");
   if (r.running(sessionId)) fail(409, `${s.agent === 'codex' ? 'Codex' : 'Claude'} is working: stop it first`);
   if (s.agent === 'codex') {
     if (code) fail(400, "Codex keeps no copies of the files it edits: rewind the conversation only");
     const { text, later, cid } = promptRow(sessionId, seq);
-    const alike = sameText(unrewound(sessionId, q.prompts.all(sessionId, 0) as { seq: number; json: string }[]), text);
+    const alike = sameText(inContext(sessionId, q.prompts.all(sessionId, 0) as { seq: number; json: string }[]), text);
     const found = await codex.rewindTo(sessionId, { text, later, cid, alike }).catch((e: Error) =>
       fail(409, /paginated/.test(e.message) ? 'This conversation was started by an older Codex, which can\'t rewind it' : `Codex couldn't rewind: ${e.message}`));
     if (!found) fail(409, "Couldn't find that prompt in the conversation (a prompt sent mid-turn can't be rewound to)");
@@ -172,7 +175,7 @@ const visiblePrompts = db.prepare(`SELECT seq, json FROM events WHERE session_id
 // Built-in commands that run on the computer and never reach the model: not a turn of the conversation to go back to.
 const LOCAL_COMMAND = /^\/(rename|compact|rewind|clear|model|effort|permissions|context|cost|usage|status|config|help|resume|exit|btw)\b/;
 export function promptsOf(sessionId: string): { seq: number; text: string; first: boolean }[] {
-  const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
+  const shown = inContext(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
   const review = sessions.get(sessionId)?.agent === 'codex' ? /^\/(review|goal)(\s|$)/ : /^$/; // Codex's own review and goals: no message in its history to go back to
   return shown.map((r, i) => ({ seq: r.seq, text: String(JSON.parse(r.json).text ?? ''), first: i === 0 }))
     .filter((p) => !LOCAL_COMMAND.test(p.text.trim()) && !review.test(p.text.trim())).map((p) => ({ ...p, text: p.text.slice(0, 300) })).reverse();
@@ -225,12 +228,20 @@ async function dropBranch(sessionId: string, file: string, tip: string, kept: st
   }
   // Only if they're the chat's latest prompts, in order (prompts between them are from older dropped branches): a
   // rewind made from the phone already hid them.
-  const shown = unrewound(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
+  const shown = inContext(sessionId, visiblePrompts.all(sessionId) as { seq: number; json: string }[]);
   const like = (r: { json: string }, d: string) => { const t = String(JSON.parse(r.json).text ?? '').trim(); return t === d || (!!t && d.includes(t)); };
   let i = shown.length, j = dropped.length;
   while (j > 0 && i > 0) if (like(shown[--i], dropped[j - 1])) j--;
   const same = j === 0 && like(shown.at(-1)!, dropped.at(-1)!);
   if (same) emit(sessionId, 'relay_rewind', { from: shown[i].seq, at: null, text: dropped[0], on: 'computer' });
+}
+
+/** /clear: the session leaves its conversation for a new one; null = the next message starts it. */
+export function startOver(sessionId: string, sdkId: string | null, emit: Rewinders['emit']) {
+  tips.delete(sessionId);
+  sessions.update(sessionId, { sdk_session_id: sdkId });
+  sessions.setSynced(sessionId, sdkId ? 0 : null); // one begun on the computer is read from its start
+  emit(sessionId, 'relay_clear', {});
 }
 
 // ---------------------------------------------------------------- the desktop app's rewind: a fork

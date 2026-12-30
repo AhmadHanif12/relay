@@ -737,7 +737,12 @@ function Composer({ base, id, cwd, agent, home, running, suggestion, onRewindLis
       const paths = await att.upload(base, files);
       setText(''); att.clear(false);
       undo = addPending(wire, files.filter((a) => a.url).map((a) => a.url)); // bubble shows instantly; the server echo replaces it
-      await api.prompt(id, wire, images, paths); at.clear();
+      await api.prompt(id, wire, images, paths).catch((e) => {
+        if (e.fix !== 'clear') throw e;
+        if (confirm(`${e.message}\n\nStop and clear? ${agent === 'codex' ? 'Codex' : 'Claude'} forgets this conversation; the messages stay here.`)) return api.prompt(id, wire, [], [], true);
+        undo();
+      });
+      at.clear();
     } catch (e) {
       undo(); setText(t); att.restore(files); setErr((e as Error).message);
       if (files.length) toast.error(`Couldn't send: ${(e as Error).message}`);

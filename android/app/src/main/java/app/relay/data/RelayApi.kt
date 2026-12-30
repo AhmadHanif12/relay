@@ -97,8 +97,9 @@ class RelayApi private constructor(val base: String) {
     suspend fun usage(agent: String = "claude"): PlanUsage = get("/api/usage?agent=$agent")
     suspend fun models(agent: String = "claude"): List<ModelInfo> = modelCache[agent]
         ?: get<List<ModelInfo>>("/api/models?agent=$agent").also { modelCache[agent] = it; if (agent == "claude") lastModels = it }
-    suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList()) {
-        call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images); files(files) })
+    /** [stop]: what still runs may be stopped for a /clear (else that's a 409 with fix = "clear"). */
+    suspend fun prompt(id: String, text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList(), stop: Boolean = false) {
+        call("/api/sessions/$id/prompt", buildJsonObject { put("text", text); images(images); files(files); if (stop) put("stop", true) }, client = if (stop) slowHttp else http)
     }
     private fun JsonObjectBuilder.files(files: List<String>) {
         if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })

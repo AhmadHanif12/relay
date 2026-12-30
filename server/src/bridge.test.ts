@@ -15,6 +15,7 @@ process.env.RELAY_HOLD_MS = '300'; // a held poll ends fast
 process.env.CLAUDE_BIN = '/bin/false'; // a prompt Relay runs itself fails fast instead of starting Claude
 const { sessions, events } = await import('./db.ts');
 const bridge = await import('./bridge.ts');
+const { clear } = await import('./clear.ts');
 const { answerApproval, waitingOn, sendPrompt, isLive } = await import('./runner.ts');
 
 const SDK = '11111111-2222-3333-4444-555555555555';
@@ -714,4 +715,28 @@ test("the phone hears what the computer's Claude Code can't take from it (#38)",
   assert.equal(await lacks('2.1.340', 'terminal'), undefined, 'a current terminal takes everything');
   assert.equal((await bridge.takeOver('r50') as { code: number }).code, 409, 'so no Take over for it');
   rmSync(holder);
+});
+
+test('/clear from the phone: the chat follows that process into its new session, with what was sent meanwhile; no other does', async () => {
+  const OLD = '51111111-2222-3333-4444-555555555555', NEW = '52222222-2222-3333-4444-555555555555', OTHER = '53333333-2222-3333-4444-555555555555';
+  sessions.create({ id: 'rc', cwd: '/tmp', agent: 'claude', model: 'opus', permission_mode: 'default', effort: null, compact_window: null, title: 'c' });
+  sessions.update('rc', { sdk_session_id: OLD });
+  const poll = (session: string, inst: string) => bridge.poll({ session, inst, turns: 0, surface: 'terminal', running: false, v: 8, delivering: [] }, never);
+  // One Claude Code process throughout; its mod's own id changes with the /clear (it was reloaded before).
+  const reg = join(registry, '51.json'), at = (sessionId: string) => writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId, entrypoint: 'cli', version: '2.1.358', status: 'idle' }));
+  const elsewhere = join(registry, '53.json');
+  writeFileSync(elsewhere, JSON.stringify({ pid: process.ppid, sessionId: OTHER, entrypoint: 'cli' }));
+  at(OLD);
+  await poll(OLD, 'p1');
+  assert.deepEqual(await clear('rc'), { ok: true, bridged: true });
+  assert.deepEqual((await poll(OLD, 'p1')).cmds.map((c) => c.kind === 'prompt' && c.text), ['/clear']);
+  bridge.sendToBridge('rc', 'fresh start');
+  assert.equal((await poll(OTHER, 'p2')).relay, null, 'another window in a new session');
+  assert.equal(sessions.get('rc')!.sdk_session_id, OLD);
+  setTimeout(() => at(NEW), 150); // named a moment after the first poll
+  const r = await poll(NEW, 'p9');
+  assert.deepEqual([r.relay, sessions.get('rc')!.sdk_session_id, sessions.get('rc')!.synced_size], ['rc', NEW, 0]);
+  assert.deepEqual(r.cmds.map((c) => c.kind === 'prompt' && c.text), ['fresh start']);
+  assert.equal(events.after('rc', 0).filter((e) => e.type === 'relay_clear').length, 1);
+  for (const f of [reg, elsewhere]) rmSync(f);
 });

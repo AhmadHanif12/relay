@@ -583,6 +583,28 @@ async function stopTurn(t: Thread) {
   if (await halt(t, false) === 'failed') emit(t.sessionId, 'relay_error', { message: STUCK });
 }
 
+/** /clear: the session lets go of its thread, what still runs in it stopped. Its next message starts a new one. A terminal on
+ *  the old thread goes on in it. */
+export async function forget(sessionId: string) {
+  stops.set(sessionId, stopsOf(sessionId) + 1);
+  await inLine(sessionId, async () => {
+    const s = sessions.get(sessionId), threadId = s?.sdk_session_id;
+    if (!s || !threadId) return;
+    const t = threadOf(sessionId) ?? (tasksOf(sessionId).some(runs) ? await load(await connect(), s) : undefined);
+    if (t && await halt(t, true) === 'failed') throw Object.assign(new Error(`${STUCK} Nothing was cleared.`), { statusCode: 409 });
+    if (t) { t.later = undefined; t.goOn = false; }
+    // Their ends are told just after: once the thread is let go of, nobody would hear them.
+    for (let i = 0; t && i < 40 && tasksOf(sessionId).some(runs); i++) await sleep(50);
+    for (const x of tasksOf(sessionId).filter(runs)) { working.add(x.id); ended(sessionId, x.id, 'stopped'); }
+    const gone = [threadId, ...[...kids.values()].filter((k) => k.sessionId === sessionId).map((k) => k.threadId)];
+    for (const id of gone) { threads.delete(id); kids.delete(id); }
+    dropCards(sessionId);
+    lastSeen.delete(sessionId);
+    unnamed.add(sessionId); // the new thread takes the chat's name
+    if (conn) await conn.then((rpc) => Promise.all(gone.map((id) => rpc.call('thread/unsubscribe', { threadId: id })))).catch(() => {});
+  });
+}
+
 /** The user picked other settings: the thread takes them at once, so a terminal on it goes by them too. A stricter mode can't
  *  wait for the next turn either: Codex can't change a running turn's sandbox, so that stops. */
 export async function changed(sessionId: string, p: Partial<View>) {
@@ -903,10 +925,11 @@ type Skill = { name: string; description: string; shortDescription?: string; int
 const skillsIn = async (rpc: Rpc, cwd: string): Promise<Skill[]> =>
   ((await rpc.call('skills/list', { cwds: [cwd] })).data?.[0]?.skills ?? []).filter((k: Skill) => k.enabled);
 
-/** The / menu for a Codex session in `cwd`: its skills (user, repo, system), and /compact, /review and /goal (Relay maps them onto Codex's). */
+/** The / menu for a Codex session in `cwd`: its skills (user, repo, system), and /compact, /clear, /review and /goal (Relay maps them onto Codex's). */
 export async function commands(cwd: string): Promise<Command[]> {
   const list = (await skillsIn(await connect(), cwd)).map((k) => ({ name: k.name, description: k.interface?.shortDescription ?? k.shortDescription ?? k.description, argumentHint: '', builtin: false }));
   const own = [{ name: 'compact', description: 'Summarize the conversation so far to free up context', argumentHint: '', builtin: true },
+    { name: 'clear', description: 'Start over with an empty context; the chat stays', argumentHint: '', builtin: true },
     { name: 'review', description: "Review what isn't committed yet, a branch, a commit, or what you describe", argumentHint: '[base branch, commit or instructions]', builtin: true },
     { name: 'goal', description: 'Work on something turn after turn until it is reached', argumentHint: '<what to reach> | pause | resume | clear', builtin: true }];
   return [...list.filter((k) => !own.some((o) => o.name === k.name)).sort((a, b) => a.name.localeCompare(b.name)), ...own];

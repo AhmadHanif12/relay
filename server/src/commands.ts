@@ -4,7 +4,7 @@ import { HOME } from './fsguard.js';
 import { CLAUDE } from './runner.js';
 
 // Built-ins that only make sense in a terminal or are covered elsewhere in the app.
-const HIDE = new Set(['clear', 'color', 'config', 'focus', 'heapdump', 'mcp', 'agents', 'list-agents', 'model', 'effort', 'fast',
+const HIDE = new Set(['color', 'config', 'focus', 'heapdump', 'mcp', 'agents', 'list-agents', 'model', 'effort', 'fast',
   'output-style', 'rename', 'import', 'reload-plugins', 'reload-skills', 'design-consent', 'design-revoke', 'team-onboarding',
   'auto-mode-setup', 'extra-usage', 'usage-credits', 'ultrareview', 'autocomplete', 'autocompact', 'doctor', 'workflow-launch-exec']);
 

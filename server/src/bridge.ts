@@ -5,7 +5,8 @@ import { dir, events, sessions, type Session } from './db.js';
 import { insideRoot } from './fsguard.js';
 import { outsideSession, outsideRead, modelAlias, heldOnComputer, heldWhere, holderEntry, joinsMidTurn, desktopDetached, atLeast, modInstalled, installedModBuild, desktopFamily } from './terminal.js';
 import * as loops from './loops.js';
-import { followFork, leftFor, wasLeft } from './rewind.js';
+import { followFork, leftFor, startOver, wasLeft } from './rewind.js';
+import * as codex from './codex.js';
 import { withFiles, type Upload } from './attach.js';
 import { turnStarting, turnChanges, handOver, ask, cancelAsk, emit, expectEcho, forgetEcho, holdEcho, settleEcho, isLive, partial, release, sendPrompt, setStatus, syncOutside, withImages, turnEnded, uploadPath, type Answer, type Image } from './runner.js';
 
@@ -41,6 +42,7 @@ type Bridge = {
   // first heard or last had a turn event. surface: where it draws.
   procs?: Record<string, { turns: number; running: boolean; seen: number; at: number; surface?: string }>;
   relay?: string; // the Relay session the phone's prompts here came from: still known once it follows a fork off sdkId
+  cleared?: { inst: string; pid?: number; at: number }; // the process that took the phone's /clear: its next session is this one, started over
   inRegistry?: boolean; // its Claude Code was seen in the registry (one that never writes there isn't judged by it)
 };
 const bridges = new Map<string, Bridge>();
@@ -177,12 +179,33 @@ export { relaySession as bringIn };
 // delivering (v7, the loop's polls only): the ids of the prompts that mod is still putting in.
 export type PollIn = { session: string; cwd?: string; surface?: string; running?: boolean; away?: boolean; v?: number; build?: number; mode?: string; inst?: string; turns?: number; fromPhone?: boolean; now?: boolean; delivering?: string[] };
 
+export const isClear = (text: string) => /^\/clear(\s|$)/.test(text.trim());
+export const CLEARED = 'Context cleared. The messages above stay here, but are no longer part of the conversation';
+const clearing = (b: Bridge) => !!b.cleared && Date.now() - b.cleared.at < 60_000;
+/** The phone's /clear ran there: that process is in a new session now, and the chat goes on in it. (/clear typed there
+ *  starts a chat of its own.) */
+async function followClear(b: Bridge, inst: string) {
+  const ran = [...bridges.values()].filter((x) => x !== b && clearing(x));
+  if (!ran.length || sessions.bySdk(b.sdkId)) return;
+  // By its pid: the mod's own id changes with a /clear once it was reloaded. The registry may name the new session a moment later.
+  let pid = holderEntry(b.sdkId)?.pid;
+  for (let i = 0; !pid && i < 20; i++) { await new Promise((r) => setTimeout(r, 100)); pid = holderEntry(b.sdkId)?.pid; }
+  const from = ran.find((x) => x.cleared && (pid && x.cleared.pid ? x.cleared.pid === pid : !!inst && x.cleared.inst === inst)), s = from && sessions.bySdk(from.sdkId);
+  if (!s || sessions.bySdk(b.sdkId)) return;
+  from.cleared = undefined;
+  startOver(s.id, b.sdkId, emit);
+  codex.note(s.id, CLEARED);
+  Object.assign(b, { surface: from.surface, v: from.v });
+  toFork(from, sessions.get(s.id)!); // what the phone sent meanwhile
+}
+
 /** Heartbeat + long poll: answers queued commands at once, else waits up to HOLD_MS for one. */
 export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[]; relay: string | null; archives?: true }> {
   let b = bridges.get(p.session);
   const was = alive(b);
   if (!b) bridges.set(p.session, (b = { sdkId: p.session, surface: 'terminal', cwd: '', seen: 0, running: false, away: false, fromPhone: false, queue: [], later: [], v: 1 }));
   const me = p.inst ?? '';
+  await followClear(b, me);
   const fresh = heard(b, me, p.turns, p.running);
   // The desktop app is back: what waited for it goes in, in order, one per turn as any waiting prompt.
   if (b.held?.detached && !desktopDetached(b.sdkId)) { b.later.unshift(...b.held.prompts); b.held = undefined; if (!busy(b)) next(b); }
@@ -228,7 +251,7 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
     b.wake = () => all.forEach((f) => f());
     let end = () => {};
     await new Promise<void>((done) => {
-      const t = setTimeout(done, HOLD_MS);
+      const t = setTimeout(done, clearing(b!) ? Math.min(1000, HOLD_MS) : HOLD_MS); // it may still name the old session: soon again
       end = () => { clearTimeout(t); done(); };
       all.add(end);
       gone.addEventListener('abort', end, { once: true });
@@ -241,6 +264,7 @@ export async function poll(p: PollIn, gone: AbortSignal): Promise<{ cmds: Cmd[];
   b.queue = b.queue.filter((c) => !cmds.includes(c));
   // Queued prompts the computer now has: out of the phone's reach (it can't take them back from there).
   if (s) for (const c of cmds) if (c.kind === 'prompt' && c.queued && c.seq) emit(s.id, 'relay_delivered', { seq: c.seq });
+  if (cmds.some((c) => c.kind === 'prompt' && isClear(c.text))) b.cleared = { inst: me, pid: holderEntry(b.sdkId)?.pid, at: Date.now() };
   // A prompt the computer is about to run: the phone's next waits as if mid-turn (the desktop app's engine would merge them).
   const took = cmds.flatMap((c) => (c.kind === 'prompt' && !SLASH.test(c.text.trim()) ? [{ id: c.id, text: c.text, seq: c.seq }] : []));
   if (took.length) b.handed = { at: Date.now(), to: me, cmds: [...(b.handed?.to === me ? b.handed.cmds : []), ...took] };

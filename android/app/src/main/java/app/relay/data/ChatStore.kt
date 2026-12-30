@@ -83,11 +83,11 @@ class ChatStore(private val api: RelayApi, val sessionId: String) {
     }
 
     /** Optimistic: adds a Pending bubble immediately, POSTs the prompt, removes the bubble on failure and rethrows. */
-    suspend fun send(text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList()) {
+    suspend fun send(text: String, images: List<OutImage> = emptyList(), files: List<String> = emptyList(), stop: Boolean = false) {
         val p = Pending(nextPending.getAndIncrement(), text, images)
         _state.update { it.copy(pending = it.pending + p) }
         try {
-            api.prompt(sessionId, text, images, files)
+            api.prompt(sessionId, text, images, files, stop)
         } catch (e: Throwable) {
             _state.update { s -> s.copy(pending = s.pending.filter { it.id != p.id }) }
             throw e

@@ -198,6 +198,7 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
             ?: run { rewinding = u }
     }
     var rewindList by remember { mutableStateOf(false) } // /rewind: pick the prompt from a list, no scrolling back
+    var clearing by remember { mutableStateOf<String?>(null) } // /clear, while something still runs: what
     val prefill = remember { mutableStateOf<String?>(null) } // a rewound prompt's text, for the composer
     var viewing by remember { mutableStateOf<String?>(null) }
     var modesOpen by remember { mutableStateOf(false) }
@@ -548,7 +549,8 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
                 // `/btw question` goes to the side chat, not the session.
                 val q = t.trim().takeIf { imgs.isEmpty() && files.isEmpty() && it.startsWith("/btw ") }?.removePrefix("/btw ")?.trim()
                 if (imgs.isEmpty() && files.isEmpty() && t.trim() == "/rewind") rewindList = true
-                else if (q.isNullOrEmpty()) store.send(t, imgs, files) else { btw(q); btwOpen = true }
+                else if (q.isNullOrEmpty()) try { store.send(t, imgs, files) } catch (e: RelayException) { if (e.fix == "clear") clearing = e.message else throw e }
+                else { btw(q); btwOpen = true }
             },
             onStop = { store.interrupt() },
             prefill = prefill,
@@ -566,6 +568,17 @@ fun ChatScreen(machineId: String, sessionId: String, onBack: () -> Unit, onOpen:
     if (btwOpen) BtwSheet(btwTurns, onAsk = ::btw, onDismiss = { btwOpen = false })
     if (tasksOpen) TasksSheet(api, sessionId, state.tasks, taskId, onDismiss = { tasksOpen = false }, onStop = { store.stopTask(it) }, onMessage = { t, text -> store.send(agentMessage(t, text)) })
     viewing?.let { ImageViewer(api, it) { viewing = null } }
+    // /clear while something still runs.
+    clearing?.let { why ->
+        AlertDialog(onDismissRequest = { clearing = null }, containerColor = Relay.Ivory,
+            title = { Text("Stop and clear?", style = Type.sheetTitle, color = Relay.Ink) },
+            text = { Text("$why ${agentName(session?.agent)} forgets this conversation; the messages stay here.", style = Type.small, color = Relay.Body) },
+            confirmButton = { TextButton(onClick = {
+                clearing = null
+                scope.launch { try { store.send("/clear", stop = true) } catch (e: CancellationException) { throw e } catch (e: Exception) { flash("Couldn't clear: ${e.message}") } }
+            }) { Text("Stop and clear", color = Relay.Bad, fontWeight = FontWeight.SemiBold) } },
+            dismissButton = { TextButton(onClick = { clearing = null }) { Text("Cancel", color = Relay.Ink) } })
+    }
     if (rewindList) PromptsSheet(api, sessionId, onDismiss = { rewindList = false }) { p -> rewindList = false; rewindTo(ChatItem.User(p.text, seq = p.seq)) }
     rewinding?.let { u ->
         RewindSheet(u.text, running = state.running, codex = codex, onDismiss = { rewinding = null }) { code ->

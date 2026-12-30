@@ -200,6 +200,25 @@ test('a real terminal session, driven from the phone', { skip: !ON && 'set RELAY
   assert.equal(await turns(), answers);
   assert.doesNotMatch(await said(id), /couldn't stop it/);
 
+  // /clear from the phone mid-turn: asked about first, then the turn stops, Claude Code clears, and the same chat goes on
+  // in the conversation that starts there. The old prompts can't be rewound to.
+  await api('POST', `/api/sessions/${id}/prompt`, { text: 'Use the Bash tool to run exactly `node -e "setTimeout(() => {}, 120001)"`, then reply with only the word: fig' });
+  await approve(id);
+  await running(id);
+  const asked = await api('POST', `/api/sessions/${id}/prompt`, { text: '/clear' });
+  assert.deepEqual([asked.status, asked.json.fix], [409, 'clear'], JSON.stringify(asked.json));
+  const clear = await api('POST', `/api/sessions/${id}/prompt`, { text: '/clear', stop: true });
+  assert.deepEqual([clear.status, clear.json], [200, { ok: true, bridged: true }]);
+  const now = await until('moved on', async () => { const s = await session(id); return s.sdk_session_id !== SDK && s; }, 30_000);
+  assert.match(await said(id), /context cleared/);
+  await until('live there', async () => { const b = (await session(id)).bridge; return b && !b.offline; }, 30_000);
+  assert.equal((await api('POST', `/api/sessions/${id}/prompt`, { text: 'Which fruit words were said before this message? Reply with only those words, or with only NOTHING if there are none.' })).json.bridged, true);
+  await until('nothing', async () => (await said(id)).includes('"text":"nothing'));
+  await idle(id);
+  assert.equal((await session(id)).sdk_session_id, now.sdk_session_id);
+  assert.equal((await api('GET', '/api/sessions')).json.length, 1, 'no second chat');
+  assert.deepEqual((await api('GET', `/api/sessions/${id}/prompts`)).json.map((p: any) => p.text.slice(0, 11)), ['Which fruit']);
+
   // Plan mode picked on the phone: the terminal switches (the mod runs /plan), and its report keeps the phone on plan.
   assert.equal((await api('PATCH', `/api/sessions/${id}`, { permission_mode: 'plan' })).status, 200);
   await until('plan mode in the terminal', () => /plan mode on/i.test(screen.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, ' ')), 30_000);

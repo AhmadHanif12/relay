@@ -24,6 +24,7 @@ import { tasksOf, taskOutput } from './tasks.js';
 import { watchForUpdate, updatePending, supervisedRun } from './drain.js';
 import * as update from './update.js';
 import * as bridge from './bridge.js';
+import { clear } from './clear.js';
 import { startAwake } from './awake.js';
 import { copyHere, resumeCommand } from './clipboard.js';
 import { withFileTasks, runningOutside, fileTaskOutput, workflowDetail } from './watch.js';
@@ -150,10 +151,10 @@ app.addHook('onSend', async (req, reply) => {
 });
 
 // Server faults stay in the log; the client gets a generic message. 4xx (validation, bad JSON) keep theirs.
-app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
+app.setErrorHandler((err: Error & { statusCode?: number; fix?: string }, req, reply) => {
   const code = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
   if (code >= 500) req.log.error({ err }, 'request failed');
-  return reply.code(code).send({ error: code >= 500 ? 'internal error' : err.message });
+  return reply.code(code).send({ error: code >= 500 ? 'internal error' : err.message, ...(err.fix && { fix: err.fix }) });
 });
 
 // updatePending: a new version is installed and starts once nothing is running.
@@ -541,9 +542,10 @@ app.post('/api/sessions', async (req, reply) => {
 
 app.post('/api/sessions/:id/prompt', async (req, reply) => {
   const { id } = req.params as { id: string };
-  const b = (req.body ?? {}) as { text?: string; images?: InImage[]; files?: string[] };
+  const b = (req.body ?? {}) as { text?: string; images?: InImage[]; files?: string[]; stop?: boolean };
   const text = b.text?.trim() ?? '';
   if (!sessions.get(id)) return reply.code(404).send({ error: 'not found' });
+  if (bridge.isClear(text) && !b.images?.length && !b.files?.length) { await syncOutside(id); return clear(id, b.stop === true); } // stop: what still runs may be stopped for it
   if (!validImages(b.images)) return reply.code(400).send({ error: `up to ${MAX_IMAGES} png/jpeg/gif/webp images` });
   const files = attached(b.files);
   if (!files) return reply.code(400).send({ error: FILES_ERR });

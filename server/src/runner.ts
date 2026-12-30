@@ -231,7 +231,7 @@ async function pump(sessionId: string, r: Runner) {
       if (m.type === 'rate_limit_event') r.limit = m.rate_limit_info;
       // An interrupt ends the turn without an assistant message; keep what the phone already saw.
       if (m.type === 'result' && inflight.trim()) { emit(sessionId, 'relay_partial_text', { text: inflight }); inflight = ''; }
-      if (m.type === 'system' && m.subtype === 'init') sessions.update(sessionId, { sdk_session_id: m.session_id });
+      if (m.type === 'system' && m.subtype === 'init' && runners.get(sessionId) === r) sessions.update(sessionId, { sdk_session_id: m.session_id });
       emit(sessionId, m.type, m);
       if (m.type === 'result') {
         const resetsAt = r.limited && m.is_error ? limitReset(r.limit) : null;
